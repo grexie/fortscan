@@ -83,7 +83,7 @@ export class HoneypotBridgeClient {
       const popup = window.open(
         url,
         "honeypot_oracle_bridge",
-        `width=${w},height=${h},left=${left},top=${top},noopener=no,noreferrer=no`
+        `width=${w},height=${h},left=${left},top=${top}`
       );
       if (!popup) {
         this.handshakePromise = null;
@@ -160,7 +160,27 @@ export class HoneypotBridgeClient {
     if (this.injected) {
       return this.injected.request<T>({ method, params });
     }
+    if (this.popup && this.popup.closed) {
+      this.port?.close();
+      this.port = null;
+      this.popup = null;
+    }
     const port = await this.ensurePort();
+    // Bring Honeypot approval window to front for interactive consent / signing prompts
+    if (
+      this.popup &&
+      !this.popup.closed &&
+      (method === "fort_connectViewSession" ||
+        method === "fort_connectWriteSession" ||
+        method === "fort_requestWriteCall" ||
+        method === "fort_exportAuditReceipt")
+    ) {
+      try {
+        this.popup.focus();
+      } catch {
+        // ignore focus restriction
+      }
+    }
     const id = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     const req: WalletBridgeRequest = {
       protocol: FORTSCAN_BRIDGE_PROTOCOL,
