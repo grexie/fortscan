@@ -337,21 +337,28 @@ export const fortscanApi = {
   },
 
   async getVerifiedSource(chainId: ChainId, address: string): Promise<VerifiedSourceBundle | null> {
+    let apiMeta: VerifiedSourceBundle | null = null;
     try {
-      return await fetchJson<VerifiedSourceBundle>(
+      const res = await fetchJson<VerifiedSourceBundle>(
         withChain(`/api/v1/sources/${encodeURIComponent(address)}`, chainId)
       );
-    } catch {
-      if (chainId === 4314) {
-        try {
-          const all = await fetchJson<Record<string, VerifiedSourceBundle>>("/verified-sources.json");
-          return all[address.trim().toLowerCase()] ?? null;
-        } catch {
-          return null;
-        }
+      if (res && res.files && Object.keys(res.files).length > 0) {
+        return res;
       }
-      return null;
+      apiMeta = res;
+    } catch {
+      // Fall through to embedded verified sources bundle
     }
+    if (chainId === 4314) {
+      try {
+        const all = await fetchJson<Record<string, VerifiedSourceBundle>>("/verified-sources.json");
+        const local = all[address.trim().toLowerCase()];
+        if (local) return apiMeta ? { ...local, ...apiMeta, files: local.files, abi: local.abi, layout: local.layout } : local;
+      } catch {
+        // ignore
+      }
+    }
+    return apiMeta;
   },
 
   async verifyContractSource(payload: {

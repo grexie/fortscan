@@ -71,18 +71,34 @@ pub fn read_vfs_file(mount_name: &str, rel_path: &str) -> Option<Vec<u8>> {
     if !is_safe_rel_path(rel_path) {
         return None;
     }
+
+    // 1. Standard `std::fs` read against `/sources/...` (Solid Hosted `solid-storage` VFS contract)
+    let abs_path = format!("/{mount_name}/{rel_path}");
+    if let Ok(bytes) = std::fs::read(&abs_path) {
+        if bytes.len() <= MAX_VFS_READ_BYTES {
+            return Some(bytes);
+        }
+    }
+
+    // 2. Fallback: walk WASI preopens directly (handles both `/sources` and root `/` MountTable)
     let dirs = preopens::get_directories();
     for (dir, mount_path) in dirs {
-        if mount_path.trim_matches('/') != mount_name {
+        let norm = mount_path.trim_matches('/');
+        let target_rel = if norm == mount_name {
+            rel_path.to_string()
+        } else if norm.is_empty() || norm == "." {
+            format!("{mount_name}/{rel_path}")
+        } else {
             continue;
-        }
+        };
+
         let Ok(file) = dir.open_at(
             PathFlags::empty(),
-            rel_path,
+            &target_rel,
             OpenFlags::empty(),
             DescriptorFlags::READ,
         ) else {
-            return None;
+            continue;
         };
         let cap = file
             .stat()
@@ -114,7 +130,20 @@ pub fn read_vfs_file(mount_name: &str, rel_path: &str) -> Option<Vec<u8>> {
 }
 
 pub fn has_mount(mount_name: &str) -> bool {
-    preopens::get_directories()
-        .iter()
-        .any(|(_, p)| p.trim_matches('/') == mount_name)
+    if std::fs::metadata(format!("/{mount_name}")).is_ok() {
+        return true;
+    }
+    preopens::get_directories().iter().any(|(dir, p)| {
+        let norm = p.trim_matches('/');
+        norm == mount_name
+            || ((norm.is_empty() || norm == ".")
+                && dir
+                    .open_at(
+                        PathFlags::empty(),
+                        mount_name,
+                        OpenFlags::DIRECTORY,
+                        DescriptorFlags::READ,
+                    )
+                    .is_ok())
+    })
 }
