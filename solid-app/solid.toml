@@ -5,7 +5,7 @@ mode = "cli"
 http_bind = "0.0.0.0:8080"
 
 [metering]
-fuel_default = 80_000_000
+fuel_default = 400_000_000
 epoch_interval_ms = 10
 max_memory_bytes = 67_108_864
 

@@ -129,6 +129,17 @@ pub fn read_vfs_file(mount_name: &str, rel_path: &str) -> Option<Vec<u8>> {
     None
 }
 
+pub fn write_vfs_file(mount_name: &str, rel_path: &str, data: &[u8]) -> Result<(), String> {
+    if !is_safe_rel_path(rel_path) {
+        return Err("unsafe VFS relative path".to_string());
+    }
+    let abs = format!("/{mount_name}/{rel_path}");
+    if let Some((parent, _)) = abs.rsplit_once('/') {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&abs, data).map_err(|e| format!("VFS write {abs} failed: {e}"))
+}
+
 pub fn has_mount(mount_name: &str) -> bool {
     if std::fs::metadata(format!("/{mount_name}")).is_ok() {
         return true;

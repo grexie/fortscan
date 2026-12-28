@@ -7,6 +7,8 @@
 
 use crate::auth::AuthContext;
 use crate::{dynamodb, rpc_fetch_json, rpc_post_json, verify};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -229,7 +231,7 @@ fn mcp_tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
-fn execute_tool(name: &str, args: &Value, auth: &AuthContext) -> Value {
+fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
     let chain_id = chain_from_args(args);
     let ddb = dynamodb::DynamoConfig::from_env();
 
@@ -347,33 +349,7 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext) -> Value {
             }))
         }
 
-        "fortscan_get_verified_source" => {
-            let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
-                return mcp_tool_err("missing required argument `address`");
-            };
-            let include_files = args
-                .get("include_files")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            match verify::load_verified_source(chain_id, addr_raw) {
-                Ok(Some(mut bundle)) => {
-                    if !include_files {
-                        if let Some(obj) = bundle.as_object_mut() {
-                            let file_names: Vec<String> = obj
-                                .get("files")
-                                .and_then(|f| f.as_object())
-                                .map(|m| m.keys().cloned().collect())
-                                .unwrap_or_default();
-                            obj.remove("files");
-                            obj.insert("file_names".to_string(), json!(file_names));
-                        }
-                    }
-                    mcp_tool_ok(bundle)
-                }
-                Ok(None) => mcp_tool_err(format!("no verified source found for {addr_raw} on chain {chain_id}")),
-                Err(e) => mcp_tool_err(e),
-            }
-        }
+        "fortscan_get_verified_source" => mcp_tool_err("handled via raw fast-path"),
 
         "fortscan_get_contract_txs" => {
             let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
@@ -483,60 +459,130 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext) -> Value {
             mcp_tool_ok(json!({ "chain_id": chain_id, "query": q, "hits": hits }))
         }
 
-        "fortscan_verify_contract" => {
-            let (st, res) = verify::verify_and_publish(args, auth);
-            if (200..300).contains(&st) {
-                mcp_tool_ok(res)
-            } else {
-                let err = res["error"]
-                    .as_str()
-                    .unwrap_or("contract verification failed")
-                    .to_string();
-                json!({
-                    "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
-                    "structuredContent": res,
-                    "isError": true
-                })
-            }
-        }
+        "fortscan_verify_contract" => mcp_tool_err("handled via raw fast-path"),
 
         _ => mcp_tool_err(format!("unknown tool: {name}")),
     }
 }
 
-/// Processes a JSON-RPC 2.0 Streamable HTTP MCP request and returns `(http_status, Option<json_body>)`.
-pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Value>) {
-    let parsed: Value = match serde_json::from_slice(req_bytes) {
+#[derive(Deserialize)]
+struct JsonRpcEnvelope<'a> {
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(default)]
+    method: String,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallParams<'a> {
+    #[serde(default)]
+    name: String,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct McpTextItem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct McpRawToolResult<'a> {
+    content: [McpTextItem<'a>; 1],
+    #[serde(rename = "structuredContent")]
+    structured_content: &'a RawValue,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+#[derive(Serialize)]
+struct JsonRpcRawOk<'a> {
+    jsonrpc: &'static str,
+    id: &'a RawValue,
+    result: McpRawToolResult<'a>,
+}
+
+fn serialize_raw_tool_ok(req_id: &RawValue, raw_json_bytes: &[u8]) -> Vec<u8> {
+    let raw_str = std::str::from_utf8(raw_json_bytes).unwrap_or("{}");
+    if let Ok(raw_box) = RawValue::from_string(raw_str.to_string()) {
+        let resp = JsonRpcRawOk {
+            jsonrpc: "2.0",
+            id: req_id,
+            result: McpRawToolResult {
+                content: [McpTextItem {
+                    kind: "text",
+                    text: raw_str,
+                }],
+                structured_content: &raw_box,
+                is_error: false,
+            },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            return bytes;
+        }
+    }
+    serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32603, "message": "failed to serialize MCP tool response" }
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn serialize_jsonrpc_value_result(req_id: &RawValue, result: &Value) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Env<'a> {
+        jsonrpc: &'static str,
+        id: &'a RawValue,
+        result: &'a Value,
+    }
+    serde_json::to_vec(&Env {
+        jsonrpc: "2.0",
+        id: req_id,
+        result,
+    })
+    .unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// Processes a JSON-RPC 2.0 Streamable HTTP MCP request and returns `(http_status, Option<raw_json_bytes>)`.
+/// Uses `RawValue` for large tool arguments/responses (`fortscan_verify_contract`,
+/// `fortscan_get_verified_source`) to stay well within Solid Hosted's Wasm fuel budget.
+pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<u8>>) {
+    let parsed: JsonRpcEnvelope<'_> = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
         Err(e) => {
             return (
                 400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })),
+                Some(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                ),
             );
         }
     };
 
-    let id = parsed.get("id").cloned();
-    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-
     // Notifications (no id) return 202 Accepted with empty body per MCP Streamable HTTP spec
-    if id.is_none() || method.starts_with("notifications/") {
+    let Some(req_id) = parsed.id else {
+        return (202, None);
+    };
+    if parsed.method.starts_with("notifications/") {
         return (202, None);
     }
 
-    let req_id = id.unwrap_or(Value::Null);
-    match method {
+    match parsed.method.as_str() {
         "initialize" => (
             200,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
+            Some(serialize_jsonrpc_value_result(
+                req_id,
+                &json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": { "listChanged": false }
@@ -546,39 +592,123 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Valu
                         "version": "1.1.0"
                     },
                     "instructions": "Fortscan MCP Server for Fortitude (FORT). Query blocks, shielded transactions, contracts, holders, tag32 activity, and verified Forlica source code. Supply an API key with `verify` scope via X-API-Key or Authorization: Bearer to call `fortscan_verify_contract`."
-                }
-            })),
+                }),
+            )),
         ),
-        "ping" => (200, Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))),
+        "ping" => (200, Some(serialize_jsonrpc_value_result(req_id, &json!({})))),
         "tools/list" => (
             200,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "tools": tools_list() }
-            })),
+            Some(serialize_jsonrpc_value_result(
+                req_id,
+                &json!({ "tools": tools_list() }),
+            )),
         ),
         "tools/call" => {
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let result = execute_tool(tool_name, &tool_args, auth);
-            (
-                200,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result
-                })),
-            )
+            let call: ToolCallParams<'_> = parsed
+                .params
+                .and_then(|p| serde_json::from_str(p.get()).ok())
+                .unwrap_or(ToolCallParams {
+                    name: String::new(),
+                    arguments: None,
+                });
+
+            // Fast zero-Value-tree path for `fortscan_verify_contract`
+            if call.name == "fortscan_verify_contract" {
+                let raw_args = call
+                    .arguments
+                    .map(|a| a.get().as_bytes())
+                    .unwrap_or(b"{}");
+                let (st, res) = verify::verify_and_publish_bytes(raw_args, auth);
+                let tool_val = if (200..300).contains(&st) {
+                    mcp_tool_ok(res)
+                } else {
+                    let err = res["error"]
+                        .as_str()
+                        .unwrap_or("contract verification failed")
+                        .to_string();
+                    json!({
+                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "structuredContent": res,
+                        "isError": true
+                    })
+                };
+                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
+            }
+
+            // Fast zero-Value-tree path for `fortscan_get_verified_source`
+            if call.name == "fortscan_get_verified_source" {
+                let args: Value = call
+                    .arguments
+                    .and_then(|a| serde_json::from_str(a.get()).ok())
+                    .unwrap_or_else(|| json!({}));
+                let chain_id = chain_from_args(&args);
+                let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
+                    return (
+                        200,
+                        Some(serialize_jsonrpc_value_result(
+                            req_id,
+                            &mcp_tool_err("missing required argument `address`"),
+                        )),
+                    );
+                };
+                let include_files = args
+                    .get("include_files")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                return match verify::load_verified_source_raw(chain_id, addr_raw) {
+                    Ok(Some(raw_bundle)) => {
+                        if include_files {
+                            (200, Some(serialize_raw_tool_ok(req_id, &raw_bundle)))
+                        } else {
+                            match verify::strip_files_from_raw_bundle(&raw_bundle) {
+                                Ok(summary_bytes) => {
+                                    (200, Some(serialize_raw_tool_ok(req_id, &summary_bytes)))
+                                }
+                                Err(e) => (
+                                    200,
+                                    Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
+                                ),
+                            }
+                        }
+                    }
+                    Ok(None) => (
+                        200,
+                        Some(serialize_jsonrpc_value_result(
+                            req_id,
+                            &mcp_tool_err(format!(
+                                "no verified source found for {addr_raw} on chain {chain_id}"
+                            )),
+                        )),
+                    ),
+                    Err(e) => (
+                        200,
+                        Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
+                    ),
+                };
+            }
+
+            let tool_args: Value = call
+                .arguments
+                .and_then(|a| serde_json::from_str(a.get()).ok())
+                .unwrap_or_else(|| json!({}));
+            let result = execute_tool(&call.name, &tool_args, auth);
+            (200, Some(serialize_jsonrpc_value_result(req_id, &result)))
         }
-        _ => (
-            200,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            })),
-        ),
+        _ => {
+            #[derive(Serialize)]
+            struct ErrEnv<'a> {
+                jsonrpc: &'static str,
+                id: &'a RawValue,
+                error: Value,
+            }
+            let bytes = serde_json::to_vec(&ErrEnv {
+                jsonrpc: "2.0",
+                id: req_id,
+                error: json!({ "code": -32601, "message": format!("Method not found: {}", parsed.method) }),
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            (200, Some(bytes))
+        }
     }
 }
 

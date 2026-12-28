@@ -2,14 +2,42 @@
 //! - REST `POST /api/v1/verify` & `GET /api/v1/sources/:addr`
 //! - Streamable HTTP MCP `fortscan_verify_contract` & `fortscan_get_verified_source`
 //! - `forc verify` & `fort deploy --verify` CLI flows.
+//!
+//! Uses typed `serde::Deserialize` + `serde_json::value::RawValue` passthrough for large
+//! ABI / storage layout / L2 circuit payloads so 65 KB–250 KB verification bundles execute
+//! well within Solid Hosted's per-request Wasm fuel budget.
 
 use crate::auth::AuthContext;
 use crate::{dynamodb, http_client, rpc_fetch_json, s3, vfs};
 use base64::Engine;
-use serde_json::{json, Map, Value};
-use sha2::{Digest as Sha2Digest, Sha256};
-use sha3::Sha3_256;
+use serde::de::{self, IgnoredAny, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+use sha3::{Digest as Sha3Digest, Sha3_256};
+use std::collections::BTreeMap;
+use std::fmt;
 use wasi::clocks::wall_clock;
+
+/// Zero-allocation string validator: ensures a JSON value is a UTF-8 string and
+/// returns its byte length without copying or allocating the source text.
+struct StringByteLen(usize);
+
+impl<'de> Deserialize<'de> for StringByteLen {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LenVisitor;
+        impl<'de> Visitor<'de> for LenVisitor {
+            type Value = StringByteLen;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a UTF-8 source string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StringByteLen(v.len()))
+            }
+        }
+        deserializer.deserialize_str(LenVisitor)
+    }
+}
 
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
@@ -19,7 +47,6 @@ const DEFAULT_SOURCES_BUCKET: &str = "grexie-fortscan-sources-013969385921-eu-we
 fn now_iso_utc() -> String {
     let secs = wall_clock::now().seconds;
     let (date_stamp, amz) = dynamodb::format_amz_timestamps(secs);
-    // YYYYMMDDTHHMMSSZ -> YYYY-MM-DDTHH:MM:SSZ
     let y = &date_stamp[0..4];
     let mo = &date_stamp[4..6];
     let d = &date_stamp[6..8];
@@ -35,14 +62,12 @@ fn sha3_256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
-
 fn clean_hex_hash(s: &str) -> Option<String> {
-    let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+    let clean = s
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_lowercase();
     if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(clean)
     } else {
@@ -50,18 +75,25 @@ fn clean_hex_hash(s: &str) -> Option<String> {
     }
 }
 
+fn non_empty(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub fn is_valid_fort_address(addr: &str) -> bool {
     addr.starts_with("fort1")
         && addr.len() >= 40
         && addr.len() <= 96
-        && addr.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && addr
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-/// Loads a verified contract source bundle:
+/// Loads raw JSON bytes of a verified contract source bundle without re-parsing large
+/// `.for` files or 80-method ABIs:
 /// 1. Mounted `/sources` solid-storage S3 VFS
-/// 2. Direct S3 SigV4 `GetObject` (read-after-write consistency for fresh verifications)
+/// 2. Direct S3 SigV4 `GetObject` (read-after-write consistency)
 /// 3. DynamoDB `verified_sources` metadata fallback
-pub fn load_verified_source(chain_id: u64, addr_raw: &str) -> Result<Option<Value>, String> {
+pub fn load_verified_source_raw(chain_id: u64, addr_raw: &str) -> Result<Option<Vec<u8>>, String> {
     let addr = addr_raw.trim().to_ascii_lowercase();
     if !is_valid_fort_address(&addr) || !vfs::is_safe_rel_path(&addr) {
         return Err("invalid fort1 contract address".to_string());
@@ -69,18 +101,18 @@ pub fn load_verified_source(chain_id: u64, addr_raw: &str) -> Result<Option<Valu
 
     let bundle_rel = format!("{chain_id}/{addr}/bundle.json");
     if let Some(bytes) = vfs::read_vfs_file("sources", &bundle_rel) {
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            return Ok(Some(val));
+        if !bytes.is_empty() && bytes[0] == b'{' {
+            return Ok(Some(bytes));
         }
     }
 
     if let Some(ddb) = dynamodb::DynamoConfig::from_env() {
-        let bucket = s3::sources_bucket_from_env()
-            .unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        let bucket =
+            s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
         let s3_key = format!("sources/{bundle_rel}");
         if let Ok(Some(bytes)) = s3::get_object(&ddb, &bucket, &s3_key) {
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                return Ok(Some(val));
+            if !bytes.is_empty() && bytes[0] == b'{' {
+                return Ok(Some(bytes));
             }
         }
 
@@ -90,11 +122,108 @@ pub fn load_verified_source(chain_id: u64, addr_raw: &str) -> Result<Option<Valu
             if let Some(obj) = meta.as_object_mut() {
                 obj.insert("verified".to_string(), Value::Bool(true));
             }
-            return Ok(Some(meta));
+            if let Ok(bytes) = serde_json::to_vec(&meta) {
+                return Ok(Some(bytes));
+            }
         }
     }
 
     Ok(None)
+}
+
+#[derive(Deserialize)]
+struct BundleSummaryIn<'a> {
+    address: Option<String>,
+    chain_id: Option<u64>,
+    verified: Option<bool>,
+    code_hash: Option<String>,
+    code_sha256: Option<String>,
+    code_size: Option<u64>,
+    forc_version: Option<String>,
+    storage_target: Option<String>,
+    entry_file: Option<String>,
+    verified_at: Option<String>,
+    verified_by: Option<String>,
+    onchain_matched: Option<bool>,
+    vfs_path: Option<String>,
+    init_args_hex: Option<String>,
+    files: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(borrow)]
+    abi: Option<&'a RawValue>,
+    #[serde(borrow)]
+    layout: Option<&'a RawValue>,
+    #[serde(borrow)]
+    l2_circuits: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct BundleSummaryOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_id: Option<u64>,
+    verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forc_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    onchain_matched: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vfs_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    init_args_hex: Option<String>,
+    file_names: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abi: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    l2_circuits: Option<&'a RawValue>,
+}
+
+/// Strips full `.for` source text from a raw verified bundle while keeping `file_names`,
+/// `abi`, `layout`, and `l2_circuits` intact with zero `serde_json::Value` allocations.
+pub fn strip_files_from_raw_bundle(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let parsed: BundleSummaryIn<'_> =
+        serde_json::from_slice(raw).map_err(|e| format!("corrupt verified bundle JSON: {e}"))?;
+    let file_names: Vec<String> = parsed
+        .files
+        .map(|m| m.into_keys().collect())
+        .unwrap_or_default();
+    let out = BundleSummaryOut {
+        address: parsed.address,
+        chain_id: parsed.chain_id,
+        verified: parsed.verified.unwrap_or(true),
+        code_hash: parsed.code_hash,
+        code_sha256: parsed.code_sha256,
+        code_size: parsed.code_size,
+        forc_version: parsed.forc_version,
+        storage_target: parsed.storage_target,
+        entry_file: parsed.entry_file,
+        verified_at: parsed.verified_at,
+        verified_by: parsed.verified_by,
+        onchain_matched: parsed.onchain_matched,
+        vfs_path: parsed.vfs_path,
+        init_args_hex: parsed.init_args_hex,
+        file_names,
+        abi: parsed.abi,
+        layout: parsed.layout,
+        l2_circuits: parsed.l2_circuits,
+    };
+    serde_json::to_vec(&out).map_err(|e| format!("failed to serialize summary bundle: {e}"))
 }
 
 fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<u64>)> {
@@ -108,26 +237,86 @@ fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<
     Some((hash, size))
 }
 
-fn extract_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    for k in keys {
-        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
-}
-
 fn invert_height_key(height: u64, addr: &str) -> String {
     let inv = 999_999_999_999u64.saturating_sub(height.min(999_999_999_999));
     format!("{inv:012}#{addr}")
 }
 
-/// Core contract verification & publishing flow shared by `POST /api/v1/verify` and MCP `fortscan_verify_contract`.
-/// Returns `(http_status, json_body)`.
-pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
+#[derive(Deserialize)]
+struct VerifyRequest<'a> {
+    #[serde(alias = "chainId")]
+    chain_id: Option<u64>,
+    #[serde(alias = "contractAddress", alias = "contract_address")]
+    address: Option<String>,
+    #[serde(borrow)]
+    files: Option<&'a RawValue>,
+    #[serde(alias = "forcVersion")]
+    forc_version: Option<String>,
+    #[serde(alias = "storageTarget")]
+    storage_target: Option<String>,
+    #[serde(alias = "entryFile")]
+    entry_file: Option<String>,
+    #[serde(
+        alias = "compiledWasmBase64",
+        alias = "compiledSolidBase64",
+        alias = "compiled_solid_base64"
+    )]
+    compiled_wasm_base64: Option<String>,
+    #[serde(alias = "codeHash")]
+    code_hash: Option<String>,
+    #[serde(alias = "codeSha256")]
+    code_sha256: Option<String>,
+    #[serde(alias = "codeSize")]
+    code_size: Option<u64>,
+    #[serde(alias = "initArgsHex")]
+    init_args_hex: Option<String>,
+    #[serde(alias = "contractName", alias = "contract_name")]
+    name: Option<String>,
+    symbol: Option<String>,
+    description: Option<String>,
+    decimals: Option<u64>,
+    #[serde(alias = "deployHeight")]
+    deploy_height: Option<u64>,
+    #[serde(alias = "deployTx")]
+    deploy_tx: Option<String>,
+    interfaces: Option<Vec<String>>,
+    #[serde(borrow)]
+    abi: Option<&'a RawValue>,
+    #[serde(borrow)]
+    layout: Option<&'a RawValue>,
+    #[serde(borrow, alias = "circuits")]
+    l2_circuits: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct VerifiedBundleOut<'a> {
+    address: &'a str,
+    chain_id: u64,
+    verified: bool,
+    code_hash: &'a str,
+    code_sha256: &'a str,
+    code_size: u64,
+    forc_version: &'a str,
+    storage_target: &'a str,
+    entry_file: &'a str,
+    verified_at: &'a str,
+    verified_by: &'a str,
+    onchain_matched: bool,
+    vfs_path: &'a str,
+    files: &'a RawValue,
+    abi: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    init_args_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    l2_circuits: Option<&'a RawValue>,
+}
+
+/// Core contract verification & publishing flow shared by `POST /api/v1/verify` and
+/// MCP `fortscan_verify_contract`. Parses directly from UTF-8 JSON bytes using zero-copy
+/// `RawValue` passthrough for `abi`, `layout`, and `l2_circuits`.
+pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Value) {
     if !auth.authenticated {
         return (
             401,
@@ -147,15 +336,17 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         );
     }
 
-    let Some(obj) = payload.as_object() else {
-        return (400, json!({ "verified": false, "error": "JSON object payload expected" }));
+    let req: VerifyRequest<'_> = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                json!({ "verified": false, "error": format!("invalid verification JSON payload: {e}") }),
+            );
+        }
     };
 
-    let chain_id = obj
-        .get("chainId")
-        .or_else(|| obj.get("chain_id"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(4314);
+    let chain_id = req.chain_id.unwrap_or(4314);
     if chain_id != 4314 && chain_id != 4134 {
         return (
             400,
@@ -163,8 +354,11 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         );
     }
 
-    let Some(addr_raw) = extract_str(obj, &["address", "contractAddress", "contract_address"]) else {
-        return (400, json!({ "verified": false, "error": "Missing contract `address` (fort1...)" }));
+    let Some(addr_raw) = non_empty(req.address.as_deref()) else {
+        return (
+            400,
+            json!({ "verified": false, "error": "Missing contract `address` (fort1...)" }),
+        );
     };
     let addr = addr_raw.to_ascii_lowercase();
     if !is_valid_fort_address(&addr) {
@@ -174,81 +368,90 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         );
     }
 
-    let Some(files_map) = obj.get("files").and_then(|v| v.as_object()) else {
+    let Some(files_raw) = req.files else {
         return (
             400,
             json!({ "verified": false, "error": "Missing `files` map of Forlica (.for) source paths to contents" }),
         );
     };
-    if files_map.is_empty() || files_map.len() > MAX_VERIFY_FILES {
+    let files_meta: BTreeMap<String, StringByteLen> = match serde_json::from_str(files_raw.get()) {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                400,
+                json!({ "verified": false, "error": "`files` must be a JSON object mapping relative paths to UTF-8 strings" }),
+            );
+        }
+    };
+    if files_meta.is_empty() || files_meta.len() > MAX_VERIFY_FILES {
         return (
             400,
             json!({ "verified": false, "error": format!("`files` must contain 1..={MAX_VERIFY_FILES} files") }),
         );
     }
 
-    let mut clean_files = Map::with_capacity(files_map.len());
+    let mut clean_keys: Vec<String> = Vec::with_capacity(files_meta.len());
+    let mut needs_key_norm = false;
     let mut total_source_bytes = 0usize;
-    for (path, content_val) in files_map {
+    for (path, StringByteLen(len)) in &files_meta {
         let rel = path.trim().trim_start_matches("./");
+        if rel != path.as_str() {
+            needs_key_norm = true;
+        }
         if !vfs::is_safe_rel_path(rel) {
             return (
                 400,
                 json!({ "verified": false, "error": format!("Unsafe source file path: {path}") }),
             );
         }
-        let Some(content) = content_val.as_str() else {
-            return (
-                400,
-                json!({ "verified": false, "error": format!("Source content for `{rel}` must be a UTF-8 string") }),
-            );
-        };
-        total_source_bytes = total_source_bytes.saturating_add(content.len());
+        total_source_bytes = total_source_bytes.saturating_add(*len);
         if total_source_bytes > MAX_VERIFY_SOURCE_BYTES {
             return (
                 413,
                 json!({ "verified": false, "error": "Combined source files exceed 1.5 MiB limit" }),
             );
         }
-        clean_files.insert(rel.to_string(), Value::String(content.to_string()));
+        clean_keys.push(rel.to_string());
     }
 
-    let forc_version = extract_str(obj, &["forcVersion", "forc_version"])
+    let normalized_files_raw: Option<Box<RawValue>> = if needs_key_norm {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(files_raw.get())
+            .unwrap_or_default();
+        let cleaned: BTreeMap<String, String> = parsed
+            .into_iter()
+            .map(|(k, v)| (k.trim().trim_start_matches("./").to_string(), v))
+            .collect();
+        let s = serde_json::to_string(&cleaned).unwrap_or_else(|_| "{}".to_string());
+        RawValue::from_string(s).ok()
+    } else {
+        None
+    };
+    let files_out_ref: &RawValue = normalized_files_raw.as_deref().unwrap_or(files_raw);
+
+    let forc_version = non_empty(req.forc_version.as_deref())
         .unwrap_or("v0.8.3")
         .to_string();
-    let storage_target = match extract_str(obj, &["storageTarget", "storage_target"]) {
+    let storage_target = match non_empty(req.storage_target.as_deref()) {
         Some("legacy") => "legacy",
         _ => "slots",
     };
-    let entry_file = extract_str(obj, &["entryFile", "entry_file"])
+    let entry_file = non_empty(req.entry_file.as_deref())
         .map(|s| s.trim_start_matches("./").to_string())
         .unwrap_or_else(|| {
-            clean_files
-                .keys()
-                .next()
+            clean_keys
+                .first()
                 .cloned()
                 .unwrap_or_else(|| "src/Main.for".to_string())
         });
-    if !clean_files.contains_key(&entry_file) {
+    if !clean_keys.iter().any(|k| k == &entry_file) {
         return (
             400,
             json!({ "verified": false, "error": format!("entryFile `{entry_file}` not present in `files`") }),
         );
     }
 
-    // Decode optional compiled Wasm / .solid artifact submitted by `forc verify` or `fort deploy --verify`
-    let compiled_b64 = extract_str(
-        obj,
-        &[
-            "compiledWasmBase64",
-            "compiled_wasm_base64",
-            "compiledSolidBase64",
-            "compiled_solid_base64",
-        ],
-    );
-
+    let compiled_b64 = non_empty(req.compiled_wasm_base64.as_deref());
     let mut computed_sha3_hash: Option<String> = None;
-    let mut computed_sha256_hash: Option<String> = None;
     let mut computed_code_size: Option<u64> = None;
 
     if let Some(b64) = compiled_b64 {
@@ -265,7 +468,6 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
             );
         }
         computed_sha3_hash = Some(sha3_256_hex(&raw_bytes));
-        computed_sha256_hash = Some(sha256_hex(&raw_bytes));
         computed_code_size = Some(raw_bytes.len() as u64);
     }
 
@@ -277,12 +479,13 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
             .filter(|s| !s.is_empty())
         {
             let target = format!("{base}/verify");
-            let body_bytes = serde_json::to_vec(payload).unwrap_or_default();
             let mut hdrs: Vec<(&str, &str)> = vec![
                 ("content-type", "application/json"),
                 ("accept", "application/json"),
             ];
-            let token = std::env::var("VERIFIER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
+            let token = std::env::var("VERIFIER_AUTH_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty());
             let bearer = token.as_ref().map(|t| format!("Bearer {t}"));
             if let Some(ref b) = bearer {
                 hdrs.push(("authorization", b.as_str()));
@@ -291,29 +494,27 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
                 "POST",
                 &target,
                 &hdrs,
-                Some(&body_bytes),
+                Some(raw_body),
                 http_client::MAX_HTTP_RESP_BYTES,
             ) {
-                let parsed = serde_json::from_slice(&resp_bytes)
-                    .unwrap_or_else(|_| json!({ "verified": false, "error": "verifier returned non-JSON" }));
+                let parsed = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
+                    json!({ "verified": false, "error": "verifier returned non-JSON" })
+                });
                 return (st, parsed);
             }
         }
     }
 
-    let provided_code_hash = extract_str(obj, &["codeHash", "code_hash"]).and_then(clean_hex_hash);
-    let provided_code_sha256 =
-        extract_str(obj, &["codeSha256", "code_sha256"]).and_then(clean_hex_hash);
+    let provided_code_hash = non_empty(req.code_hash.as_deref()).and_then(clean_hex_hash);
+    let provided_code_sha256 = non_empty(req.code_sha256.as_deref()).and_then(clean_hex_hash);
 
     let effective_code_hash = computed_sha3_hash
         .clone()
-        .or(provided_code_hash.clone())
-        .or(computed_sha256_hash.clone())
-        .or(provided_code_sha256.clone());
-    let effective_code_sha256 = computed_sha256_hash
+        .or_else(|| provided_code_hash.clone())
+        .or_else(|| provided_code_sha256.clone());
+    let effective_code_sha256 = provided_code_sha256
         .clone()
-        .or(provided_code_sha256.clone())
-        .or(effective_code_hash.clone());
+        .or_else(|| effective_code_hash.clone());
 
     let Some(ddb) = dynamodb::DynamoConfig::from_env() else {
         return (
@@ -343,18 +544,15 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
 
     let mut onchain_matched = false;
     if let Some(ref chain_hash) = expected_onchain_hash {
-        let mut candidates: Vec<String> = Vec::new();
+        let mut candidates: Vec<&str> = Vec::new();
         if let Some(ref h) = computed_sha3_hash {
-            candidates.push(h.clone());
-        }
-        if let Some(ref h) = computed_sha256_hash {
-            candidates.push(h.clone());
+            candidates.push(h.as_str());
         }
         if let Some(ref h) = provided_code_hash {
-            candidates.push(h.clone());
+            candidates.push(h.as_str());
         }
         if let Some(ref h) = provided_code_sha256 {
-            candidates.push(h.clone());
+            candidates.push(h.as_str());
         }
 
         if candidates.is_empty() {
@@ -367,7 +565,7 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
                 }),
             );
         }
-        if !candidates.iter().any(|c| c == chain_hash) {
+        if !candidates.iter().any(|c| *c == chain_hash.as_str()) {
             return (
                 409,
                 json!({
@@ -385,28 +583,21 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
     let final_code_hash = expected_onchain_hash
         .clone()
         .or(effective_code_hash)
-        .unwrap_or_else(|| {
-            // Deterministic source fingerprint when verifying pre-indexing offline
-            let canonical = serde_json::to_vec(&clean_files).unwrap_or_default();
-            sha3_256_hex(&canonical)
-        });
+        .unwrap_or_else(|| sha3_256_hex(files_out_ref.get().as_bytes()));
     let final_code_sha256 = effective_code_sha256.unwrap_or_else(|| final_code_hash.clone());
     let final_code_size = onchain_info
         .as_ref()
         .and_then(|(_, sz)| *sz)
         .or(computed_code_size)
+        .or(req.code_size)
         .or_else(|| existing_meta.as_ref().and_then(|m| m["code_size"].as_u64()))
         .unwrap_or(0);
 
     let verified_at = now_iso_utc();
     let vfs_path = format!("/sources/{chain_id}/{addr}/bundle.json");
-    let init_args_hex = extract_str(obj, &["initArgsHex", "init_args_hex"]).map(|s| s.to_string());
+    let init_args_hex = non_empty(req.init_args_hex.as_deref()).map(|s| s.to_string());
 
-    let abi_val = obj.get("abi").cloned().unwrap_or_else(|| json!([]));
-    let layout_val = obj.get("layout").cloned();
-    let l2_circuits_val = obj.get("l2_circuits").or_else(|| obj.get("circuits")).cloned();
-
-    let name = extract_str(obj, &["name", "contractName", "contract_name"])
+    let name = non_empty(req.name.as_deref())
         .map(|s| s.to_string())
         .or_else(|| {
             existing_meta
@@ -422,7 +613,7 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
                 .trim_end_matches(".for")
                 .to_string()
         });
-    let symbol = extract_str(obj, &["symbol"])
+    let symbol = non_empty(req.symbol.as_deref())
         .map(|s| s.to_string())
         .or_else(|| {
             existing_meta
@@ -430,7 +621,7 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
                 .and_then(|m| m["symbol"].as_str())
                 .map(|s| s.to_string())
         });
-    let description = extract_str(obj, &["description"])
+    let description = non_empty(req.description.as_deref())
         .map(|s| s.to_string())
         .or_else(|| {
             existing_meta
@@ -438,17 +629,18 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
                 .and_then(|m| m["description"].as_str())
                 .map(|s| s.to_string())
         });
-    let decimals = obj
-        .get("decimals")
-        .and_then(|v| v.as_u64())
+    let decimals = req
+        .decimals
         .or_else(|| existing_meta.as_ref().and_then(|m| m["decimals"].as_u64()));
-    let deploy_height = obj
-        .get("deployHeight")
-        .or_else(|| obj.get("deploy_height"))
-        .and_then(|v| v.as_u64())
-        .or_else(|| existing_meta.as_ref().and_then(|m| m["deploy_height"].as_u64()))
+    let deploy_height = req
+        .deploy_height
+        .or_else(|| {
+            existing_meta
+                .as_ref()
+                .and_then(|m| m["deploy_height"].as_u64())
+        })
         .unwrap_or(0);
-    let deploy_tx = extract_str(obj, &["deployTx", "deploy_tx"])
+    let deploy_tx = non_empty(req.deploy_tx.as_deref())
         .map(|s| s.to_string())
         .or_else(|| {
             existing_meta
@@ -458,12 +650,11 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         })
         .unwrap_or_default();
 
-    let interfaces: Vec<String> = obj
-        .get("interfaces")
-        .and_then(|v| v.as_array())
+    let interfaces: Vec<String> = req
+        .interfaces
         .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_uppercase()))
+            arr.into_iter()
+                .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|s| !s.is_empty())
                 .collect()
         })
@@ -480,37 +671,31 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         })
         .unwrap_or_else(|| vec!["FRC165".to_string()]);
 
-    let mut bundle = json!({
-        "address": addr,
-        "chain_id": chain_id,
-        "verified": true,
-        "code_hash": final_code_hash,
-        "code_sha256": final_code_sha256,
-        "code_size": final_code_size,
-        "forc_version": forc_version,
-        "storage_target": storage_target,
-        "entry_file": entry_file,
-        "verified_at": verified_at,
-        "verified_by": auth.label,
-        "onchain_matched": onchain_matched,
-        "vfs_path": vfs_path,
-        "files": clean_files,
-        "abi": abi_val,
-    });
-    if let Some(ref ia) = init_args_hex {
-        bundle["init_args_hex"] = json!(ia);
-    }
-    if let Some(lay) = layout_val {
-        bundle["layout"] = lay;
-    }
-    if let Some(circs) = l2_circuits_val {
-        bundle["l2_circuits"] = circs;
-    }
+    let empty_abi = RawValue::from_string("[]".to_string()).expect("valid empty JSON array");
+    let abi_ref: &RawValue = req.abi.unwrap_or(&empty_abi);
 
-    let bucket = s3::sources_bucket_from_env()
-        .unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
-    let s3_key = format!("sources/{chain_id}/{addr}/bundle.json");
-    let bundle_bytes = match serde_json::to_vec_pretty(&bundle) {
+    let bundle_out = VerifiedBundleOut {
+        address: &addr,
+        chain_id,
+        verified: true,
+        code_hash: &final_code_hash,
+        code_sha256: &final_code_sha256,
+        code_size: final_code_size,
+        forc_version: &forc_version,
+        storage_target,
+        entry_file: &entry_file,
+        verified_at: &verified_at,
+        verified_by: &auth.label,
+        onchain_matched,
+        vfs_path: &vfs_path,
+        files: files_out_ref,
+        abi: abi_ref,
+        init_args_hex: init_args_hex.as_deref(),
+        layout: req.layout,
+        l2_circuits: req.l2_circuits,
+    };
+
+    let bundle_bytes = match serde_json::to_vec(&bundle_out) {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -520,14 +705,22 @@ pub fn verify_and_publish(payload: &Value, auth: &AuthContext) -> (u16, Value) {
         }
     };
 
-    if let Err(e) = s3::put_json_object(&ddb, &bucket, &s3_key, &bundle_bytes) {
-        return (
-            502,
-            json!({
-                "verified": false,
-                "error": format!("Failed to persist verified source bundle to S3: {e}")
-            }),
-        );
+    let bucket =
+        s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+    let s3_key = format!("sources/{chain_id}/{addr}/bundle.json");
+    let bundle_rel = format!("{chain_id}/{addr}/bundle.json");
+
+    // Prefer native writable `solid-storage` `/sources` VFS, falling back to direct SigV4 S3 PutObject.
+    if let Err(vfs_err) = vfs::write_vfs_file("sources", &bundle_rel, &bundle_bytes) {
+        if let Err(s3_err) = s3::put_json_object(&ddb, &bucket, &s3_key, &bundle_bytes) {
+            return (
+                502,
+                json!({
+                    "verified": false,
+                    "error": format!("Failed to persist verified source bundle (VFS: {vfs_err}; S3: {s3_err})")
+                }),
+            );
+        }
     }
 
     // Upsert DynamoDB `verified_sources`

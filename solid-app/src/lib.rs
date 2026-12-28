@@ -338,7 +338,15 @@ fn handle_mcp(method: &Method, request: &IncomingRequest, auth: &AuthContext, ou
 
     let (status, resp_opt) = mcp::handle_jsonrpc(&body, auth);
     match resp_opt {
-        Some(v) => send_json(out, status, "no-store", &v, false),
+        Some(bytes) => send_bytes(
+            out,
+            status,
+            "application/json; charset=utf-8",
+            "no-store",
+            &bytes,
+            false,
+            None,
+        ),
         None => send_bytes(out, status, "application/json; charset=utf-8", "no-store", b"", false, None),
     }
 }
@@ -622,20 +630,7 @@ fn handle_api_v1(
                 return;
             }
         };
-        let payload: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                send_json(
-                    out,
-                    400,
-                    "no-store",
-                    &json!({ "verified": false, "error": format!("invalid JSON payload: {e}") }),
-                    false,
-                );
-                return;
-            }
-        };
-        let (st, res) = verify::verify_and_publish(&payload, auth);
+        let (st, res) = verify::verify_and_publish_bytes(&body, auth);
         send_json(out, st, "no-store", &res, false);
         return;
     }
@@ -672,15 +667,17 @@ fn handle_api_v1(
         .unwrap_or(50)
         .clamp(1, 200);
 
-    // Verified source bundle from `/sources` S3 VFS -> S3 GetObject -> DynamoDB fallback
+    // Verified source bundle from `/sources` S3 VFS -> S3 GetObject -> DynamoDB fallback (zero-parse passthrough)
     if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
-        match verify::load_verified_source(chain_id, addr) {
-            Ok(Some(bundle)) => send_json(
+        match verify::load_verified_source_raw(chain_id, addr) {
+            Ok(Some(raw_bytes)) => send_bytes(
                 out,
                 200,
+                "application/json; charset=utf-8",
                 "public, max-age=60, stale-while-revalidate=3600",
-                &bundle,
+                &raw_bytes,
                 false,
+                None,
             ),
             Ok(None) => send_json(out, 404, "no-store", &json!({ "error": "verified source not found" }), false),
             Err(e) => send_json(out, 400, "no-store", &json!({ "error": e }), false),
