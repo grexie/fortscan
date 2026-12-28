@@ -37,6 +37,7 @@ export const VerifyPage: React.FC = () => {
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
+  const [apiKey, setApiKey] = useState("");
   const [files, setFiles] = useState<SourceFileEntry[]>([
     { path: "src/Main.for", content: SAMPLE_FORLICA },
   ]);
@@ -82,15 +83,18 @@ export const VerifyPage: React.FC = () => {
       for (const f of files) {
         if (f.path.trim()) fileMap[f.path.trim()] = f.content;
       }
-      const res = await fortscanApi.verifyContractSource({
-        chainId,
-        address: address.trim().toLowerCase(),
-        forcVersion,
-        storageTarget,
-        entryFile: entryFile.trim(),
-        files: fileMap,
-        initArgsHex: initArgsHex.trim() || undefined,
-      });
+      const res = await fortscanApi.verifyContractSource(
+        {
+          chainId,
+          address: address.trim().toLowerCase(),
+          forcVersion,
+          storageTarget,
+          entryFile: entryFile.trim(),
+          files: fileMap,
+          initArgsHex: initArgsHex.trim() || undefined,
+        },
+        apiKey
+      );
       setResult(res);
     } catch (err) {
       setResult({
@@ -172,6 +176,20 @@ export const VerifyPage: React.FC = () => {
               value={initArgsHex}
               onChange={(e) => setInitArgsHex(e.target.value)}
               placeholder="0x... (optional)"
+              className="fs-input font-mono"
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="fs-label mb-1.5 block">
+              Fortscan Verify API Key (<code>X-API-Key</code>)
+            </label>
+            <input
+              type="password"
+              required
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="fs_live_... (or use `forc verify` / `fort deploy --verify` from CLI)"
               className="fs-input font-mono"
             />
           </div>

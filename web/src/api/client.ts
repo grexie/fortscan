@@ -361,24 +361,32 @@ export const fortscanApi = {
     return apiMeta;
   },
 
-  async verifyContractSource(payload: {
-    chainId: ChainId;
-    address: string;
-    forcVersion: string;
-    storageTarget: "slots" | "legacy";
-    entryFile: string;
-    files: Record<string, string>;
-    initArgsHex?: string;
-  }): Promise<{
+  async verifyContractSource(
+    payload: {
+      chainId: ChainId;
+      address: string;
+      forcVersion: string;
+      storageTarget: "slots" | "legacy";
+      entryFile: string;
+      files: Record<string, string>;
+      initArgsHex?: string;
+      compiledWasmBase64?: string;
+    },
+    apiKey?: string
+  ): Promise<{
     verified: boolean;
     address: string;
+    code_hash?: string;
     code_sha256?: string;
     onchain_code_hash?: string;
     message?: string;
     error?: string;
   }> {
+    const headers: Record<string, string> = {};
+    if (apiKey?.trim()) headers["X-API-Key"] = apiKey.trim();
     return fetchJson("/api/v1/verify", {
       method: "POST",
+      headers,
       body: JSON.stringify(payload),
     });
   },

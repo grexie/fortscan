@@ -4,16 +4,24 @@
 //! 1. Embedded pre-gzipped Routescan-style React/Tailwind SPA (`/public`)
 //! 2. Allowlisted Fortitude Archive RPC Proxy (`/rpc/*`) with in-process LRU cache &
 //!    Cloudflare-for-SaaS immutable / SWR `Cache-Control` headers
-//! 3. AWS SigV4 secondary index REST API (`/api/v1/*`) across 10 clean DynamoDB tables
-//! 4. Verified Forlica `.for` source & ABI streaming from `solid-storage` S3 VFS (`/sources`)
-//! 5. Zero viewing_dk or spend_sk code paths anywhere (strictly wallet-isolated).
+//! 3. Rate-limited, API-key authenticated REST API (`/api/v1/*`) across 10 clean DynamoDB tables
+//! 4. Verified Forlica `.for` source & ABI streaming/publishing on `solid-storage` S3 `/sources`
+//! 5. Streamable HTTP MCP Server (`POST /mcp`, `GET /mcp`, `GET /skill/SKILL.md`) for AI agents,
+//!    `forc verify`, and `fort deploy --verify`
+//! 6. Zero viewing_dk or spend_sk code paths anywhere (strictly wallet-isolated).
 
+mod auth;
 mod cache;
 mod dynamodb;
 mod http_client;
+mod mcp;
+mod s3;
+mod verify;
 mod vfs;
 
+use auth::{AuthContext, AuthResult, RateLimitStatus};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use wasi::clocks::wall_clock;
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
@@ -26,12 +34,18 @@ const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+thread_local! {
+    static CURRENT_META: RefCell<Option<(AuthContext, RateLimitStatus)>> = const { RefCell::new(None) };
+}
+
 struct FortscanServer;
 
 wasi::http::proxy::export!(FortscanServer);
 
 impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
+        CURRENT_META.with(|m| *m.borrow_mut() = None);
+
         let method = request.method();
         let raw_path = request.path_with_query().unwrap_or_else(|| "/".to_string());
         let (path, query) = match raw_path.split_once('?') {
@@ -50,10 +64,11 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "1.0.0",
+                    "version": "1.1.0",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
+                    "mcp_endpoint": "/mcp",
                     "lru": {
                         "entries": entries,
                         "bytes": bytes,
@@ -66,18 +81,90 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             return;
         }
 
+        if path == "/skill/SKILL.md" {
+            send_bytes(
+                response_out,
+                200,
+                "text/markdown; charset=utf-8",
+                "public, max-age=300",
+                mcp::SKILL_MD.as_bytes(),
+                matches!(method, Method::Head),
+                None,
+            );
+            return;
+        }
+
         if matches!(method, Method::Options) {
-            send_bytes(response_out, 204, "text/plain", "no-store", b"", false, None);
+            send_cors_preflight(response_out);
             return;
         }
 
-        if path.starts_with("/rpc/") || path == "/rpc" {
-            handle_rpc_proxy(&method, path, query, &request, response_out);
-            return;
-        }
+        // Rate-limited + API-key aware surface: /mcp, /api/v1/*, /rpc/*
+        if path == "/mcp" || path.starts_with("/api/v1/") || path.starts_with("/rpc/") || path == "/rpc" {
+            let auth_ctx = match auth::authenticate(&request) {
+                AuthResult::Ok(ctx) => ctx,
+                AuthResult::InvalidKey(msg) => {
+                    send_json(
+                        response_out,
+                        401,
+                        "no-store",
+                        &json!({ "error": msg, "code": "invalid_api_key" }),
+                        false,
+                    );
+                    return;
+                }
+            };
 
-        if path.starts_with("/api/v1/") {
-            handle_api_v1(&method, path, query, &request, response_out);
+            let cost = if matches!(method, Method::Post) && path == "/api/v1/verify" {
+                5
+            } else {
+                1
+            };
+            let rl = auth::check_rate_limit(&auth_ctx, cost);
+            CURRENT_META.with(|m| *m.borrow_mut() = Some((auth_ctx.clone(), rl.clone())));
+
+            if !rl.allowed {
+                if path == "/mcp" {
+                    send_json(
+                        response_out,
+                        429,
+                        "no-store",
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {
+                                "code": -32029,
+                                "message": format!("Rate limit exceeded ({} req/min). Retry after {}s or authenticate with an X-API-Key.", rl.limit, rl.retry_after_s)
+                            }
+                        }),
+                        false,
+                    );
+                } else {
+                    send_json(
+                        response_out,
+                        429,
+                        "no-store",
+                        &json!({
+                            "error": "rate_limit_exceeded",
+                            "limit_rpm": rl.limit,
+                            "retry_after_seconds": rl.retry_after_s,
+                            "hint": "Provide a Fortscan API key via X-API-Key or Authorization: Bearer for higher throughput."
+                        }),
+                        false,
+                    );
+                }
+                return;
+            }
+
+            if path == "/mcp" {
+                handle_mcp(&method, &request, &auth_ctx, response_out);
+                return;
+            }
+            if path.starts_with("/rpc/") || path == "/rpc" {
+                handle_rpc_proxy(&method, path, query, &request, response_out);
+                return;
+            }
+            handle_api_v1(&method, path, query, &request, &auth_ctx, response_out);
             return;
         }
 
@@ -129,7 +216,7 @@ fn resolve_chain_id(query: &str) -> u64 {
     }
 }
 
-fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
+pub fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
     let mut urls = Vec::new();
     let env_primary = if chain_id == 4134 {
         std::env::var("FORT_RPC_4134_URL").ok()
@@ -160,6 +247,100 @@ fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
         }
     }
     urls
+}
+
+/// Internal GET helper against Fortitude Archive RPC used by MCP tools and verifier.
+pub fn rpc_fetch_json(chain_id: u64, subpath_with_query: &str) -> Result<Value, String> {
+    let api_key = std::env::var("FORT_RPC_API_KEY").ok().filter(|s| !s.is_empty());
+    let upstreams = rpc_upstreams_for_chain(chain_id);
+    let mut last_err = "upstream Fortitude Archive RPC unavailable".to_string();
+
+    for base in &upstreams {
+        let full_url = format!("{base}{subpath_with_query}");
+        let mut hdrs: Vec<(&str, &str)> = vec![("accept", "application/json")];
+        if let Some(ref key) = api_key {
+            hdrs.push(("x-api-key", key.as_str()));
+        }
+        match http_client::send_request("GET", &full_url, &hdrs, None, http_client::MAX_HTTP_RESP_BYTES) {
+            Ok((st, bytes)) if (200..300).contains(&st) => {
+                return serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid upstream RPC JSON: {e}"));
+            }
+            Ok((st, _)) => last_err = format!("upstream RPC HTTP {st}"),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Internal POST helper against Fortitude Archive RPC used by MCP `fortscan_read_contract`.
+pub fn rpc_post_json(chain_id: u64, subpath: &str, payload: &Value) -> Result<Value, String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let api_key = std::env::var("FORT_RPC_API_KEY").ok().filter(|s| !s.is_empty());
+    let upstreams = rpc_upstreams_for_chain(chain_id);
+    let mut last_err = "upstream Fortitude Archive RPC unavailable".to_string();
+
+    for base in &upstreams {
+        let full_url = format!("{base}{subpath}");
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+        if let Some(ref key) = api_key {
+            hdrs.push(("x-api-key", key.as_str()));
+        }
+        match http_client::send_request(
+            "POST",
+            &full_url,
+            &hdrs,
+            Some(&body),
+            http_client::MAX_HTTP_RESP_BYTES,
+        ) {
+            Ok((st, bytes)) if (200..300).contains(&st) => {
+                return serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid upstream RPC JSON: {e}"));
+            }
+            Ok((st, bytes)) => {
+                last_err = format!(
+                    "upstream RPC HTTP {st}: {}",
+                    String::from_utf8_lossy(&bytes).chars().take(200).collect::<String>()
+                );
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn handle_mcp(method: &Method, request: &IncomingRequest, auth: &AuthContext, out: ResponseOutparam) {
+    if matches!(method, Method::Get) {
+        send_json(out, 200, "no-store", &mcp::mcp_info_json(auth), false);
+        return;
+    }
+    if !matches!(method, Method::Post) {
+        send_json(out, 405, "no-store", &json!({ "error": "use POST /mcp for JSON-RPC 2.0" }), false);
+        return;
+    }
+
+    let body = match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            send_json(
+                out,
+                413,
+                "no-store",
+                &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32000, "message": e } }),
+                false,
+            );
+            return;
+        }
+    };
+
+    let (status, resp_opt) = mcp::handle_jsonrpc(&body, auth);
+    match resp_opt {
+        Some(v) => send_json(out, status, "no-store", &v, false),
+        None => send_bytes(out, status, "application/json; charset=utf-8", "no-store", b"", false, None),
+    }
 }
 
 fn is_allowed_rpc_subpath(subpath: &str) -> bool {
@@ -325,7 +506,6 @@ fn handle_rpc_proxy(
                 return;
             }
             Ok((st, bytes)) => {
-                // Keep 404/503 body if all upstreams fail
                 last_status = st;
                 if !bytes.is_empty() && bytes[0] == b'{' {
                     last_body = bytes;
@@ -349,17 +529,114 @@ fn handle_rpc_proxy(
     );
 }
 
+pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str) -> Vec<Value> {
+    let mut hits: Vec<Value> = Vec::new();
+    let hex_clean = q_trim.trim_start_matches("0x").to_ascii_lowercase();
+
+    if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(Some(cm)) =
+            dynamodb::get_item_pk(ddb, chain_id, "commitments", "commitment", &hex_clean)
+        {
+            if let Some(tx_h) = cm["tx_hash"].as_str() {
+                hits.push(json!({
+                    "kind": "commitment",
+                    "id": hex_clean,
+                    "title": format!("Note Commitment 0x{}…", &hex_clean[..12]),
+                    "subtitle": format!("Block #{} · Tx 0x{}…", cm["block_height"], &tx_h[..tx_h.len().min(12)]),
+                    "route": format!("/tx/{tx_h}"),
+                    "badge": "COMMITMENT",
+                }));
+            }
+        }
+        if let Ok(Some(nf)) =
+            dynamodb::get_item_pk(ddb, chain_id, "nullifiers", "nullifier", &hex_clean)
+        {
+            if let Some(tx_h) = nf["tx_hash"].as_str() {
+                hits.push(json!({
+                    "kind": "nullifier",
+                    "id": hex_clean,
+                    "title": format!("Spent Nullifier 0x{}…", &hex_clean[..12]),
+                    "subtitle": format!("Block #{} · Tx 0x{}…", nf["block_height"], &tx_h[..tx_h.len().min(12)]),
+                    "route": format!("/tx/{tx_h}"),
+                    "badge": "NULLIFIER",
+                }));
+            }
+        }
+        if let Ok(acts) =
+            dynamodb::query_pk(ddb, chain_id, "tag_activity", "caller_tag", &hex_clean, 1, true, None)
+        {
+            if !acts.is_empty() {
+                hits.push(json!({
+                    "kind": "tag32",
+                    "id": hex_clean,
+                    "title": format!("Caller tag32 0x{}…", &hex_clean[..12]),
+                    "subtitle": "Indexed contract-scoped activity found",
+                    "route": format!("/tag/{hex_clean}"),
+                    "badge": "TAG32",
+                }));
+            }
+        }
+    } else if !q_trim.is_empty() {
+        let needle = q_trim.to_ascii_lowercase();
+        if let Ok(all) =
+            dynamodb::query_pk(ddb, chain_id, "directory", "category", "ALL", 100, true, None)
+        {
+            for c in all {
+                let addr = c["address"].as_str().unwrap_or("");
+                let name = c["name"].as_str().unwrap_or("");
+                let sym = c["symbol"].as_str().unwrap_or("");
+                if addr.to_ascii_lowercase().contains(&needle)
+                    || name.to_ascii_lowercase().contains(&needle)
+                    || sym.to_ascii_lowercase().contains(&needle)
+                {
+                    hits.push(json!({
+                        "kind": "contract",
+                        "id": addr,
+                        "title": if !sym.is_empty() { format!("{name} ({sym})") } else if !name.is_empty() { name.to_string() } else { addr.to_string() },
+                        "subtitle": addr,
+                        "route": format!("/contract/{addr}"),
+                        "badge": "CONTRACT",
+                    }));
+                }
+            }
+        }
+    }
+    hits
+}
+
 fn handle_api_v1(
     method: &Method,
     path: &str,
     query: &str,
     request: &IncomingRequest,
+    auth: &AuthContext,
     out: ResponseOutparam,
 ) {
     let chain_id = resolve_chain_id(query);
 
     if matches!(method, Method::Post) && path == "/api/v1/verify" {
-        handle_verify_proxy(request, out);
+        let body = match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "verified": false, "error": e }), false);
+                return;
+            }
+        };
+        let payload: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                send_json(
+                    out,
+                    400,
+                    "no-store",
+                    &json!({ "verified": false, "error": format!("invalid JSON payload: {e}") }),
+                    false,
+                );
+                return;
+            }
+        };
+        let (st, res) = verify::verify_and_publish(&payload, auth);
+        send_json(out, st, "no-store", &res, false);
         return;
     }
 
@@ -368,14 +645,46 @@ fn handle_api_v1(
         return;
     }
 
+    if path == "/api/v1/openapi.json" {
+        send_json(out, 200, "public, max-age=300", &mcp::openapi_json(), false);
+        return;
+    }
+
+    if path == "/api/v1/auth/me" {
+        send_json(
+            out,
+            200,
+            "no-store",
+            &json!({
+                "authenticated": auth.authenticated,
+                "label": auth.label,
+                "scopes": auth.scopes,
+                "rate_limit_rpm": auth.rate_limit_rpm,
+                "can_verify": auth.authenticated && auth.has_scope("verify"),
+            }),
+            false,
+        );
+        return;
+    }
+
     let limit = parse_query_param(query, "limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
 
-    // Verified source bundle from `/sources` S3 VFS + `verified_sources` DynamoDB table
+    // Verified source bundle from `/sources` S3 VFS -> S3 GetObject -> DynamoDB fallback
     if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
-        handle_get_verified_source(chain_id, addr, out);
+        match verify::load_verified_source(chain_id, addr) {
+            Ok(Some(bundle)) => send_json(
+                out,
+                200,
+                "public, max-age=60, stale-while-revalidate=3600",
+                &bundle,
+                false,
+            ),
+            Ok(None) => send_json(out, 404, "no-store", &json!({ "error": "verified source not found" }), false),
+            Err(e) => send_json(out, 400, "no-store", &json!({ "error": e }), false),
+        }
         return;
     }
 
@@ -414,8 +723,7 @@ fn handle_api_v1(
         let category = parse_query_param(query, "category")
             .unwrap_or("ALL")
             .to_ascii_uppercase();
-        match dynamodb::query_pk(&ddb, chain_id, "directory", "category", &category, limit, true, None)
-        {
+        match dynamodb::query_pk(&ddb, chain_id, "directory", "category", &category, limit, true, None) {
             Ok(items) => send_json(
                 out,
                 200,
@@ -508,8 +816,7 @@ fn handle_api_v1(
     if let Some(rest) = path.strip_prefix("/api/v1/tags/") {
         if let Some(tag_hex) = rest.strip_suffix("/activity") {
             let clean = tag_hex.trim_start_matches("0x").to_ascii_lowercase();
-            match dynamodb::query_pk(&ddb, chain_id, "tag_activity", "caller_tag", &clean, limit, true, None)
-            {
+            match dynamodb::query_pk(&ddb, chain_id, "tag_activity", "caller_tag", &clean, limit, true, None) {
                 Ok(items) => send_json(
                     out,
                     200,
@@ -549,168 +856,12 @@ fn handle_api_v1(
 
     if path == "/api/v1/search" {
         let q = url_decode(parse_query_param(query, "q").unwrap_or(""));
-        let q_trim = q.trim();
-        let mut hits: Vec<Value> = Vec::new();
-        let hex_clean = q_trim.trim_start_matches("0x").to_ascii_lowercase();
-
-        if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-            if let Ok(Some(cm)) =
-                dynamodb::get_item_pk(&ddb, chain_id, "commitments", "commitment", &hex_clean)
-            {
-                if let Some(tx_h) = cm["tx_hash"].as_str() {
-                    hits.push(json!({
-                        "kind": "commitment",
-                        "id": hex_clean,
-                        "title": format!("Note Commitment 0x{}…", &hex_clean[..12]),
-                        "subtitle": format!("Block #{} · Tx 0x{}…", cm["block_height"], &tx_h[..tx_h.len().min(12)]),
-                        "route": format!("/tx/{tx_h}"),
-                        "badge": "COMMITMENT",
-                    }));
-                }
-            }
-            if let Ok(Some(nf)) =
-                dynamodb::get_item_pk(&ddb, chain_id, "nullifiers", "nullifier", &hex_clean)
-            {
-                if let Some(tx_h) = nf["tx_hash"].as_str() {
-                    hits.push(json!({
-                        "kind": "nullifier",
-                        "id": hex_clean,
-                        "title": format!("Spent Nullifier 0x{}…", &hex_clean[..12]),
-                        "subtitle": format!("Block #{} · Tx 0x{}…", nf["block_height"], &tx_h[..tx_h.len().min(12)]),
-                        "route": format!("/tx/{tx_h}"),
-                        "badge": "NULLIFIER",
-                    }));
-                }
-            }
-            if let Ok(acts) =
-                dynamodb::query_pk(&ddb, chain_id, "tag_activity", "caller_tag", &hex_clean, 1, true, None)
-            {
-                if !acts.is_empty() {
-                    hits.push(json!({
-                        "kind": "tag32",
-                        "id": hex_clean,
-                        "title": format!("Caller tag32 0x{}…", &hex_clean[..12]),
-                        "subtitle": "Indexed contract-scoped activity found",
-                        "route": format!("/tag/{hex_clean}"),
-                        "badge": "TAG32",
-                    }));
-                }
-            }
-        } else if !q_trim.is_empty() {
-            let needle = q_trim.to_ascii_lowercase();
-            if let Ok(all) =
-                dynamodb::query_pk(&ddb, chain_id, "directory", "category", "ALL", 100, true, None)
-            {
-                for c in all {
-                    let addr = c["address"].as_str().unwrap_or("");
-                    let name = c["name"].as_str().unwrap_or("");
-                    let sym = c["symbol"].as_str().unwrap_or("");
-                    if addr.to_ascii_lowercase().contains(&needle)
-                        || name.to_ascii_lowercase().contains(&needle)
-                        || sym.to_ascii_lowercase().contains(&needle)
-                    {
-                        hits.push(json!({
-                            "kind": "contract",
-                            "id": addr,
-                            "title": if !sym.is_empty() { format!("{name} ({sym})") } else if !name.is_empty() { name.to_string() } else { addr.to_string() },
-                            "subtitle": addr,
-                            "route": format!("/contract/{addr}"),
-                            "badge": "CONTRACT",
-                        }));
-                    }
-                }
-            }
-        }
-
+        let hits = search_dynamodb(&ddb, chain_id, q.trim());
         send_json(out, 200, "public, max-age=5", &json!({ "hits": hits }), false);
         return;
     }
 
     send_json(out, 404, "no-store", &json!({ "error": "unknown api route" }), false);
-}
-
-fn handle_get_verified_source(chain_id: u64, addr_raw: &str, out: ResponseOutparam) {
-    let addr = addr_raw.trim().to_ascii_lowercase();
-    if !addr.starts_with("fort1") || !vfs::is_safe_rel_path(&addr) {
-        send_json(out, 400, "no-store", &json!({ "error": "invalid fort1 contract address" }), false);
-        return;
-    }
-
-    // 1. Check mounted `/sources` solid-storage S3 VFS first
-    let bundle_rel = format!("{chain_id}/{addr}/bundle.json");
-    if let Some(bytes) = vfs::read_vfs_file("sources", &bundle_rel) {
-        send_bytes(
-            out,
-            200,
-            "application/json; charset=utf-8",
-            "public, max-age=3600, stale-while-revalidate=86400",
-            &bytes,
-            false,
-            None,
-        );
-        return;
-    }
-
-    // 2. Fall back to `verified_sources` DynamoDB metadata
-    if let Some(ddb) = dynamodb::DynamoConfig::from_env() {
-        if let Ok(Some(mut meta)) =
-            dynamodb::get_item_pk(&ddb, chain_id, "verified_sources", "address", &addr)
-        {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("verified".to_string(), Value::Bool(true));
-            }
-            send_json(out, 200, "public, max-age=60", &meta, false);
-            return;
-        }
-    }
-
-    send_json(out, 404, "no-store", &json!({ "error": "verified source not found" }), false);
-}
-
-fn handle_verify_proxy(request: &IncomingRequest, out: ResponseOutparam) {
-    let body = match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
-        Ok(b) => b,
-        Err(e) => {
-            send_json(out, 413, "no-store", &json!({ "error": e }), false);
-            return;
-        }
-    };
-    let verifier_url = std::env::var("VERIFIER_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-
-    let Some(base) = verifier_url else {
-        send_json(
-            out,
-            503,
-            "no-store",
-            &json!({
-                "verified": false,
-                "error": "Sandboxed forc verifier worker (VERIFIER_URL) is not attached yet. Deploy fortscan/verifier and configure VERIFIER_URL."
-            }),
-            false,
-        );
-        return;
-    };
-
-    let target = format!("{base}/verify");
-    let mut hdrs: Vec<(&str, &str)> = vec![
-        ("content-type", "application/json"),
-        ("accept", "application/json"),
-    ];
-    let token = std::env::var("VERIFIER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
-    let bearer = token.as_ref().map(|t| format!("Bearer {t}"));
-    if let Some(ref b) = bearer {
-        hdrs.push(("authorization", b.as_str()));
-    }
-    match http_client::send_request("POST", &target, &hdrs, Some(&body), http_client::MAX_HTTP_RESP_BYTES)
-    {
-        Ok((st, bytes)) => {
-            send_bytes(out, st, "application/json; charset=utf-8", "no-store", &bytes, false, None)
-        }
-        Err(e) => send_json(out, 502, "no-store", &json!({ "verified": false, "error": e }), false),
-    }
 }
 
 fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutparam) {
@@ -725,7 +876,6 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
     }
 
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
-    // SPA client-side routes (e.g. /block/123, /contract/fort1..., /tx/0x...) serve index.html
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
         send_bytes(
             out,
@@ -812,6 +962,44 @@ fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, b
         &"permissions-policy".to_string(),
         &[b"camera=(), microphone=(), geolocation=()".to_vec()],
     );
+
+    CURRENT_META.with(|cell| {
+        if let Some((ref ctx, ref rl)) = *cell.borrow() {
+            let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+            let _ = headers.set(
+                &"access-control-expose-headers".to_string(),
+                &[b"X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Fortscan-Auth".to_vec()],
+            );
+            let _ = headers.set(&"x-ratelimit-limit".to_string(), &[rl.limit.to_string().into_bytes()]);
+            let _ = headers.set(&"x-ratelimit-remaining".to_string(), &[rl.remaining.to_string().into_bytes()]);
+            let _ = headers.set(&"x-ratelimit-reset".to_string(), &[rl.reset_epoch_s.to_string().into_bytes()]);
+            if !rl.allowed && rl.retry_after_s > 0 {
+                let _ = headers.set(&"retry-after".to_string(), &[rl.retry_after_s.to_string().into_bytes()]);
+            }
+            let auth_tag = if ctx.authenticated {
+                format!("key:{}", ctx.label)
+            } else {
+                "anonymous".to_string()
+            };
+            let _ = headers.set(&"x-fortscan-auth".to_string(), &[auth_tag.into_bytes()]);
+        }
+    });
+}
+
+fn send_cors_preflight(out: ResponseOutparam) {
+    let headers = Fields::new();
+    security_headers(&headers, "text/plain; charset=utf-8", "no-store", 0);
+    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    let _ = headers.set(
+        &"access-control-allow-methods".to_string(),
+        &[b"GET, POST, OPTIONS".to_vec()],
+    );
+    let _ = headers.set(
+        &"access-control-allow-headers".to_string(),
+        &[b"Content-Type, X-API-Key, Authorization, Mcp-Session-Id".to_vec()],
+    );
+    let _ = headers.set(&"access-control-max-age".to_string(), &[b"86400".to_vec()]);
+    write_response(out, 204, headers, b"", false);
 }
 
 fn send_json(out: ResponseOutparam, status: u16, cache_control: &str, value: &Value, is_head: bool) {

@@ -64,20 +64,20 @@ impl DynamoConfig {
     }
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     hex::encode(h.finalize())
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key");
     mac.update(msg);
     mac.finalize().into_bytes().to_vec()
 }
 
 /// Converts Unix timestamp (seconds) into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` UTC strings.
-fn format_amz_timestamps(secs: u64) -> (String, String) {
+pub fn format_amz_timestamps(secs: u64) -> (String, String) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -223,6 +223,69 @@ pub fn unmarshal_item_map(m: &Map<String, Value>) -> Map<String, Value> {
 
 pub fn unmarshal_item(v: &Value) -> Option<Value> {
     v.as_object().map(|m| Value::Object(unmarshal_item_map(m)))
+}
+
+pub fn marshal_attr(v: &Value) -> Value {
+    match v {
+        Value::Null => json!({ "NULL": true }),
+        Value::Bool(b) => json!({ "BOOL": b }),
+        Value::Number(n) => json!({ "N": n.to_string() }),
+        Value::String(s) => json!({ "S": s }),
+        Value::Array(arr) => json!({ "L": arr.iter().map(marshal_attr).collect::<Vec<_>>() }),
+        Value::Object(map) => {
+            let mut m = Map::with_capacity(map.len());
+            for (k, val) in map {
+                m.insert(k.clone(), marshal_attr(val));
+            }
+            json!({ "M": m })
+        }
+    }
+}
+
+pub fn marshal_item(v: &Value) -> Result<Map<String, Value>, String> {
+    let obj = v.as_object().ok_or_else(|| "DynamoDB item must be a JSON object".to_string())?;
+    let mut out = Map::with_capacity(obj.len());
+    for (k, val) in obj {
+        out.insert(k.clone(), marshal_attr(val));
+    }
+    Ok(out)
+}
+
+pub fn get_global_item_pk(
+    cfg: &DynamoConfig,
+    table_name: &str,
+    pk_name: &str,
+    pk_val: &str,
+) -> Result<Option<Value>, String> {
+    let mut key = Map::new();
+    key.insert(pk_name.to_string(), json!({ "S": pk_val }));
+    let resp = dynamodb_call(
+        cfg,
+        "GetItem",
+        &json!({
+            "TableName": table_name,
+            "Key": key,
+        }),
+    )?;
+    Ok(resp.get("Item").and_then(unmarshal_item))
+}
+
+pub fn put_item(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    item: &Value,
+) -> Result<(), String> {
+    let marshaled = marshal_item(item)?;
+    dynamodb_call(
+        cfg,
+        "PutItem",
+        &json!({
+            "TableName": cfg.table(chain_id, table_suffix),
+            "Item": marshaled,
+        }),
+    )?;
+    Ok(())
 }
 
 pub fn get_item_pk(

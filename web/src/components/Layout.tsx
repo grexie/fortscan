@@ -50,8 +50,9 @@ const DROPDOWNS: DropdownGroup[] = [
   {
     id: "developers",
     label: "Developers",
-    paths: ["/verify"],
+    paths: ["/verify", "/developers", "/api"],
     items: [
+      { to: "/developers", label: "API, MCP & CLI Docs" },
       { to: "/verify", label: "Verify Contract Source" },
       { to: "https://github.com/grexie/fortscan", label: "Fortscan GitHub", external: true },
       { to: "https://fortitude.grexie.com", label: "Fortitude Protocol", external: true },
