@@ -88,12 +88,12 @@ export const DevelopersPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div>
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Fortscan API, MCP Server &amp; CLI Verification
           </h1>
-          <p className="mt-1 text-[12.5px] text-[#6C757D] dark:text-[#8B949E]">
+          <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
             Rate-limited REST API and Streamable HTTP MCP endpoint wired directly into{" "}
             <code>forc</code> and <code>fort deploy --verify</code>.
           </p>
@@ -116,21 +116,21 @@ export const DevelopersPage: React.FC = () => {
         <div className="fs-card p-4">
           <div className="fs-label">Anonymous Tier</div>
           <div className="mt-1 font-mono text-[16px] font-semibold">60 req / min</div>
-          <div className="mt-1 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+          <div className="mt-1 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             Read-only REST, Archive RPC proxy &amp; read-only MCP tools (per client IP).
           </div>
         </div>
         <div className="fs-card p-4">
           <div className="fs-label">API Key (read scope)</div>
           <div className="mt-1 font-mono text-[16px] font-semibold">600 req / min</div>
-          <div className="mt-1 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+          <div className="mt-1 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             Pass <code>X-API-Key: fs_live_...</code> or <code>Authorization: Bearer</code>.
           </div>
         </div>
         <div className="fs-card p-4">
           <div className="fs-label">API Key (verify scope)</div>
           <div className="mt-1 font-mono text-[16px] font-semibold">1,200 req / min</div>
-          <div className="mt-1 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+          <div className="mt-1 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             Unlocks <code>POST /api/v1/verify</code>, MCP <code>fortscan_verify_contract</code> &amp;{" "}
             <code>fort deploy --verify</code>.
           </div>
@@ -139,8 +139,8 @@ export const DevelopersPage: React.FC = () => {
 
       {/* Interactive API Key & Rate-Limit Tester */}
       <div className="fs-card p-4 space-y-3">
-        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#111827] dark:text-white">
-          <KeyRound className="h-4 w-4 text-[#0784C3] dark:text-[#58A6FF]" />
+        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#111113] dark:text-white">
+          <KeyRound className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
           Test API Key &amp; Rate-Limit Status (<code>GET /api/v1/auth/me</code>)
         </div>
         <form onSubmit={checkApiKey} className="flex flex-wrap gap-2">
@@ -156,7 +156,7 @@ export const DevelopersPage: React.FC = () => {
           </button>
         </form>
         {authResp && (
-          <div className="rounded-md border border-[#E5E7EB] bg-[#F8F9FA] p-3 font-mono text-[12px] dark:border-[#242830] dark:bg-[#171A21]">
+          <div className="rounded-md border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[12px] dark:border-[#242830] dark:bg-[#171A21]">
             <div className="flex flex-wrap items-center gap-3">
               <span className="inline-flex items-center gap-1 font-semibold">
                 {authResp.status === 200 ? (
@@ -180,7 +180,7 @@ export const DevelopersPage: React.FC = () => {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="fs-card overflow-hidden">
           <div className="fs-card-header">
-            <span className="text-[13px] font-semibold text-[#111827] dark:text-white">
+            <span className="text-[13px] font-semibold text-[#111113] dark:text-white">
               Streamable HTTP MCP Config (<code>POST /mcp</code>)
             </span>
             <CopyButton value={MCP_CONFIG} label="Copy JSON" />
@@ -192,8 +192,8 @@ export const DevelopersPage: React.FC = () => {
 
         <div className="fs-card overflow-hidden">
           <div className="fs-card-header">
-            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#111827] dark:text-white">
-              <Terminal className="h-3.5 w-3.5 text-[#6C757D]" />
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
+              <Terminal className="h-3.5 w-3.5 text-[#71717A]" />
               <code>forc</code> &amp; <code>fort deploy --verify</code> CLI
             </span>
             <CopyButton value={CLI_SNIPPETS} label="Copy Commands" />
@@ -207,10 +207,10 @@ export const DevelopersPage: React.FC = () => {
       {/* MCP Tools Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
             MCP Tools ({MCP_TOOLS.length})
           </h2>
-          <span className="font-mono text-[11.5px] text-[#6C757D]">POST https://fortscan.grexie.com/mcp</span>
+          <span className="font-mono text-[11.5px] text-[#71717A]">POST https://fortscan.grexie.com/mcp</span>
         </div>
         <div className="overflow-x-auto">
           <table className="fs-table">
@@ -224,7 +224,7 @@ export const DevelopersPage: React.FC = () => {
             <tbody>
               {MCP_TOOLS.map((t) => (
                 <tr key={t.name}>
-                  <td className="font-mono font-medium text-[#111827] dark:text-white">{t.name}</td>
+                  <td className="font-mono font-medium text-[#111113] dark:text-white">{t.name}</td>
                   <td>
                     <span className={t.scope === "verify" ? "fs-pill-certified" : "fs-pill-muted"}>
                       {t.scope}
@@ -241,10 +241,10 @@ export const DevelopersPage: React.FC = () => {
       {/* REST API Endpoints Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
             REST API Endpoints
           </h2>
-          <span className="font-mono text-[11.5px] text-[#6C757D]">Base URL: https://fortscan.grexie.com</span>
+          <span className="font-mono text-[11.5px] text-[#71717A]">Base URL: https://fortscan.grexie.com</span>
         </div>
         <div className="overflow-x-auto">
           <table className="fs-table">
@@ -264,8 +264,8 @@ export const DevelopersPage: React.FC = () => {
                       {ep.method}
                     </span>
                   </td>
-                  <td className="font-mono text-[12.5px] text-[#111827] dark:text-white">{ep.path}</td>
-                  <td className="font-mono text-[12px] text-[#6C757D]">{ep.scope}</td>
+                  <td className="font-mono text-[12.5px] text-[#111113] dark:text-white">{ep.path}</td>
+                  <td className="font-mono text-[12px] text-[#71717A]">{ep.scope}</td>
                   <td className="text-[#4B5563] dark:text-[#9CA3AF]">{ep.desc}</td>
                 </tr>
               ))}

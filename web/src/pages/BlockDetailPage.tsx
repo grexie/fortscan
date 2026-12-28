@@ -71,7 +71,7 @@ export const BlockDetailPage: React.FC = () => {
 
   if (loading) {
     return (
-      <div className="fs-card p-10 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+      <div className="fs-card p-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
         Loading block {heightOrHash}…
       </div>
     );
@@ -83,7 +83,7 @@ export const BlockDetailPage: React.FC = () => {
         <div className="text-[14px] font-semibold text-[#DC2626] dark:text-[#F87171]">
           Unable to load block {heightOrHash}
         </div>
-        <p className="mt-1 text-[12.5px] text-[#6C757D] dark:text-[#8B949E]">{error}</p>
+        <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">{error}</p>
         <Link to="/blocks" className="fs-btn-secondary mt-4 inline-flex">
           Back to Blocks
         </Link>
@@ -128,10 +128,10 @@ export const BlockDetailPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
-            Block <span className="font-mono text-[#6C757D] dark:text-[#8B949E]">#{h.height.toLocaleString()}</span>
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
+            Block <span className="font-mono text-[#71717A] dark:text-[#8B949E]">#{h.height.toLocaleString()}</span>
           </h1>
           <PrivacyBadge kind="certified" label={cert ? "Finalized" : `Protocol V${h.protocol_version}`} />
         </div>
@@ -159,8 +159,8 @@ export const BlockDetailPage: React.FC = () => {
               onClick={() => setTab(t.id)}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
                 active
-                  ? "bg-[#0784C3] text-white dark:bg-[#0969DA]"
-                  : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
+                  ? "bg-[#4E2A9E] text-white dark:bg-[#4E2A9E]"
+                  : "border border-[#E5E5E0] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
               }`}
             >
               {t.label}
@@ -169,7 +169,7 @@ export const BlockDetailPage: React.FC = () => {
                   className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] ${
                     active
                       ? "bg-white/20 text-white"
-                      : "bg-[#F3F4F6] text-[#6C757D] dark:bg-[#1F242E] dark:text-[#8B949E]"
+                      : "bg-[#F3F4F6] text-[#71717A] dark:bg-[#1F242E] dark:text-[#8B949E]"
                   }`}
                 >
                   {t.count}
@@ -214,7 +214,7 @@ export const BlockDetailPage: React.FC = () => {
             { label: "Proposer (ML-DSA-65)", val: <HashText value={h.proposer} full /> },
             {
               label: "BFT Round & Protocol",
-              val: `Round ${h.round ?? 0} · Protocol V${h.protocol_version} · Chain ${h.chain_id}`,
+              val: `Round ${h.round ?? 0}, Protocol V${h.protocol_version}, Chain ${h.chain_id}`,
             },
             {
               label: "Base Fee Burned",
@@ -232,13 +232,13 @@ export const BlockDetailPage: React.FC = () => {
                   {cert.attestations.length} ML-DSA-65 validator signatures
                 </span>
               ) : (
-                <span className="text-[#6C757D]">Not available</span>
+                <span className="text-[#71717A]">Not available</span>
               ),
             },
           ].map((row) => (
             <div key={row.label} className="grid grid-cols-1 gap-1 px-4 py-3 md:grid-cols-12">
-              <div className="text-[#6C757D] md:col-span-3 dark:text-[#8B949E]">{row.label}:</div>
-              <div className="md:col-span-9 text-[#111827] dark:text-[#EAECEF]">{row.val}</div>
+              <div className="text-[#71717A] md:col-span-3 dark:text-[#8B949E]">{row.label}:</div>
+              <div className="md:col-span-9 text-[#111113] dark:text-[#EAECEF]">{row.val}</div>
             </div>
           ))}
         </div>
@@ -247,7 +247,7 @@ export const BlockDetailPage: React.FC = () => {
       {tab === "txs" && (
         <div className="fs-card overflow-hidden">
           {!block.txs?.length ? (
-            <div className="px-4 py-10 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+            <div className="px-4 py-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
               Empty consensus block (0 transactions).
             </div>
           ) : (
@@ -273,7 +273,7 @@ export const BlockDetailPage: React.FC = () => {
                       : undefined;
                     return (
                       <tr key={txHash || idx}>
-                        <td className="font-mono text-[#6C757D]">{idx}</td>
+                        <td className="font-mono text-[#71717A]">{idx}</td>
                         <td>
                           <HashText value={`0x${txHash}`} to={`/tx/${txHash}`} />
                         </td>
@@ -290,7 +290,7 @@ export const BlockDetailPage: React.FC = () => {
                           {target ? (
                             <HashText value={target} to={`/contract/${target}`} />
                           ) : (
-                            <span className="text-[#6C757D]">Shielded Note Pool</span>
+                            <span className="text-[#71717A]">Shielded Note Pool</span>
                           )}
                         </td>
                         <td className="font-mono tabular-nums">
@@ -321,10 +321,10 @@ export const BlockDetailPage: React.FC = () => {
         <div className="fs-card p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
                 BFT FinalityCertificate (ML-DSA-65 Quorum)
               </h2>
-              <p className="mt-0.5 text-[12.5px] text-[#6C757D] dark:text-[#8B949E]">
+              <p className="mt-0.5 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
                 Verify ML-DSA-65 validator signatures and unified <code>state_root</code> directly in
                 your browser.
               </p>
@@ -366,7 +366,7 @@ export const BlockDetailPage: React.FC = () => {
           )}
 
           {cert ? (
-            <div className="divide-y divide-[#F0F1F3] rounded-lg border border-[#E5E7EB] dark:divide-[#1E222A] dark:border-[#242830]">
+            <div className="divide-y divide-[#F0F1F3] rounded-lg border border-[#E5E5E0] dark:divide-[#1E222A] dark:border-[#242830]">
               {cert.attestations.map((att, idx) => (
                 <div
                   key={att.validator + idx}
@@ -378,7 +378,7 @@ export const BlockDetailPage: React.FC = () => {
               ))}
             </div>
           ) : (
-            <div className="text-[13px] text-[#6C757D]">
+            <div className="text-[13px] text-[#71717A]">
               No finality certificate available for this block height.
             </div>
           )}
@@ -389,7 +389,7 @@ export const BlockDetailPage: React.FC = () => {
         <div className="fs-card divide-y divide-[#F0F1F3] text-[13px] dark:divide-[#1E222A]">
           {stateRoots.map((r) => (
             <div key={r.key} className="grid grid-cols-1 gap-1 px-4 py-3 md:grid-cols-12">
-              <div className="flex items-center gap-2 text-[#6C757D] md:col-span-4 dark:text-[#8B949E]">
+              <div className="flex items-center gap-2 text-[#71717A] md:col-span-4 dark:text-[#8B949E]">
                 <span>{r.label}</span>
                 <span className="rounded bg-[#F3F4F6] px-1.5 py-0.5 font-mono text-[10px] dark:bg-[#1F242E]">
                   {r.since}

@@ -178,9 +178,13 @@ export function verifySupplySnapshotClientSide(
 
   const isMonetaryPolicyChain = chainId === 4134 || chainId === 4314;
   const totalBurns = baseBurn + contractBurn;
-  const expectedEmitted = g + vr;
+  const treasuryVested = grx + eco + com + sec + sponsored;
+  // Support canonical v0.9+ accounting (genesis_initial_minted == 0, total_emitted includes
+  // vested releases) as well as legacy pre-v0.9 snapshots where genesis_initial_minted == 40M.
+  const isLegacyPrefunded = g > 0n && totalEmitted === g + vr;
+  const expectedEmitted = isLegacyPrefunded ? g + vr : g + treasuryVested + vr;
   const expectedNet =
-    isMonetaryPolicyChain && g > 0n
+    chainId === 4134 && totalEmitted >= totalBurns
       ? totalEmitted - totalBurns
       : totalEmitted > totalBurns
         ? totalEmitted - totalBurns
@@ -195,7 +199,7 @@ export function verifySupplySnapshotClientSide(
     {
       label: "40M Genesis Vesting Cap (10M Grexie + 30M DAO)",
       passed:
-        g <= GENESIS_VESTING_CAP &&
+        (isLegacyPrefunded ? g <= GENESIS_VESTING_CAP : g + treasuryVested <= GENESIS_VESTING_CAP) &&
         grx <= 10_000_000n * FORT_BASE &&
         eco <= 15_000_000n * FORT_BASE &&
         com <= 5_000_000n * FORT_BASE &&
@@ -211,11 +215,13 @@ export function verifySupplySnapshotClientSide(
     {
       label: "Emission Accounting Equation",
       passed: totalEmitted === expectedEmitted,
-      detail: "total_emitted == genesis_initial_minted + validator_rewards_emitted",
+      detail: isLegacyPrefunded
+        ? "total_emitted == genesis_initial_minted + validator_rewards_emitted (pre-v0.9)"
+        : "total_emitted == genesis_initial_minted + treasury_vested_emitted + validator_rewards_emitted",
     },
     {
       label: "Net Burn Conservation Equation",
-      passed: issuedNet === expectedNet && (!(isMonetaryPolicyChain && g > 0n) || custody <= issuedNet),
+      passed: issuedNet === expectedNet && (!(isMonetaryPolicyChain && issuedNet > 0n) || custody <= issuedNet),
       detail: "issued_net_of_burns == total_emitted - total_base_fee_burned - total_contract_burned",
     },
   ];
@@ -228,6 +234,57 @@ export function verifySupplySnapshotClientSide(
     matchesHeaderRoot: normHeader ? computed === normHeader : false,
     invariantsPassed: checks.every((c) => c.passed),
     checks,
+  };
+}
+
+export interface VestedSupplyBreakdown {
+  treasuryVested: bigint;
+  validatorRewards: bigint;
+  totalBurns: bigint;
+  circulatingVested: bigint;
+  lockedUnvested: bigint;
+}
+
+/**
+ * Separates actually vested & circulating supply from time-locked unvested
+ * genesis vesting principal (`genesis_initial_minted` = 40M prefunded schedule).
+ */
+export function computeVestedSupplyBreakdown(
+  snap?: SupplySnapshotJson | null
+): VestedSupplyBreakdown {
+  if (!snap) {
+    return {
+      treasuryVested: 0n,
+      validatorRewards: 0n,
+      totalBurns: 0n,
+      circulatingVested: 0n,
+      lockedUnvested: 0n,
+    };
+  }
+  const scheduleCap =
+    BigInt(snap.genesis_initial_minted || "0") > 0n
+      ? BigInt(snap.genesis_initial_minted || "0")
+      : GENESIS_VESTING_CAP;
+  const validatorRewards = BigInt(snap.validator_rewards_emitted || "0");
+  const treasuryVested =
+    BigInt(snap.ecosystem_grants_emitted || "0") +
+    BigInt(snap.community_adoption_emitted || "0") +
+    BigInt(snap.security_research_emitted || "0") +
+    BigInt(snap.sponsored_transactions_emitted || "0") +
+    BigInt(snap.grexie_treasury_emitted || "0");
+  const totalBurns =
+    BigInt(snap.total_base_fee_burned || "0") +
+    BigInt(snap.total_contract_burned || "0");
+  const grossCirculating = treasuryVested + validatorRewards;
+  const circulatingVested = grossCirculating > totalBurns ? grossCirculating - totalBurns : 0n;
+  const lockedUnvested =
+    scheduleCap > treasuryVested ? scheduleCap - treasuryVested : 0n;
+  return {
+    treasuryVested,
+    validatorRewards,
+    totalBurns,
+    circulatingVested,
+    lockedUnvested,
   };
 }
 

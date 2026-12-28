@@ -457,7 +457,7 @@ export const fortscanApi = {
           id: hexClean,
           title: `Transaction 0x${hexClean.slice(0, 12)}…`,
           subtitle: txRes.value.block_height
-            ? `Block #${txRes.value.block_height.toLocaleString()} · ${txRes.value.status}`
+            ? `Block #${txRes.value.block_height.toLocaleString()}, ${txRes.value.status}`
             : txRes.value.status,
           route: `/tx/${hexClean}`,
           badge: "TX",

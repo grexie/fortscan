@@ -4,9 +4,9 @@ import { fortscanApi } from "../api/client";
 import type { SupplyResponse } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
-import { PrivacyBadge } from "../components/PrivacyBadge";
 import { formatUnits } from "../codec/fip4";
 import {
+  computeVestedSupplyBreakdown,
   MAX_SUPPLY_CAP,
   verifySupplySnapshotClientSide,
   type SupplyVerificationResult,
@@ -27,7 +27,6 @@ export const SupplyPage: React.FC = () => {
   );
   const [loading, setLoading] = useState(!ctxSupply);
 
-  // React immediately to live WebSocket supply updates from AppContext
   useEffect(() => {
     if (!ctxSupply) return;
     setSupply(ctxSupply);
@@ -42,7 +41,6 @@ export const SupplyPage: React.FC = () => {
     );
   }, [ctxSupply]);
 
-  // Only perform a one-shot HTTP fallback if WebSocket isn't live and no supply snapshot exists yet
   useEffect(() => {
     if (ctxSupply || wsState === "live") return;
     let active = true;
@@ -74,128 +72,157 @@ export const SupplyPage: React.FC = () => {
   }, [chainId, ctxSupply, wsState]);
 
   const snap = supply?.snapshot;
-  const totalEmitted = BigInt(snap?.total_emitted || "0");
+  const breakdown = computeVestedSupplyBreakdown(snap);
   const pending = BigInt(snap?.validator_pending_liabilities || "0");
-  const totalBurns =
-    BigInt(snap?.total_base_fee_burned || "0") + BigInt(snap?.total_contract_burned || "0");
-  const issuedPct = Math.min(100, Number((totalEmitted * 10_000n) / MAX_SUPPLY_CAP) / 100);
-  const pendingPct = Math.min(100 - issuedPct, Number((pending * 10_000n) / MAX_SUPPLY_CAP) / 100);
+
+  const circulatingPct = Math.min(
+    100,
+    Number((breakdown.circulatingVested * 10_000n) / MAX_SUPPLY_CAP) / 100
+  );
+  const lockedPct = Math.min(
+    100 - circulatingPct,
+    Number((breakdown.lockedUnvested * 10_000n) / MAX_SUPPLY_CAP) / 100
+  );
+  const pendingPct = Math.min(
+    100 - circulatingPct - lockedPct,
+    Number((pending * 10_000n) / MAX_SUPPLY_CAP) / 100
+  );
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
+        <div>
+          <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
             FIP-104 Certified Supply
           </h1>
-          <PrivacyBadge kind="certified" label="100M Hard Cap" />
+          <p className="mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
+            Vested circulating supply verified against the consensus header supply root. Unvested genesis vesting balances are tracked separately.
+          </p>
         </div>
-        <span className="font-mono text-[12px] text-[#6C757D]">
-          {verifyResult?.schemaVersion ?? "fort:supply:v1 / v2"} · FIP-100 / FIP-101 / FIP-116
+        <span className="font-mono text-[12px] text-[#71717A]">
+          {verifyResult?.schemaVersion ?? "fort:supply:v2:"} (100M hard cap)
         </span>
       </div>
 
-      {/* 3-Allocation Monetary Policy Strip (FIP-100 / FIP-116) */}
+      {/* 3-Allocation Monetary Policy Strip */}
       <div className="fs-card overflow-hidden">
-        <div className="grid grid-cols-1 divide-y divide-[#ECEEF1] md:grid-cols-3 md:divide-x md:divide-y-0 dark:divide-[#20242C]">
+        <div className="grid grid-cols-1 divide-y divide-[#E5E5E0] md:grid-cols-3 md:divide-x md:divide-y-0 dark:divide-[#262932]">
           <div className="p-4">
             <div className="fs-label">60% Permissionless Rewards</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">60,000,000 FORT</div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
-              Unminted at genesis · Earned via 5 useful-work pillars
+            <div className="mt-0.5 text-[12px] text-[#71717A]">
+              Unminted at genesis, earned via 5 useful-work pillars
             </div>
           </div>
           <div className="p-4">
             <div className="fs-label">30% Fortitude Grants DAO (FIP-116)</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">30,000,000 FORT</div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
-              4 ring-fenced 20y linear pools (15M / 5M / 5M / 5M)
+            <div className="mt-0.5 text-[12px] text-[#71717A]">
+              4 ring-fenced 20-year linear pools (15M / 5M / 5M / 5M)
             </div>
           </div>
           <div className="p-4">
             <div className="fs-label">10% Grexie Development Treasury</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">10,000,000 FORT</div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+            <div className="mt-0.5 text-[12px] text-[#71717A]">
               1 immutable 10-year linear vesting contract
             </div>
           </div>
         </div>
       </div>
 
-      {/* 100M Supply Bar */}
-      <div className="fs-card p-5 space-y-3.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
+      {/* 100M Supply Bar (Separating Vested Circulating vs Time-Locked Vesting) */}
+      <div className="fs-card space-y-4 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-4">
           <div>
-            <div className="fs-label">Issued Net of Burns</div>
-            <div className="mt-1 font-mono text-[20px] font-semibold tabular-nums text-[#111827] dark:text-white">
-              {snap ? `${formatUnits(snap.issued_net_of_burns, 18, 4)} FORT` : loading ? "Loading…" : "0 FORT"}
-              <span className="ml-2 text-[13px] font-normal text-[#6C757D]">
-                / 100,000,000 FORT
+            <div className="fs-label">Vested Circulating Supply (Net of Burns)</div>
+            <div className="mt-1 font-mono text-[22px] font-bold tabular-nums text-[#111113] dark:text-white">
+              {snap
+                ? `${formatUnits(breakdown.circulatingVested, 18, 4)} FORT`
+                : loading
+                  ? "Loading..."
+                  : "0 FORT"}
+              <span className="ml-2 text-[13px] font-normal text-[#71717A]">
+                / 100,000,000 FORT max
               </span>
             </div>
           </div>
-          <span className="fs-pill-certified font-mono">
-            {supply?.certified ? "Header Certified" : supply?.status || "FIP-104"}
-          </span>
+          <div className="text-right">
+            <div className="fs-label">Time-Locked Vesting (Unvested)</div>
+            <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+              {snap ? `${formatUnits(breakdown.lockedUnvested, 18, 2)} FORT` : "-"}
+            </div>
+          </div>
         </div>
 
-        <div className="h-3 w-full overflow-hidden rounded-full bg-[#ECEEF1] dark:bg-[#20242C]">
+        <div className="h-3 w-full overflow-hidden rounded-full bg-[#ECECE7] dark:bg-[#22252E]">
           <div className="flex h-full">
             <div
-              className="bg-[#0784C3] transition-all dark:bg-[#58A6FF]"
-              style={{ width: `${Math.max(issuedPct, snap ? 0.5 : 0)}%` }}
+              className="bg-[#111113] transition-all dark:bg-[#F4F4F5]"
+              style={{ width: `${Math.max(circulatingPct, snap ? 0.5 : 0)}%` }}
+              title="Vested circulating supply"
             />
             <div
-              className="bg-[#198754] transition-all dark:bg-[#56D39A]"
+              className="bg-[#A1A1AA] transition-all dark:bg-[#52525B]"
+              style={{ width: `${lockedPct}%` }}
+              title="Unvested time-locked vesting schedule"
+            />
+            <div
+              className="bg-[#157347] transition-all dark:bg-[#6EE7B7]"
               style={{ width: `${pendingPct}%` }}
+              title="Pending maturing validator rewards"
             />
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+        <div className="flex flex-wrap gap-5 text-[12px] text-[#52525B] dark:text-[#9CA3AF]">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm bg-[#0784C3] dark:bg-[#58A6FF]" />
-            Emitted ({issuedPct.toFixed(2)}%)
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#111113] dark:bg-[#F4F4F5]" />
+            Vested circulating ({circulatingPct.toFixed(2)}%)
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm bg-[#198754] dark:bg-[#56D39A]" />
-            Pending 168-Epoch Maturity ({pendingPct.toFixed(2)}%)
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#A1A1AA] dark:bg-[#52525B]" />
+            Time-locked unvested ({lockedPct.toFixed(2)}%)
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-sm bg-[#D1D5DB] dark:bg-[#2F3541]" />
-            Unminted Headroom ({Math.max(0, 100 - issuedPct - pendingPct).toFixed(2)}%)
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#157347] dark:bg-[#6EE7B7]" />
+            Pending 168-epoch rewards ({pendingPct.toFixed(2)}%)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#ECECE7] dark:bg-[#22252E]" />
+            Unminted rewards pool ({Math.max(0, 100 - circulatingPct - lockedPct - pendingPct).toFixed(2)}%)
           </span>
         </div>
       </div>
 
       {/* In-Browser supply_root Check */}
       {verifyResult && (
-        <div className="fs-card p-5 space-y-3.5 text-[12.5px]">
+        <div className="fs-card space-y-3.5 p-5 text-[12.5px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="font-semibold text-[#111827] dark:text-white">
+            <div className="font-semibold text-[#111113] dark:text-white">
               In-Browser <code>supply_root</code> Verification
             </div>
             <span
               className={
                 verifyResult.invariantsPassed && verifyResult.matchesReportedRoot
                   ? "fs-pill-shielded"
-                  : "rounded border border-[#F5C2C7] bg-[#F8D7DA] px-2 py-0.5 text-[11px] font-medium text-[#842029]"
+                  : "rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#991B1B]"
               }
             >
               {verifyResult.invariantsPassed && verifyResult.matchesReportedRoot
-                ? "All 5 Invariants + Root Verified"
-                : "Verification Mismatch"}
+                ? "All 5 invariants and root verified"
+                : "Verification mismatch"}
             </span>
           </div>
 
-          <div className="space-y-1.5 rounded-lg border border-[#E5E7EB] bg-[#F8F9FA] p-3 dark:border-[#242830] dark:bg-[#171A21]">
+          <div className="space-y-1.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 dark:border-[#262932] dark:bg-[#191C22]">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[#6C757D]">Recomputed supply_root:</span>
+              <span className="text-[#71717A]">Recomputed supply_root:</span>
               <HashText value={verifyResult.computedSupplyRoot} full />
             </div>
             {supply?.header_supply_root && (
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[#6C757D]">BlockHeader supply_root:</span>
+                <span className="text-[#71717A]">BlockHeader supply_root:</span>
                 <HashText value={supply.header_supply_root} full />
               </div>
             )}
@@ -205,16 +232,16 @@ export const SupplyPage: React.FC = () => {
             {verifyResult.checks.map((c) => (
               <div
                 key={c.label}
-                className="flex items-start gap-2 rounded-md border border-[#E5E7EB] p-2.5 dark:border-[#242830]"
+                className="flex items-start gap-2 rounded-lg border border-[#E5E5E0] p-2.5 dark:border-[#262932]"
               >
                 {c.passed ? (
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#198754] dark:text-[#56D39A]" />
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#157347] dark:text-[#6EE7B7]" />
                 ) : (
-                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]" />
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#B91C1C]" />
                 )}
                 <div>
-                  <div className="font-medium text-[#111827] dark:text-white">{c.label}</div>
-                  <div className="text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">{c.detail}</div>
+                  <div className="font-medium text-[#111113] dark:text-white">{c.label}</div>
+                  <div className="text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">{c.detail}</div>
                 </div>
               </div>
             ))}
@@ -225,7 +252,7 @@ export const SupplyPage: React.FC = () => {
       {/* Counter Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
             Canonical SupplySnapshot Counters
           </h2>
         </div>
@@ -240,31 +267,30 @@ export const SupplyPage: React.FC = () => {
             </thead>
             <tbody>
               {[
-                { k: "genesis_initial_minted", label: "Genesis Vesting Principal (40M Cap · 5 Contracts)", v: snap?.genesis_initial_minted ?? "0" },
-                { k: "validator_rewards_emitted", label: "Validator & Useful-Work Rewards (60M Cap)", v: snap?.validator_rewards_emitted ?? "0" },
+                { k: "circulating_vested_derived", label: "Vested Circulating Supply (Net of Burns)", v: breakdown.circulatingVested.toString() },
+                { k: "locked_unvested_derived", label: "Time-Locked Unvested Genesis Principal", v: breakdown.lockedUnvested.toString() },
+                { k: "ecosystem_grants_emitted", label: "DAO Pool 1: Ecosystem Development Vested (15M cap, 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
+                { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Vested (5M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
+                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Vested (5M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
+                { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Vested (5M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
+                { k: "grexie_treasury_emitted", label: "Grexie Development Treasury Vested (10M cap, 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
+                { k: "validator_rewards_emitted", label: "Validator and Useful-Work Rewards (60M cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },
-                { k: "grexie_treasury_emitted", label: "FIP-101 Grexie Development Treasury (10M Cap · 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
-                { k: "ecosystem_grants_emitted", label: "FIP-116 DAO Pool 1: Ecosystem Development (15M Cap · 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
-                { k: "community_adoption_emitted", label: "FIP-116 DAO Pool 2: Community Adoption (5M Cap · 20y)", v: snap?.community_adoption_emitted ?? "0" },
-                { k: "security_research_emitted", label: "FIP-116 DAO Pool 3: Security & Research (5M Cap · 20y)", v: snap?.security_research_emitted ?? "0" },
-                { k: "sponsored_transactions_emitted", label: "FIP-116 DAO Pool 4: FIP-103 Sponsored Transactions (5M Cap · 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
+                { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },
                 { k: "total_base_fee_burned", label: "Total Base Fees Burned (FIP-1559)", v: snap?.total_base_fee_burned ?? "0" },
                 { k: "total_contract_burned", label: "Total Contract Custody Burned (FIP-115)", v: snap?.total_contract_burned ?? "0" },
-                { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },
                 { k: "total_priority_tips_paid", label: "Cumulative Priority Tips (Supply-Neutral)", v: snap?.total_priority_tips_paid ?? "0" },
-                { k: "total_emitted", label: "Total Emitted", v: snap?.total_emitted ?? "0" },
-                { k: "issued_net_of_burns", label: "Issued Net of Burns", v: snap?.issued_net_of_burns ?? "0" },
-                { k: "total_burns_derived", label: "Combined Protocol + Contract Burns", v: totalBurns.toString() },
+                { k: "genesis_initial_minted", label: "Genesis Prefunded Vesting Schedule Cap (40M total)", v: snap?.genesis_initial_minted ?? "0" },
               ].map((row) => (
                 <tr key={row.k}>
                   <td>
-                    <div className="font-medium text-[#111827] dark:text-white">{row.label}</div>
-                    <div className="font-mono text-[11px] text-[#6C757D]">{row.k}</div>
+                    <div className="font-medium text-[#111113] dark:text-[#F4F4F5]">{row.label}</div>
+                    <div className="font-mono text-[11px] text-[#71717A]">{row.k}</div>
                   </td>
                   <td className="font-mono font-medium tabular-nums">
-                    {formatUnits(row.v, 18, 6)} FORT
+                    {formatUnits(row.v, 18, 4)} FORT
                   </td>
-                  <td className="text-right font-mono text-[12px] tabular-nums text-[#6C757D] dark:text-[#8B949E]">
+                  <td className="text-right font-mono text-[11.5px] tabular-nums text-[#71717A]">
                     {row.v}
                   </td>
                 </tr>

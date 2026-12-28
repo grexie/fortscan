@@ -20,8 +20,8 @@ export const TxsPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
-        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+      <div className="border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
           Transactions
         </h1>
       </div>
@@ -40,8 +40,8 @@ export const TxsPage: React.FC = () => {
                 onClick={() => setFilter(f)}
                 className={`rounded-md px-2.5 py-1 text-[12px] font-medium capitalize transition-colors ${
                   filter === f
-                    ? "bg-[#111827] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
-                    : "border border-[#E5E7EB] bg-white text-[#4B5563] hover:bg-[#F3F4F6] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#20242E]"
+                    ? "bg-[#111113] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                    : "border border-[#E5E5E0] bg-white text-[#4B5563] hover:bg-[#F3F4F6] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#20242E]"
                 }`}
               >
                 {f}
@@ -74,7 +74,7 @@ export const TxsPage: React.FC = () => {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                  <td colSpan={7} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                     No transactions in the latest block window. Use search above to inspect any
                     historical transaction hash, note commitment, or nullifier.
                   </td>
@@ -98,14 +98,14 @@ export const TxsPage: React.FC = () => {
                           {tx.block_height.toLocaleString()}
                         </Link>
                       </td>
-                      <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
+                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
                         {formatRelativeTime(tx.timestamp_ms)}
                       </td>
                       <td>
                         {tx.targetContract ? (
                           <HashText value={tx.targetContract} to={`/contract/${tx.targetContract}`} />
                         ) : (
-                          <span className="font-mono text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+                          <span className="font-mono text-[12px] text-[#71717A] dark:text-[#8B949E]">
                             {tx.nullifierCount} nullifiers → {tx.outputCount} notes
                           </span>
                         )}

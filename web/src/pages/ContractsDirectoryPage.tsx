@@ -71,8 +71,8 @@ export const ContractsDirectoryPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
-        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
           Verified Contracts & Tokens
         </h1>
         <Link to="/verify" className="fs-btn-primary">
@@ -82,7 +82,7 @@ export const ContractsDirectoryPage: React.FC = () => {
 
       {/* Directory Card with inline filter bar (Routescan table layout) */}
       <div className="fs-card overflow-hidden">
-        <div className="space-y-3 border-b border-[#ECEEF1] p-4 dark:border-[#20242C]">
+        <div className="space-y-3 border-b border-[#E5E5E0] p-4 dark:border-[#20242C]">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-1">
               {CATEGORIES.map((c) => (
@@ -92,8 +92,8 @@ export const ContractsDirectoryPage: React.FC = () => {
                   onClick={() => selectCategory(c.id)}
                   className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
                     category === c.id
-                      ? "bg-[#111827] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
-                      : "border border-[#E5E7EB] bg-white text-[#4B5563] hover:bg-[#F3F4F6] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#20242E]"
+                      ? "bg-[#111113] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                      : "border border-[#E5E5E0] bg-white text-[#4B5563] hover:bg-[#F3F4F6] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#20242E]"
                   }`}
                 >
                   {c.label}
@@ -113,9 +113,9 @@ export const ContractsDirectoryPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+          <div className="flex items-center justify-between text-[12px] text-[#71717A] dark:text-[#8B949E]">
             <span>
-              Showing <strong className="font-mono text-[#111827] dark:text-white">{visible.length}</strong> indexed contracts
+              Showing <strong className="font-mono text-[#111113] dark:text-white">{visible.length}</strong> indexed contracts
             </span>
             <span className="font-mono text-[11px]">
               {source === "dynamodb" ? `fortscan_${chainId}_directory` : "Maranaia Registry"}
@@ -138,13 +138,13 @@ export const ContractsDirectoryPage: React.FC = () => {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                  <td colSpan={6} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                     Loading contracts directory…
                   </td>
                 </tr>
               ) : visible.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                  <td colSpan={6} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                     No contracts match this filter.
                   </td>
                 </tr>
@@ -156,17 +156,17 @@ export const ContractsDirectoryPage: React.FC = () => {
                       <td>
                         <Link
                           to={`/contract/${c.address}`}
-                          className="font-medium text-[#111827] hover:text-[#0784C3] dark:text-white dark:hover:text-[#58A6FF]"
+                          className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                         >
                           {c.name || "Unnamed Contract"}
                           {c.symbol ? (
-                            <span className="ml-1.5 font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                            <span className="ml-1.5 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                               ({c.symbol})
                             </span>
                           ) : null}
                         </Link>
                         {c.description && (
-                          <div className="mt-0.5 max-w-xs truncate text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                          <div className="mt-0.5 max-w-xs truncate text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                             {c.description}
                           </div>
                         )}

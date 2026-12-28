@@ -249,9 +249,9 @@ export const ContractDetailPage: React.FC = () => {
   return (
     <div className="space-y-4">
       {/* Classic Etherscan / Routescan Contract Address Header */}
-      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Contract
           </h1>
           <HashText
@@ -262,7 +262,7 @@ export const ContractDetailPage: React.FC = () => {
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {meta?.name && (
-            <span className="fs-pill-scoped font-semibold text-[#111827] dark:text-white">
+            <span className="fs-pill-scoped font-semibold text-[#111113] dark:text-white">
               {meta.name}
               {meta.symbol ? ` (${meta.symbol})` : ""}
             </span>
@@ -280,7 +280,7 @@ export const ContractDetailPage: React.FC = () => {
 
       {/* FIP-1967 Proxy Banner */}
       {codeInfo?.proxy?.is_fip1967_proxy && codeInfo.proxy.implementation && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-4 py-2.5 text-[12.5px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#79B8FF]">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-4 py-2.5 text-[12.5px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#DDD6FE]">
           <strong>FIP-1967 Proxy</strong> ({codeInfo.proxy.frozen ? "Frozen" : "Upgradeable"}) —
           Implementation:{" "}
           <HashText
@@ -293,19 +293,19 @@ export const ContractDetailPage: React.FC = () => {
       {/* Etherscan / Routescan 2-Column Overview & More Info Cards */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="fs-card p-4">
-          <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+          <div className="mb-3 text-[13px] font-semibold text-[#111113] dark:text-white">
             Overview
           </div>
           <div className="space-y-3 text-[13px]">
             <div>
               <div className="fs-label">Total Supply</div>
-              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111827] dark:text-white">
+              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111113] dark:text-white">
                 {totalSupply ? `${formatUnits(totalSupply, decimals, 4)} ${meta?.symbol ?? ""}` : "—"}
               </div>
             </div>
             <div>
               <div className="fs-label">FIP-115 Shielded Custody</div>
-              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111827] dark:text-white">
+              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111113] dark:text-white">
                 {custody ? `${formatUnits(custody.custody_balance, 18, 4)} FORT` : "0 FORT"}
               </div>
             </div>
@@ -324,7 +324,7 @@ export const ContractDetailPage: React.FC = () => {
 
         <div className="fs-card p-4">
           <div className="mb-3 flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-[#111827] dark:text-white">
+            <span className="text-[13px] font-semibold text-[#111113] dark:text-white">
               More Info
             </span>
             {!isVerified && (
@@ -342,7 +342,7 @@ export const ContractDetailPage: React.FC = () => {
                     Block #{meta.deploy_height.toLocaleString()}
                   </Link>
                 ) : (
-                  <span className="text-[#6C757D]">Live</span>
+                  <span className="text-[#71717A]">Live</span>
                 )}
                 <span className="text-[#9CA3AF]">·</span>
                 <span className="text-[#4B5563] dark:text-[#C9D1D9]">
@@ -356,7 +356,7 @@ export const ContractDetailPage: React.FC = () => {
                 {codeHash ? (
                   <HashText value={`0x${codeHash.replace(/^0x/i, "")}`} start={14} end={10} />
                 ) : (
-                  <span className="text-[#6C757D]">—</span>
+                  <span className="text-[#71717A]">—</span>
                 )}
               </div>
             </div>
@@ -383,8 +383,8 @@ export const ContractDetailPage: React.FC = () => {
               onClick={() => selectTab(t.id)}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
                 active
-                  ? "bg-[#0784C3] text-white dark:bg-[#0969DA]"
-                  : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
+                  ? "bg-[#4E2A9E] text-white dark:bg-[#4E2A9E]"
+                  : "border border-[#E5E5E0] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
               }`}
             >
               <span>{t.label}</span>
@@ -398,7 +398,7 @@ export const ContractDetailPage: React.FC = () => {
                   className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] ${
                     active
                       ? "bg-white/20 text-white"
-                      : "bg-[#F3F4F6] text-[#6C757D] dark:bg-[#1F242E] dark:text-[#8B949E]"
+                      : "bg-[#F3F4F6] text-[#71717A] dark:bg-[#1F242E] dark:text-[#8B949E]"
                   }`}
                 >
                   {t.count}
@@ -435,7 +435,7 @@ export const ContractDetailPage: React.FC = () => {
               <tbody>
                 {txs.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                    <td colSpan={6} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                       {loading ? "Loading contract transactions…" : "No indexed contract calls yet."}
                     </td>
                   </tr>
@@ -459,7 +459,7 @@ export const ContractDetailPage: React.FC = () => {
                             <span className="text-[#9CA3AF]">—</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
+                        <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
                           {formatRelativeTime(t.timestamp_ms)}
                         </td>
                         <td className="font-mono tabular-nums">{t.fuel.toLocaleString()}</td>
@@ -492,7 +492,7 @@ export const ContractDetailPage: React.FC = () => {
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="max-w-2xl">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+                    <h3 className="text-[14px] font-semibold text-[#111113] dark:text-white">
                       Shielded Token Balances (No Public Holder Leaderboard)
                     </h3>
                     <PrivacyBadge kind="shielded" />
@@ -529,7 +529,7 @@ export const ContractDetailPage: React.FC = () => {
                     Decrypted Local Holdings ({shieldedHoldings.matchedNotesCount} matched notes)
                   </div>
                   {shieldedHoldings.totalBalanceBaseUnits && (
-                    <div className="mt-1 font-mono text-[18px] font-semibold text-[#111827] dark:text-white">
+                    <div className="mt-1 font-mono text-[18px] font-semibold text-[#111113] dark:text-white">
                       {formatUnits(shieldedHoldings.totalBalanceBaseUnits, decimals, 6)}{" "}
                       {meta?.symbol ?? ""}
                     </div>
@@ -577,7 +577,7 @@ export const ContractDetailPage: React.FC = () => {
                 </span>
               </div>
               {logs.length === 0 ? (
-                <div className="px-4 py-10 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+                <div className="px-4 py-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
                   No recent shielded contract events in the active log window.
                 </div>
               ) : (
@@ -593,8 +593,8 @@ export const ContractDetailPage: React.FC = () => {
                         </span>
                         <HashText value={`0x${l.tx_hash}`} to={`/tx/${l.tx_hash}`} />
                       </div>
-                      <span className="font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
-                        Block #{l.block_height.toLocaleString()} · {l.data_hex.length / 2}B
+                      <span className="font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
+                        Block #{l.block_height.toLocaleString()}, {l.data_hex.length / 2}B
                       </span>
                     </div>
                   ))}
@@ -627,9 +627,9 @@ export const ContractDetailPage: React.FC = () => {
                   <tbody>
                     {holders.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                        <td colSpan={5} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                           {publicHolder
-                            ? "No indexed token holders yet — index-worker updates holders on Transfer/Mint/Burn."
+                            ? "No indexed token holders yet: index-worker updates holders on Transfer/Mint/Burn."
                             : "This contract does not expose a public holder standard."}
                         </td>
                       </tr>
@@ -645,7 +645,7 @@ export const ContractDetailPage: React.FC = () => {
                           : `/tag/${h.holder_tag32.replace(/^0x/i, "")}`;
                         return (
                           <tr key={h.holder_tag32}>
-                            <td className="font-mono text-[#6C757D]">{idx + 1}</td>
+                            <td className="font-mono text-[#71717A]">{idx + 1}</td>
                             <td>
                               <HashText value={h.holder_tag32} to={tagRoute} start={12} end={6} />
                             </td>
@@ -655,9 +655,9 @@ export const ContractDetailPage: React.FC = () => {
                             </td>
                             <td>
                               <div className="flex items-center gap-2">
-                                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#242830]">
+                                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#E5E5E0] dark:bg-[#242830]">
                                   <div
-                                    className="h-full bg-[#0784C3] dark:bg-[#58A6FF]"
+                                    className="h-full bg-[#4E2A9E] dark:bg-[#C4B5FD]"
                                     style={{ width: `${Math.min(100, pct)}%` }}
                                   />
                                 </div>
@@ -682,11 +682,11 @@ export const ContractDetailPage: React.FC = () => {
 
             {isNft && (
               <div className="fs-card p-4">
-                <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+                <div className="mb-3 text-[13px] font-semibold text-[#111113] dark:text-white">
                   NFT Inventory ({nfts.length})
                 </div>
                 {nfts.length === 0 ? (
-                  <div className="py-6 text-center text-[13px] text-[#6C757D]">
+                  <div className="py-6 text-center text-[13px] text-[#71717A]">
                     No minted NFT items indexed yet.
                   </div>
                 ) : (
@@ -694,15 +694,15 @@ export const ContractDetailPage: React.FC = () => {
                     {nfts.map((item) => (
                       <div
                         key={item.token_id_hex}
-                        className="rounded-lg border border-[#E5E7EB] p-3 text-[12px] dark:border-[#242830]"
+                        className="rounded-lg border border-[#E5E5E0] p-3 text-[12px] dark:border-[#242830]"
                       >
-                        <div className="flex aspect-square items-center justify-center rounded bg-[#F3F4F6] font-mono text-[#6C757D] dark:bg-[#1B1F27]">
+                        <div className="flex aspect-square items-center justify-center rounded bg-[#F3F4F6] font-mono text-[#71717A] dark:bg-[#1B1F27]">
                           #{item.token_id_hex.slice(-8)}
                         </div>
-                        <div className="mt-2 font-mono font-semibold text-[#111827] dark:text-white">
+                        <div className="mt-2 font-mono font-semibold text-[#111113] dark:text-white">
                           0x{item.token_id_hex.slice(0, 8)}…
                         </div>
-                        <div className="mt-0.5 text-[11px] text-[#6C757D]">
+                        <div className="mt-0.5 text-[11px] text-[#71717A]">
                           Owner:{" "}
                           <HashText
                             value={item.owner_tag32}
@@ -731,14 +731,14 @@ export const ContractDetailPage: React.FC = () => {
                   <CheckCircle2 className="h-4 w-4 text-[#198754] dark:text-[#56D39A]" />
                 )}
                 <div>
-                  <div className="text-[13.5px] font-semibold text-[#111827] dark:text-white">
+                  <div className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
                     {isVerified
                       ? "Contract Source Code Verified (Exact Match)"
                       : "Contract Bytecode (Source Not Verified)"}
                   </div>
-                  <div className="mt-0.5 font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                  <div className="mt-0.5 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                     {sourceBundle
-                      ? `Compiler: forc ${sourceBundle.forc_version} · Target: --storage ${sourceBundle.storage_target}`
+                      ? `Compiler: forc ${sourceBundle.forc_version}, Target: --storage ${sourceBundle.storage_target}`
                       : `Storage Mode: ${codeInfo?.storage_mode ?? "slots"}`}
                   </div>
                 </div>
@@ -755,7 +755,7 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 border-t border-[#ECEEF1] pt-3 sm:grid-cols-2 dark:border-[#20242C]">
+            <div className="grid grid-cols-1 gap-3 border-t border-[#E5E5E0] pt-3 sm:grid-cols-2 dark:border-[#20242C]">
               <div>
                 <div className="fs-label">On-Chain Code SHA-256</div>
                 <div className="mt-1 text-[12.5px]">
@@ -767,13 +767,13 @@ export const ContractDetailPage: React.FC = () => {
                   <span className="fs-label">
                     Wasm Component Cap ({codeSize.toLocaleString()} / 65,536 B)
                   </span>
-                  <span className="font-mono text-[11.5px] text-[#6C757D]">
+                  <span className="font-mono text-[11.5px] text-[#71717A]">
                     {codeSizePct.toFixed(1)}%
                   </span>
                 </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#242830]">
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E5E0] dark:bg-[#242830]">
                   <div
-                    className="h-full bg-[#0784C3] dark:bg-[#58A6FF]"
+                    className="h-full bg-[#4E2A9E] dark:bg-[#C4B5FD]"
                     style={{ width: `${codeSizePct}%` }}
                   />
                 </div>
@@ -781,7 +781,7 @@ export const ContractDetailPage: React.FC = () => {
             </div>
 
             {sourceBundle?.init_args_hex && (
-              <div className="border-t border-[#ECEEF1] pt-3 dark:border-[#20242C]">
+              <div className="border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
                 <div className="fs-label">Constructor init (0x00000000) Arguments</div>
                 <div className="mt-1 break-all font-mono text-[12px] text-[#374151] dark:text-[#C9D1D9]">
                   {sourceBundle.init_args_hex}
@@ -790,7 +790,7 @@ export const ContractDetailPage: React.FC = () => {
             )}
 
             {sourceBundle?.l2_circuits && sourceBundle.l2_circuits.length > 0 && (
-              <div className="border-t border-[#ECEEF1] pt-3 dark:border-[#20242C]">
+              <div className="border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
                 <div className="fs-label">FIP-114 Level 2 Circuit Verifier IDs</div>
                 <div className="mt-1.5 space-y-1">
                   {sourceBundle.l2_circuits.map((c) => (
@@ -806,7 +806,7 @@ export const ContractDetailPage: React.FC = () => {
 
           {sourceBundle?.files && Object.keys(sourceBundle.files).length > 0 && (
             <div className="fs-card overflow-hidden">
-              <div className="flex flex-wrap items-center gap-1 border-b border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2 dark:border-[#23272F] dark:bg-[#171A21]">
+              <div className="flex flex-wrap items-center gap-1 border-b border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 dark:border-[#23272F] dark:bg-[#171A21]">
                 {Object.keys(sourceBundle.files).map((fname) => {
                   const activeFile =
                     (selectedSourceFile || Object.keys(sourceBundle.files!)[0]) === fname;
@@ -817,8 +817,8 @@ export const ContractDetailPage: React.FC = () => {
                       onClick={() => setSelectedSourceFile(fname)}
                       className={`rounded px-2.5 py-1 font-mono text-[11.5px] font-medium ${
                         activeFile
-                          ? "bg-[#111827] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
-                          : "text-[#4B5563] hover:bg-[#E5E7EB]/60 dark:text-[#9CA3AF] dark:hover:bg-[#232833]"
+                          ? "bg-[#111113] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                          : "text-[#4B5563] hover:bg-[#E5E5E0]/60 dark:text-[#9CA3AF] dark:hover:bg-[#232833]"
                       }`}
                     >
                       {fname}
@@ -835,8 +835,8 @@ export const ContractDetailPage: React.FC = () => {
           {codeInfo?.bytecode_hex && (
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
-                <span className="text-[13px] font-semibold text-[#111827] dark:text-white">
-                  Deployed Bytecode (wasm32-wasip2 · {codeInfo.code_size.toLocaleString()} bytes)
+                <span className="text-[13px] font-semibold text-[#111113] dark:text-white">
+                  Deployed Bytecode (wasm32-wasip2, {codeInfo.code_size.toLocaleString()} bytes)
                 </span>
               </div>
               <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all bg-[#0F1117] p-4 font-mono text-[11px] text-[#C9D1D9]">

@@ -104,19 +104,19 @@ const ReadMethodCard: React.FC<{
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between gap-2 bg-[#F9FAFB] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
+        className="flex w-full items-center justify-between gap-2 bg-[#FAFAF8] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
       >
         <div className="flex flex-wrap items-center gap-2">
           {open ? (
-            <ChevronDown className="h-4 w-4 text-[#6C757D]" />
+            <ChevronDown className="h-4 w-4 text-[#71717A]" />
           ) : (
-            <ChevronRight className="h-4 w-4 text-[#6C757D]" />
+            <ChevronRight className="h-4 w-4 text-[#71717A]" />
           )}
-          <span className="font-mono text-[#6C757D]">{index + 1}.</span>
-          <span className="font-mono font-semibold text-[#111827] dark:text-white">
+          <span className="font-mono text-[#71717A]">{index + 1}.</span>
+          <span className="font-mono font-semibold text-[#111113] dark:text-white">
             {method.name}
           </span>
-          <span className="font-mono text-[12px] text-[#6C757D]">
+          <span className="font-mono text-[12px] text-[#71717A]">
             ({method.inputs.map((i) => `${i.type} ${i.name}`).join(", ")})
           </span>
         </div>
@@ -126,16 +126,16 @@ const ReadMethodCard: React.FC<{
       {open && (
         <form
           onSubmit={onQuery}
-          className="space-y-3 border-t border-[#ECEEF1] px-4 py-4 dark:border-[#20242C]"
+          className="space-y-3 border-t border-[#E5E5E0] px-4 py-4 dark:border-[#20242C]"
         >
           {method.description && (
-            <p className="text-[12px] text-[#6C757D] dark:text-[#8B949E]">{method.description}</p>
+            <p className="text-[12px] text-[#71717A] dark:text-[#8B949E]">{method.description}</p>
           )}
           {method.inputs.map((inp, i) => (
             <div key={inp.name + i}>
               <div className="mb-1 flex items-center justify-between">
                 <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
-                  {inp.name} <span className="text-[#6C757D]">({inp.type})</span>
+                  {inp.name} <span className="text-[#71717A]">({inp.type})</span>
                 </label>
                 {inp.type === "uint256" && (
                   <button
@@ -227,10 +227,10 @@ const ReadMethodCard: React.FC<{
               {decoded.length > 0 ? (
                 decoded.map((d) => (
                   <div key={d.name} className="flex flex-wrap items-baseline gap-2">
-                    <span className="font-mono text-[12px] text-[#6C757D]">
+                    <span className="font-mono text-[12px] text-[#71717A]">
                       {d.name} ({d.type}):
                     </span>
-                    <span className="break-all font-mono font-semibold text-[#111827] dark:text-white">
+                    <span className="break-all font-mono font-semibold text-[#111113] dark:text-white">
                       {d.formatted}
                     </span>
                   </div>
@@ -238,7 +238,7 @@ const ReadMethodCard: React.FC<{
               ) : (
                 <div className="font-mono">0x{rawHex || "(empty)"}</div>
               )}
-              <div className="font-mono text-[11px] text-[#6C757D]">output_hex: 0x{rawHex}</div>
+              <div className="font-mono text-[11px] text-[#71717A]">output_hex: 0x{rawHex}</div>
             </div>
           )}
         </form>
@@ -257,7 +257,7 @@ export const ContractReadTab: React.FC<{
   return (
     <div className="space-y-2.5">
       {viewMethods.length === 0 ? (
-        <div className="fs-card p-8 text-center text-[13px] text-[#6C757D]">
+        <div className="fs-card p-8 text-center text-[13px] text-[#71717A]">
           No read methods discovered in ABI. Verify Forlica source to unlock custom views.
         </div>
       ) : (
@@ -346,16 +346,16 @@ const WriteMethodCard: React.FC<{
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between gap-2 bg-[#F9FAFB] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
+        className="flex w-full items-center justify-between gap-2 bg-[#FAFAF8] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
       >
         <div className="flex flex-wrap items-center gap-2">
           {open ? (
-            <ChevronDown className="h-4 w-4 text-[#6C757D]" />
+            <ChevronDown className="h-4 w-4 text-[#71717A]" />
           ) : (
-            <ChevronRight className="h-4 w-4 text-[#6C757D]" />
+            <ChevronRight className="h-4 w-4 text-[#71717A]" />
           )}
-          <span className="font-mono text-[#6C757D]">{index + 1}.</span>
-          <span className="font-mono font-semibold text-[#111827] dark:text-white">
+          <span className="font-mono text-[#71717A]">{index + 1}.</span>
+          <span className="font-mono font-semibold text-[#111113] dark:text-white">
             {method.name}
           </span>
           {method.mutability === "shielded" && (
@@ -368,16 +368,16 @@ const WriteMethodCard: React.FC<{
       {open && (
         <form
           onSubmit={onSubmit}
-          className="space-y-3 border-t border-[#ECEEF1] px-4 py-4 dark:border-[#20242C]"
+          className="space-y-3 border-t border-[#E5E5E0] px-4 py-4 dark:border-[#20242C]"
         >
           {method.description && (
-            <p className="text-[12px] text-[#6C757D] dark:text-[#8B949E]">{method.description}</p>
+            <p className="text-[12px] text-[#71717A] dark:text-[#8B949E]">{method.description}</p>
           )}
           {publicInputs.map((inp, i) => (
             <div key={inp.name + i}>
               <div className="mb-1 flex items-center justify-between">
                 <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
-                  {inp.name} <span className="text-[#6C757D]">({inp.type})</span>
+                  {inp.name} <span className="text-[#71717A]">({inp.type})</span>
                 </label>
                 {inp.type === "uint256" && (
                   <button
@@ -461,10 +461,10 @@ export const ContractWriteTab: React.FC<{
     <div className="space-y-3">
       <div className="fs-card flex flex-wrap items-center justify-between gap-3 p-4 text-[12.5px]">
         <div>
-          <div className="font-semibold text-[#111827] dark:text-white">
+          <div className="font-semibold text-[#111113] dark:text-white">
             Honeypot Write Bridge (Origin-Isolated)
           </div>
-          <p className="mt-0.5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+          <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             <code>spend_sk</code> stays inside <strong>honeypot.grexie.com</strong>. Every write
             simulates and prompts for explicit confirmation inside Honeypot before submitting.
           </p>
@@ -485,7 +485,7 @@ export const ContractWriteTab: React.FC<{
       </div>
 
       {writeMethods.length === 0 ? (
-        <div className="fs-card p-8 text-center text-[13px] text-[#6C757D]">
+        <div className="fs-card p-8 text-center text-[13px] text-[#71717A]">
           No state-mutating methods in ABI. Verify contract source to expose custom write methods.
         </div>
       ) : (

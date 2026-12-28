@@ -108,11 +108,11 @@ export const VerifyPage: React.FC = () => {
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
-      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
-        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+      <div className="border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
           Verify &amp; Publish Contract Source Code
         </h1>
-        <p className="mt-1 text-[12.5px] text-[#6C757D] dark:text-[#8B949E]">
+        <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
           Deterministic <code>forc</code> compilation verifying{" "}
           <code>SHA-256(out.solid) == on-chain code_hash</code>.
         </p>
@@ -222,7 +222,7 @@ export const VerifyPage: React.FC = () => {
               key={idx}
               className="overflow-hidden rounded-lg border border-[#D5DAE0] dark:border-[#2B303B]"
             >
-              <div className="flex items-center justify-between gap-2 border-b border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2 dark:border-[#242830] dark:bg-[#171A21]">
+              <div className="flex items-center justify-between gap-2 border-b border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 dark:border-[#242830] dark:bg-[#171A21]">
                 <input
                   type="text"
                   value={f.path}
@@ -231,7 +231,7 @@ export const VerifyPage: React.FC = () => {
                       prev.map((item, i) => (i === idx ? { ...item, path: e.target.value } : item))
                     )
                   }
-                  className="w-full bg-transparent font-mono text-[12px] font-medium text-[#111827] focus:outline-none dark:text-[#EAECEF]"
+                  className="w-full bg-transparent font-mono text-[12px] font-medium text-[#111113] focus:outline-none dark:text-[#EAECEF]"
                 />
                 {files.length > 1 && (
                   <button
@@ -258,8 +258,8 @@ export const VerifyPage: React.FC = () => {
           ))}
         </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-[#ECEEF1] pt-4 dark:border-[#20242C]">
-          <span className="font-mono text-[11.5px] text-[#6C757D]">Chain {chainId}</span>
+        <div className="flex items-center justify-between gap-3 border-t border-[#E5E5E0] pt-4 dark:border-[#20242C]">
+          <span className="font-mono text-[11.5px] text-[#71717A]">Chain {chainId}</span>
           <button type="submit" disabled={submitting} className="fs-btn-primary px-4 py-2">
             {submitting ? "Compiling & Verifying..." : "Verify & Publish"}
           </button>
@@ -282,7 +282,7 @@ export const VerifyPage: React.FC = () => {
           {result.code_sha256 && (
             <div className="mt-1.5 font-mono text-[11.5px]">
               Compiled SHA-256: {result.code_sha256}
-              {result.onchain_code_hash ? ` · On-chain: ${result.onchain_code_hash}` : ""}
+              {result.onchain_code_hash ? `, On-chain: ${result.onchain_code_hash}` : ""}
             </div>
           )}
           {result.verified && (

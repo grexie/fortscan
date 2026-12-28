@@ -58,9 +58,9 @@ export const ValidatorsPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="flex items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Validators &amp; Consensus
           </h1>
           <PrivacyBadge kind="certified" />
@@ -72,13 +72,13 @@ export const ValidatorsPage: React.FC = () => {
 
       {/* Unified 4-cell Metrics Bar */}
       <div className="fs-card overflow-hidden">
-        <div className="grid grid-cols-2 divide-y divide-[#ECEEF1] lg:grid-cols-4 lg:divide-x lg:divide-y-0 dark:divide-[#20242C]">
+        <div className="grid grid-cols-2 divide-y divide-[#E5E5E0] lg:grid-cols-4 lg:divide-x lg:divide-y-0 dark:divide-[#20242C]">
           <div className="p-4">
             <div className="fs-label">Consensus Mode</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">
-              {(validators?.consensus_mode || "bft").toUpperCase()} · V{status?.protocol_version ?? 14}
+              {(validators?.consensus_mode || "bft").toUpperCase()}, V{status?.protocol_version ?? 14}
             </div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+            <div className="mt-0.5 text-[11.5px] text-[#71717A]">
               Quorum {validators?.quorum_threshold ?? network.quorumThreshold} of {roster.length}
             </div>
           </div>
@@ -87,17 +87,17 @@ export const ValidatorsPage: React.FC = () => {
             <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums">
               {(certCount ?? status?.certificates_count ?? 0).toLocaleString()}
             </div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+            <div className="mt-0.5 text-[11.5px] text-[#71717A]">
               Complete: {status?.certificates_complete ? "true" : "checking"}
             </div>
           </div>
           <div className="p-4">
             <div className="fs-label">BFT Round / View Changes</div>
             <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums">
-              R{status?.bft_round ?? 0} · {status?.bft_view_changes ?? 0} VC
+              R{status?.bft_round ?? 0}, {status?.bft_view_changes ?? 0} VC
             </div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
-              Epoch #{committee?.epoch ?? 0} · Max {committee?.max_seats ?? 32} seats
+            <div className="mt-0.5 text-[11.5px] text-[#71717A]">
+              Epoch #{committee?.epoch ?? 0}, Max {committee?.max_seats ?? 32} seats
             </div>
           </div>
           <div className="p-4">
@@ -113,7 +113,7 @@ export const ValidatorsPage: React.FC = () => {
                 <span className="text-[#9CA3AF]">—</span>
               )}
             </div>
-            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">ML-DSA-65 weighted</div>
+            <div className="mt-0.5 text-[11.5px] text-[#71717A]">ML-DSA-65 weighted</div>
           </div>
         </div>
       </div>
@@ -121,11 +121,11 @@ export const ValidatorsPage: React.FC = () => {
       {/* Validator Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header flex-wrap gap-2">
-          <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
             Active BFT Committee ({roster.length})
           </h2>
           {committee?.committee_root && (
-            <span className="text-[12px] text-[#6C757D]">
+            <span className="text-[12px] text-[#71717A]">
               committee_root: <HashText value={`0x${committee.committee_root}`} start={8} end={6} />
             </span>
           )}
@@ -154,7 +154,7 @@ export const ValidatorsPage: React.FC = () => {
                   : (100 / Math.max(1, roster.length)).toFixed(2);
                 return (
                   <tr key={addr}>
-                    <td className="font-mono text-[#6C757D]">{i + 1}</td>
+                    <td className="font-mono text-[#71717A]">{i + 1}</td>
                     <td>
                       <HashText value={addr} full />
                     </td>
@@ -177,7 +177,7 @@ export const ValidatorsPage: React.FC = () => {
                           {validators?.latest_finality_height?.toLocaleString()}
                         </span>
                       ) : (
-                        <span className="text-[12px] text-[#6C757D]">
+                        <span className="text-[12px] text-[#71717A]">
                           {loading ? "Checking…" : "Pinned Roster"}
                         </span>
                       )}
@@ -193,22 +193,22 @@ export const ValidatorsPage: React.FC = () => {
       {/* Useful-Work Pillars */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="fs-card p-4 text-[12.5px]">
-          <div className="font-semibold text-[#111827] dark:text-white">
+          <div className="font-semibold text-[#111113] dark:text-white">
             Proof Network (20% Weight)
           </div>
           <dl className="mt-3 space-y-2 border-t border-[#F0F1F3] pt-2.5 dark:border-[#1E222A]">
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Batch Seals Verified</dt>
+              <dt className="text-[#71717A]">Batch Seals Verified</dt>
               <dd className="font-mono font-medium">{proverNet?.total_seals_verified ?? 0}</dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Total Proof Weight</dt>
+              <dt className="text-[#71717A]">Total Proof Weight</dt>
               <dd className="font-mono font-medium">
                 {proverNet?.total_proof_weight_verified ?? 0}
               </dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Escrow Balance</dt>
+              <dt className="text-[#71717A]">Escrow Balance</dt>
               <dd className="font-mono font-medium">
                 {formatUnits(proverNet?.escrow_balance ?? 0, 18, 4)} FORT
               </dd>
@@ -217,42 +217,42 @@ export const ValidatorsPage: React.FC = () => {
         </div>
 
         <div className="fs-card p-4 text-[12.5px]">
-          <div className="font-semibold text-[#111827] dark:text-white">
+          <div className="font-semibold text-[#111113] dark:text-white">
             PoRep / PoSt Storage (30% Weight)
           </div>
           <dl className="mt-3 space-y-2 border-t border-[#F0F1F3] pt-2.5 dark:border-[#1E222A]">
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Active Sectors</dt>
+              <dt className="text-[#71717A]">Active Sectors</dt>
               <dd className="font-mono font-medium">{storageNet?.active_sectors ?? 0}</dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Storage Providers</dt>
+              <dt className="text-[#71717A]">Storage Providers</dt>
               <dd className="font-mono font-medium">{storageNet?.providers ?? 0}</dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Beacon Epoch</dt>
+              <dt className="text-[#71717A]">Beacon Epoch</dt>
               <dd className="font-mono font-medium">#{storageNet?.beacon_epoch ?? 0}</dd>
             </div>
           </dl>
         </div>
 
         <div className="fs-card p-4 text-[12.5px]">
-          <div className="font-semibold text-[#111827] dark:text-white">
+          <div className="font-semibold text-[#111113] dark:text-white">
             Archive 6-of-10 &amp; PoR (35% Weight)
           </div>
           <dl className="mt-3 space-y-2 border-t border-[#F0F1F3] pt-2.5 dark:border-[#1E222A]">
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Packaged Segments</dt>
+              <dt className="text-[#71717A]">Packaged Segments</dt>
               <dd className="font-mono font-medium">{archiveSegs?.segment_count ?? 0}</dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">Highest Packaged Height</dt>
+              <dt className="text-[#71717A]">Highest Packaged Height</dt>
               <dd className="font-mono font-medium">
                 #{(archiveSegs?.highest_packaged_height ?? 0).toLocaleString()}
               </dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#6C757D]">PoR Passed / Failed</dt>
+              <dt className="text-[#71717A]">PoR Passed / Failed</dt>
               <dd className="font-mono font-medium">
                 {archiveSegs?.por_passed_audits ?? 0} / {archiveSegs?.por_failed_audits ?? 0}
               </dd>

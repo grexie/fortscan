@@ -53,14 +53,14 @@ export const BlocksPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
-        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+      <div className="flex items-center justify-between border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
           Blocks
         </h1>
         {page === 0 && wsState === "live" && (
           <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[#198754] dark:text-[#56D39A]">
             <span className="h-2 w-2 rounded-full bg-[#198754] dark:bg-[#56D39A]" />
-            Live · WebSocket
+            Live, WebSocket
           </span>
         )}
       </div>
@@ -76,7 +76,7 @@ export const BlocksPage: React.FC = () => {
           <div className="text-[13px] text-[#4B5563] dark:text-[#9CA3AF]">
             {tip > 0 ? (
               <>
-                Total of <strong className="font-mono text-[#111827] dark:text-white">{tip.toLocaleString()}</strong> finalized blocks
+                Total of <strong className="font-mono text-[#111113] dark:text-white">{tip.toLocaleString()}</strong> finalized blocks
               </>
             ) : (
               "Finalized Chained HotStuff BFT blocks"
@@ -108,7 +108,7 @@ export const BlocksPage: React.FC = () => {
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
-            <span className="rounded-md border border-[#E5E7EB] bg-[#F8F9FA] px-2.5 py-1.5 font-mono text-[12px] tabular-nums text-[#4B5563] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF]">
+            <span className="rounded-md border border-[#E5E5E0] bg-[#F7F7F5] px-2.5 py-1.5 font-mono text-[12px] tabular-nums text-[#4B5563] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF]">
               Page {page + 1} of {totalPages.toLocaleString()}
             </span>
             <button
@@ -138,7 +138,7 @@ export const BlocksPage: React.FC = () => {
             <tbody>
               {blocks.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                  <td colSpan={7} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
                     {loading ? "Loading blocks…" : "Awaiting finalized blocks from upstream RPC."}
                   </td>
                 </tr>
@@ -153,7 +153,7 @@ export const BlocksPage: React.FC = () => {
                           {h.toLocaleString()}
                         </Link>
                       </td>
-                      <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
+                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
                         {formatRelativeTime(blk.header.timestamp_ms)}
                       </td>
                       <td className="font-mono tabular-nums">
@@ -165,7 +165,7 @@ export const BlocksPage: React.FC = () => {
                         <HashText value={blk.header.proposer} start={12} end={6} />
                       </td>
                       <td className="font-mono tabular-nums text-[#4B5563] dark:text-[#9CA3AF]">
-                        R{blk.header.round ?? 0} · V{blk.header.protocol_version}
+                        R{blk.header.round ?? 0}, V{blk.header.protocol_version}
                       </td>
                       <td className="font-mono tabular-nums">
                         {formatUnits(blk.header.base_fee_burned ?? 0, 18, 6)} FORT

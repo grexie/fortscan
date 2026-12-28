@@ -1,5 +1,5 @@
 /**
- * @fortscan/codec — FIP-4 Deterministic Binary ABI, SHA3-256 Method Selectors,
+ * @fortscan/codec: FIP-4 Deterministic Binary ABI, SHA3-256 Method Selectors,
  * Bech32m `fort1...` Address Codec, and `forlica-slots-v1` Mapping Slot Helper.
  *
  * Verified 1-for-1 against Fortitude specs/FIP-4.md, specs/FIXTURES.json,

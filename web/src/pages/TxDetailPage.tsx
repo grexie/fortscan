@@ -61,7 +61,7 @@ export const TxDetailPage: React.FC = () => {
 
   if (loading) {
     return (
-      <div className="fs-card p-10 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+      <div className="fs-card p-10 text-center text-[13px] text-[#71717A] dark:text-[#8B949E]">
         Loading transaction 0x{cleanHash.slice(0, 16)}…
       </div>
     );
@@ -73,7 +73,7 @@ export const TxDetailPage: React.FC = () => {
         <div className="text-[14px] font-semibold text-[#DC2626] dark:text-[#F87171]">
           Transaction Not Found
         </div>
-        <p className="mt-1 font-mono text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+        <p className="mt-1 font-mono text-[12px] text-[#71717A] dark:text-[#8B949E]">
           {error || `0x${cleanHash}`}
         </p>
         <Link to="/txs" className="fs-btn-secondary mt-4 inline-flex">
@@ -185,9 +185,9 @@ export const TxDetailPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Transaction Details
           </h1>
           <PrivacyBadge kind="shielded" label={txKindLabel} />
@@ -231,10 +231,10 @@ export const TxDetailPage: React.FC = () => {
             return (
               <div
                 key={d.outputIndex}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E7EB] bg-[#F8F9FA] px-3.5 py-2.5 text-[12.5px] dark:border-[#242830] dark:bg-[#171A21]"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] px-3.5 py-2.5 text-[12.5px] dark:border-[#242830] dark:bg-[#171A21]"
               >
                 <div className="flex items-center gap-2.5">
-                  <span className="font-mono text-[#6C757D]">Output #{d.outputIndex}</span>
+                  <span className="font-mono text-[#71717A]">Output #{d.outputIndex}</span>
                   {d.matched ? (
                     <>
                       <span className="fs-pill-shielded font-mono">
@@ -244,7 +244,7 @@ export const TxDetailPage: React.FC = () => {
                       {d.memoUtf8 && <span>Memo: "{d.memoUtf8}"</span>}
                     </>
                   ) : (
-                    <span className="text-[#6C757D]">Not addressed to connected viewing key</span>
+                    <span className="text-[#71717A]">Not addressed to connected viewing key</span>
                   )}
                 </div>
                 {d.matched && wire && (
@@ -286,8 +286,8 @@ export const TxDetailPage: React.FC = () => {
               onClick={() => setTab(t.id)}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
                 active
-                  ? "bg-[#0784C3] text-white dark:bg-[#0969DA]"
-                  : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
+                  ? "bg-[#4E2A9E] text-white dark:bg-[#4E2A9E]"
+                  : "border border-[#E5E5E0] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
               }`}
             >
               {t.label}
@@ -296,7 +296,7 @@ export const TxDetailPage: React.FC = () => {
                   className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] ${
                     active
                       ? "bg-white/20 text-white"
-                      : "bg-[#F3F4F6] text-[#6C757D] dark:bg-[#1F242E] dark:text-[#8B949E]"
+                      : "bg-[#F3F4F6] text-[#71717A] dark:bg-[#1F242E] dark:text-[#8B949E]"
                   }`}
                 >
                   {t.count}
@@ -343,7 +343,7 @@ export const TxDetailPage: React.FC = () => {
               label: "Privacy Model",
               val: (
                 <span className="text-[#4B5563] dark:text-[#9CA3AF]">
-                  Shielded-only transaction — zero persistent From/To addresses, zero nonce, and zero
+                  Shielded-only transaction: zero persistent From/To addresses, zero nonce, and zero
                   plaintext transfer amount on-chain.
                 </span>
               ),
@@ -354,7 +354,7 @@ export const TxDetailPage: React.FC = () => {
                     label: "ZK-STARK Proof",
                     val: (
                       <span className="font-mono text-[12.5px]">
-                        {proofBytes > 0 ? `${(proofBytes / 1024).toFixed(1)} KiB (FTKOAL01)` : "Witness-separated"} · Anchor{" "}
+                        {proofBytes > 0 ? `${(proofBytes / 1024).toFixed(1)} KiB (FTKOAL01)` : "Witness-separated"}, Anchor{" "}
                         <HashText value={normalizeHex(shielded.anchor_root, true)} />
                       </span>
                     ),
@@ -365,7 +365,7 @@ export const TxDetailPage: React.FC = () => {
                       callerTagHex && !/^0+$/.test(callerTagHex) ? (
                         <HashText value={`0x${callerTagHex}`} to={`/tag/${callerTagHex}`} full />
                       ) : (
-                        <span className="text-[#6C757D]">None (pure shielded transfer)</span>
+                        <span className="text-[#71717A]">None (pure shielded transfer)</span>
                       ),
                   },
                 ]
@@ -383,8 +383,8 @@ export const TxDetailPage: React.FC = () => {
               val: (
                 <span className="font-mono text-[12.5px]">
                   {formatUnits(tx.receipt?.gas_paid ?? shielded?.fee ?? 0, 18, 9)} FORT (Burned:{" "}
-                  {formatUnits(tx.receipt?.base_fee_burned ?? 0, 18, 9)} · Tip:{" "}
-                  {formatUnits(tx.receipt?.priority_tip ?? 0, 18, 9)} · Fuel:{" "}
+                  {formatUnits(tx.receipt?.base_fee_burned ?? 0, 18, 9)}, Tip:{" "}
+                  {formatUnits(tx.receipt?.priority_tip ?? 0, 18, 9)}, Fuel:{" "}
                   {(tx.receipt?.fuel_consumed ?? 0).toLocaleString()})
                 </span>
               ),
@@ -395,7 +395,7 @@ export const TxDetailPage: React.FC = () => {
                     label: "FIP-103 Fee Sponsor",
                     val: (
                       <span className="font-mono text-[12.5px]">
-                        <HashText value={normalizeHex(shielded.fee_sponsor.sponsor_id, true)} /> · Max{" "}
+                        <HashText value={normalizeHex(shielded.fee_sponsor.sponsor_id, true)} />, Max{" "}
                         {formatUnits(shielded.fee_sponsor.max_sponsored_fee, 18, 6)} FORT
                       </span>
                     ),
@@ -404,8 +404,8 @@ export const TxDetailPage: React.FC = () => {
               : []),
           ].map((row) => (
             <div key={row.label} className="grid grid-cols-1 gap-1 px-4 py-3 md:grid-cols-12">
-              <div className="text-[#6C757D] md:col-span-3 dark:text-[#8B949E]">{row.label}:</div>
-              <div className="md:col-span-9 text-[#111827] dark:text-[#EAECEF]">{row.val}</div>
+              <div className="text-[#71717A] md:col-span-3 dark:text-[#8B949E]">{row.label}:</div>
+              <div className="md:col-span-9 text-[#111113] dark:text-[#EAECEF]">{row.val}</div>
             </div>
           ))}
         </div>
@@ -414,19 +414,19 @@ export const TxDetailPage: React.FC = () => {
       {tab === "notes" && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="fs-card p-4">
-            <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+            <div className="mb-3 text-[13px] font-semibold text-[#111113] dark:text-white">
               Spent Nullifiers ({shielded?.nullifiers.length ?? 0})
             </div>
             <div className="space-y-2">
               {!shielded?.nullifiers.length ? (
-                <div className="text-[12.5px] text-[#6C757D]">No spent nullifiers.</div>
+                <div className="text-[12.5px] text-[#71717A]">No spent nullifiers.</div>
               ) : (
                 shielded.nullifiers.map((nf, i) => {
                   const hex = normalizeHex(nf, false);
                   return (
                     <div
                       key={hex + i}
-                      className="flex items-center justify-between gap-2 rounded-md border border-[#E5E7EB] px-3 py-2 text-[12px] dark:border-[#242830]"
+                      className="flex items-center justify-between gap-2 rounded-md border border-[#E5E5E0] px-3 py-2 text-[12px] dark:border-[#242830]"
                     >
                       <HashText value={`0x${hex}`} />
                       <span className={nullifierStates[hex] ? "fs-pill-certified" : "fs-pill-muted"}>
@@ -440,12 +440,12 @@ export const TxDetailPage: React.FC = () => {
           </div>
 
           <div className="fs-card p-4">
-            <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+            <div className="mb-3 text-[13px] font-semibold text-[#111113] dark:text-white">
               Output Commitments &amp; 1,268B EncryptedNotes ({shielded?.output_commitments.length ?? 0})
             </div>
             <div className="space-y-2">
               {!shielded?.output_commitments.length ? (
-                <div className="text-[12.5px] text-[#6C757D]">No output commitments.</div>
+                <div className="text-[12.5px] text-[#71717A]">No output commitments.</div>
               ) : (
                 shielded.output_commitments.map((cm, idx) => {
                   const cmHex = normalizeHex(cm, false);
@@ -453,13 +453,13 @@ export const TxDetailPage: React.FC = () => {
                   return (
                     <div
                       key={cmHex + idx}
-                      className="rounded-md border border-[#E5E7EB] p-3 text-[12px] dark:border-[#242830]"
+                      className="rounded-md border border-[#E5E5E0] p-3 text-[12px] dark:border-[#242830]"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-mono font-medium text-[#6C757D]">Output #{idx}</span>
+                        <span className="font-mono font-medium text-[#71717A]">Output #{idx}</span>
                         {note && (
                           <span className="fs-pill-shielded font-mono">
-                            Tag 0x{note.ephemeralTagHex} · 1,268B
+                            Tag 0x{note.ephemeralTagHex}, 1,268B
                           </span>
                         )}
                       </div>
@@ -467,8 +467,8 @@ export const TxDetailPage: React.FC = () => {
                         <HashText value={`0x${cmHex}`} full />
                       </div>
                       {note && (
-                        <div className="mt-1.5 font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
-                          ML-KEM-768: 1,088B · Tag: 4B · SHAKE256-CTR: 144B · MAC: 32B
+                        <div className="mt-1.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                          ML-KEM-768: 1,088B, Tag: 4B, SHAKE256-CTR: 144B, MAC: 32B
                         </div>
                       )}
                     </div>
@@ -483,7 +483,7 @@ export const TxDetailPage: React.FC = () => {
       {tab === "call" && (
         <div className="fs-card p-4 space-y-4 text-[13px]">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[#111827] dark:text-white">FIP-4 Calldata</span>
+            <span className="font-semibold text-[#111113] dark:text-white">FIP-4 Calldata</span>
             {selectorHex && (
               <span className="fs-pill-scoped font-mono">
                 {selectorHex} {methodSig ? `→ ${methodSig}` : ""}
@@ -516,7 +516,7 @@ export const TxDetailPage: React.FC = () => {
       {tab === "logs" && (
         <div className="fs-card p-4">
           {!tx.decoded_logs?.length ? (
-            <div className="py-6 text-center text-[13px] text-[#6C757D]">
+            <div className="py-6 text-center text-[13px] text-[#71717A]">
               No contract events emitted by this transaction.
             </div>
           ) : (
@@ -524,19 +524,19 @@ export const TxDetailPage: React.FC = () => {
               {tx.decoded_logs.map((log) => (
                 <div
                   key={log.log_index}
-                  className="rounded-lg border border-[#E5E7EB] p-3.5 text-[12.5px] dark:border-[#242830]"
+                  className="rounded-lg border border-[#E5E5E0] p-3.5 text-[12.5px] dark:border-[#242830]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="fs-pill-muted font-mono">#{log.log_index}</span>
-                      <span className="font-mono font-semibold text-[#111827] dark:text-white">
+                      <span className="font-mono font-semibold text-[#111113] dark:text-white">
                         {log.event_name || "Anonymous Event"}
                       </span>
                     </div>
                     {log.address && <HashText value={log.address} to={`/contract/${log.address}`} />}
                   </div>
                   {log.topic0 && (
-                    <div className="mt-1.5 text-[11.5px] text-[#6C757D]">
+                    <div className="mt-1.5 text-[11.5px] text-[#71717A]">
                       topic0: <HashText value={`0x${log.topic0}`} />
                     </div>
                   )}

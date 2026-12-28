@@ -220,7 +220,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (fetchingRef.current) return;
     if (!NETWORKS[chainId].live) {
       setLoadingTip(false);
-      setRpcError("Mainnet (Chain 4134) is pre-genesis — switch to Maranaia Testnet (4314) for live chain data.");
+      setRpcError("Mainnet (Chain 4134) is pre-genesis: switch to Maranaia Testnet (4314) for live chain data.");
       return;
     }
     fetchingRef.current = true;
@@ -304,7 +304,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setWsState("offline");
       setLoadingTip(false);
       setRpcError(
-        "Mainnet (Chain 4134) is pre-genesis — switch to Maranaia Testnet (4314) for live chain data."
+        "Mainnet (Chain 4134) is pre-genesis: switch to Maranaia Testnet (4314) for live chain data."
       );
       return;
     }

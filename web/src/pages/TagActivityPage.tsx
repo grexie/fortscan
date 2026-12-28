@@ -40,9 +40,9 @@ export const TagActivityPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Caller Tag (tag32)
           </h1>
           <PrivacyBadge kind="scoped" />
@@ -79,13 +79,13 @@ export const TagActivityPage: React.FC = () => {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="py-10 text-center text-[#6C757D]">
+                  <td colSpan={5} className="py-10 text-center text-[#71717A]">
                     Querying tag32 activity…
                   </td>
                 </tr>
               ) : activity.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-10 text-center text-[#6C757D]">
+                  <td colSpan={5} className="py-10 text-center text-[#71717A]">
                     No indexed contract calls recorded for this <code>tag32</code> yet.
                   </td>
                 </tr>
@@ -110,7 +110,7 @@ export const TagActivityPage: React.FC = () => {
                             : item.event_kind || item.selector || "call"}
                         </span>
                       </td>
-                      <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
+                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
                         {formatRelativeTime(item.timestamp_ms)}
                       </td>
                       <td>

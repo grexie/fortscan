@@ -15,6 +15,7 @@ import { UniversalSearch } from "../components/UniversalSearch";
 import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
 import { HashText } from "../components/CopyButton";
 import { MARANAIA_KNOWN_CONTRACTS } from "../api/networks";
+import { computeVestedSupplyBreakdown } from "../crypto/verify";
 import {
   formatCompactFort,
   formatRelativeTime,
@@ -49,8 +50,8 @@ const BlockActivityChart: React.FC<{
   return (
     <div className="flex h-full flex-col justify-between p-4">
       <div className="flex items-center justify-between">
-        <span className="fs-label">Recent Block Activity (Txns / Block)</span>
-        <span className="font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
+        <span className="fs-label">Recent Block Activity</span>
+        <span className="font-mono text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
           {slotSec}s BFT slot
         </span>
       </div>
@@ -65,7 +66,7 @@ const BlockActivityChart: React.FC<{
                 y1={y}
                 x2={w - padX}
                 y2={y}
-                className="stroke-[#ECEEF1] dark:stroke-[#22262E]"
+                className="stroke-[#E5E5E0] dark:stroke-[#262932]"
                 strokeWidth="1"
                 strokeDasharray="2 3"
               />
@@ -73,8 +74,8 @@ const BlockActivityChart: React.FC<{
           })}
           <polyline
             fill="none"
-            className="stroke-[#0784C3] dark:stroke-[#58A6FF]"
-            strokeWidth="1.6"
+            className="stroke-[#4E2A9E] dark:stroke-[#C4B5FD]"
+            strokeWidth="1.7"
             strokeLinejoin="round"
             strokeLinecap="round"
             points={polyline}
@@ -86,12 +87,12 @@ const BlockActivityChart: React.FC<{
                 cx={c.x}
                 cy={c.y}
                 r="2.2"
-                className="fill-[#0784C3] dark:fill-[#58A6FF]"
+                className="fill-[#111113] dark:fill-[#F4F4F5]"
               />
             ))}
         </svg>
       </div>
-      <div className="flex items-center justify-between font-mono text-[10.5px] text-[#8B949E]">
+      <div className="flex items-center justify-between font-mono text-[10.5px] text-[#71717A]">
         <span>{startLabel}</span>
         <span>Peak: {Math.max(0, ...counts)} tx/blk</span>
         <span>{endLabel}</span>
@@ -122,29 +123,29 @@ export const HomePage: React.FC = () => {
   const quorum = status?.quorum_threshold ?? network.quorumThreshold;
   const slotSec = status?.slot_ms ? (status.slot_ms / 1000).toFixed(1) : "2.0";
 
-  const issuedNet = supply?.snapshot?.issued_net_of_burns;
-  const baseBurned = supply?.snapshot?.total_base_fee_burned;
+  const breakdown = computeVestedSupplyBreakdown(supply?.snapshot);
+  const hasSupply = Boolean(supply?.snapshot);
   const custodyTotal = supply?.snapshot?.total_contract_custody;
 
   const chronoBlocks = [...latestBlocks.slice(0, 15)].reverse();
   const chartCounts = chronoBlocks.map((b) => b.tx_count ?? b.txs?.length ?? 0);
   const chartHeights = chronoBlocks.map((b) => b.header.height);
 
+  const explorerTitle = network.name.toLowerCase().startsWith("fortitude")
+    ? `${network.name} Explorer`
+    : `Fortitude ${network.name} Explorer`;
+
   return (
     <div>
-      {/* Full-Bleed Routescan / Etherscan Matte Charcoal Hero Band */}
-      <section
-        className="border-b border-[#22262F] bg-[#121418] pb-16 pt-7 dark:bg-[#08090C]"
-        style={{
-          backgroundImage:
-            "radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px)",
-          backgroundSize: "20px 20px",
-        }}
-      >
+      {/* Clean Warm-Stone Editorial Search Band */}
+      <section className="border-b border-[#E5E5E0] bg-[#F7F7F5] py-10 dark:border-[#262932] dark:bg-[#13151A]">
         <div className="fs-container">
-          <div className="max-w-[760px]">
-            <h1 className="mb-3 text-[19px] font-semibold tracking-[-0.015em] text-white sm:text-[21px]">
-              The Fortitude {network.name} Explorer
+          <div className="max-w-[740px]">
+            <div className="mb-1.5 text-[12.5px] font-semibold text-[#71717A] dark:text-[#9CA3AF]">
+              Chain {network.chainId} (Protocol V{status?.protocol_version ?? network.protocolVersion})
+            </div>
+            <h1 className="mb-4 text-[26px] font-bold tracking-[-0.03em] text-[#111113] sm:text-[32px] dark:text-white">
+              {explorerTitle}
             </h1>
             <UniversalSearch variant="hero" />
           </div>
@@ -152,15 +153,15 @@ export const HomePage: React.FC = () => {
       </section>
 
       {/* Main Content Container */}
-      <div className="fs-container space-y-5 pb-4">
-        {/* Overlapping Unified 3-Column Routescan / Etherscan Stats Panel */}
-        <section className="relative z-10 -mt-10 overflow-hidden rounded-xl border border-[#E5E7EB] bg-white shadow-overview dark:border-[#23272F] dark:bg-[#13151A]">
-          <div className="grid grid-cols-1 divide-y divide-[#ECEEF1] lg:grid-cols-3 lg:divide-x lg:divide-y-0 dark:divide-[#20242C]">
-            {/* Column 1: Finalized Height + FIP-104 Supply */}
-            <div className="divide-y divide-[#F0F1F3] dark:divide-[#1F232B]">
+      <div className="fs-container space-y-6 py-6">
+        {/* Unified 3-Column Network Overview Panel */}
+        <section className="overflow-hidden rounded-xl border border-[#E5E5E0] bg-white dark:border-[#262932] dark:bg-[#15171C]">
+          <div className="grid grid-cols-1 divide-y divide-[#E5E5E0] lg:grid-cols-3 lg:divide-x lg:divide-y-0 dark:divide-[#262932]">
+            {/* Column 1: Finalized Height + Vested Supply */}
+            <div className="divide-y divide-[#ECECE7] dark:divide-[#20232B]">
               <div className="flex items-center justify-between gap-3 p-4">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#4B5563] dark:bg-[#1C1F26] dark:text-[#9CA3AF]">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#52525B] dark:bg-[#1E2129] dark:text-[#A1A1AA]">
                     <Box className="h-[18px] w-[18px]" />
                   </div>
                   <div>
@@ -168,15 +169,15 @@ export const HomePage: React.FC = () => {
                     <div className="mt-0.5 flex items-baseline gap-1.5">
                       <Link
                         to={finalizedHeight > 0 ? `/block/${finalizedHeight}` : "/blocks"}
-                        className="font-mono text-[15px] font-semibold tabular-nums text-[#111827] hover:text-[#0784C3] dark:text-white dark:hover:text-[#58A6FF]"
+                        className="font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                       >
                         {finalizedHeight > 0
                           ? finalizedHeight.toLocaleString()
                           : loadingTip
-                            ? "…"
-                            : "—"}
+                            ? "..."
+                            : "-"}
                       </Link>
-                      <span className="text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+                      <span className="text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
                         ({slotSec}s)
                       </span>
                     </div>
@@ -184,7 +185,7 @@ export const HomePage: React.FC = () => {
                 </div>
                 <div className="text-right">
                   <div className="fs-label">Protocol</div>
-                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111827] dark:text-[#EAECEF]">
+                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111113] dark:text-[#F4F4F5]">
                     V{status?.protocol_version ?? network.protocolVersion} BFT
                   </div>
                 </div>
@@ -192,41 +193,43 @@ export const HomePage: React.FC = () => {
 
               <div className="flex items-center justify-between gap-3 p-4">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#4B5563] dark:bg-[#1C1F26] dark:text-[#9CA3AF]">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#52525B] dark:bg-[#1E2129] dark:text-[#A1A1AA]">
                     <Coins className="h-[18px] w-[18px]" />
                   </div>
                   <div>
-                    <div className="fs-label">FIP-104 Certified Supply</div>
+                    <div className="fs-label">Vested Circulating Supply</div>
                     <Link
                       to="/supply"
-                      className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111827] hover:text-[#0784C3] dark:text-white dark:hover:text-[#58A6FF]"
+                      className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                     >
-                      {issuedNet ? `${formatCompactFort(issuedNet)} / 100M` : "≤ 100M FORT"}
+                      {hasSupply
+                        ? `${formatCompactFort(breakdown.circulatingVested)} / 100M`
+                        : "100M max"}
                     </Link>
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className="fs-label">Burned / Custody</div>
-                  <div className="mt-0.5 font-mono text-[12px] text-[#4B5563] dark:text-[#9CA3AF]">
-                    {baseBurned ? formatCompactFort(baseBurned) : "0"} /{" "}
+                  <div className="fs-label">Locked / Custody</div>
+                  <div className="mt-0.5 font-mono text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
+                    {hasSupply ? formatCompactFort(breakdown.lockedUnvested) : "0"} /{" "}
                     {custodyTotal ? formatCompactFort(custodyTotal) : "0"}
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Column 2: Validator Quorum + Shielded Pool / Mempool */}
-            <div className="divide-y divide-[#F0F1F3] dark:divide-[#1F232B]">
+            {/* Column 2: Validator Quorum + Shielded Pool */}
+            <div className="divide-y divide-[#ECECE7] dark:divide-[#20232B]">
               <div className="flex items-center justify-between gap-3 p-4">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#4B5563] dark:bg-[#1C1F26] dark:text-[#9CA3AF]">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#52525B] dark:bg-[#1E2129] dark:text-[#A1A1AA]">
                     <ShieldCheck className="h-[18px] w-[18px]" />
                   </div>
                   <div>
                     <div className="fs-label">BFT Validators</div>
                     <Link
                       to="/validators"
-                      className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111827] hover:text-[#0784C3] dark:text-white dark:hover:text-[#58A6FF]"
+                      className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                     >
                       {activeVals} / {totalVals} Active
                     </Link>
@@ -234,7 +237,7 @@ export const HomePage: React.FC = () => {
                 </div>
                 <div className="text-right">
                   <div className="fs-label">Quorum</div>
-                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111827] dark:text-[#EAECEF]">
+                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111113] dark:text-[#F4F4F5]">
                     {quorum}/{totalVals} ML-DSA-65
                   </div>
                 </div>
@@ -242,19 +245,19 @@ export const HomePage: React.FC = () => {
 
               <div className="flex items-center justify-between gap-3 p-4">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#4B5563] dark:bg-[#1C1F26] dark:text-[#9CA3AF]">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#52525B] dark:bg-[#1E2129] dark:text-[#A1A1AA]">
                     <Lock className="h-[18px] w-[18px]" />
                   </div>
                   <div>
-                    <div className="fs-label">Shielded Pool & Mempool</div>
-                    <div className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-[#111827] dark:text-white">
+                    <div className="fs-label">Shielded Pool</div>
+                    <div className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-[#111113] dark:text-white">
                       Epoch #{status?.note_tree_epoch ?? 0}
                     </div>
                   </div>
                 </div>
                 <div className="text-right">
                   <div className="fs-label">Mempool</div>
-                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111827] dark:text-[#EAECEF]">
+                  <div className="mt-0.5 font-mono text-[13px] font-medium text-[#111113] dark:text-[#F4F4F5]">
                     {mempool?.count ?? status?.mempool_len ?? 0} pending
                   </div>
                 </div>
@@ -267,24 +270,24 @@ export const HomePage: React.FC = () => {
         </section>
 
         {/* Dual-Column Live Feed: Latest Blocks | Latest Transactions */}
-        <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <section className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           {/* Latest Blocks */}
           <div className="fs-card flex flex-col overflow-hidden">
             <div className="fs-card-header">
-              <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
                 Latest Blocks
               </h2>
-              <span className="font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
-                {wsState === "live" ? "Live · WS" : "Finalized BFT"}
+              <span className="font-mono text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
+                {wsState === "live" ? "Live stream" : "Finalized BFT"}
               </span>
             </div>
 
-            <div className="flex-1 divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
+            <div className="flex-1 divide-y divide-[#ECECE7] dark:divide-[#20232B]">
               {latestBlocks.length === 0 ? (
-                <div className="px-4 py-12 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+                <div className="px-4 py-12 text-center text-[13px] text-[#71717A]">
                   {loadingTip
-                    ? "Loading latest finalized blocks…"
-                    : "Waiting for upstream Maranaia RPC quorum to serve latest blocks."}
+                    ? "Loading latest finalized blocks..."
+                    : "Waiting for upstream RPC quorum to serve latest blocks."}
                 </div>
               ) : (
                 latestBlocks.slice(0, 6).map((blk) => {
@@ -293,10 +296,10 @@ export const HomePage: React.FC = () => {
                   return (
                     <div
                       key={h}
-                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#F9FAFB] dark:hover:bg-[#171A21]"
+                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]"
                     >
                       <div className="col-span-5 flex items-center gap-3 sm:col-span-4">
-                        <div className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#6C757D] sm:flex dark:bg-[#1C1F26] dark:text-[#8B949E]">
+                        <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#71717A] sm:flex dark:bg-[#1E2129] dark:text-[#9CA3AF]">
                           <Box className="h-4 w-4" />
                         </div>
                         <div className="min-w-0">
@@ -306,20 +309,20 @@ export const HomePage: React.FC = () => {
                           >
                             {h.toLocaleString()}
                           </Link>
-                          <span className="block text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                          <span className="block text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
                             {formatRelativeTime(blk.header.timestamp_ms)}
                           </span>
                         </div>
                       </div>
 
                       <div className="col-span-4 min-w-0 sm:col-span-5">
-                        <div className="truncate text-[12.5px] text-[#4B5563] dark:text-[#9CA3AF]">
+                        <div className="truncate text-[12.5px] text-[#52525B] dark:text-[#A1A1AA]">
                           Proposer{" "}
-                          <span className="font-mono text-[#111827] dark:text-[#EAECEF]">
+                          <span className="font-mono text-[#111113] dark:text-[#F4F4F5]">
                             {shortenHash(blk.header.proposer, 9, 5)}
                           </span>
                         </div>
-                        <div className="mt-0.5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+                        <div className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
                           <Link to={`/block/${h}`} className="fs-link font-medium">
                             {txCount} {txCount === 1 ? "txn" : "txns"}
                           </Link>{" "}
@@ -340,7 +343,7 @@ export const HomePage: React.FC = () => {
 
             <Link
               to="/blocks"
-              className="flex items-center justify-center gap-1.5 border-t border-[#ECEEF1] bg-[#F9FAFB] py-3 text-[11.5px] font-semibold uppercase tracking-[0.04em] text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#0784C3] dark:border-[#20242C] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#1D212A] dark:hover:text-[#58A6FF]"
+              className="flex items-center justify-center gap-1.5 border-t border-[#E5E5E0] bg-[#F7F7F5] py-3 text-[12px] font-semibold text-[#52525B] transition-colors hover:text-[#111113] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA] dark:hover:text-white"
             >
               View all blocks <ArrowRight className="h-3.5 w-3.5" />
             </Link>
@@ -349,20 +352,20 @@ export const HomePage: React.FC = () => {
           {/* Latest Transactions */}
           <div className="fs-card flex flex-col overflow-hidden">
             <div className="fs-card-header">
-              <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
                 Latest Transactions
               </h2>
-              <span className="font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
-                Shielded-Only · FTKOAL01
+              <span className="font-mono text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
+                Shielded (FTKOAL01)
               </span>
             </div>
 
-            <div className="flex-1 divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
+            <div className="flex-1 divide-y divide-[#ECECE7] dark:divide-[#20232B]">
               {latestTxs.length === 0 ? (
-                <div className="px-4 py-12 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
+                <div className="px-4 py-12 text-center text-[13px] text-[#71717A]">
                   {loadingTip
-                    ? "Scanning recent blocks for transactions…"
-                    : "No transactions in the current block window. Search any tx hash, commitment, or nullifier above."}
+                    ? "Scanning recent blocks for transactions..."
+                    : "No transactions in the current block window. Search any transaction hash, commitment, or nullifier above."}
                 </div>
               ) : (
                 latestTxs.slice(0, 6).map((tx) => {
@@ -372,10 +375,10 @@ export const HomePage: React.FC = () => {
                   return (
                     <div
                       key={tx.tx_hash}
-                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#F9FAFB] dark:hover:bg-[#171A21]"
+                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]"
                     >
                       <div className="col-span-5 flex items-center gap-3 sm:col-span-4">
-                        <div className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6] text-[#6C757D] sm:flex dark:bg-[#1C1F26] dark:text-[#8B949E]">
+                        <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#71717A] sm:flex dark:bg-[#1E2129] dark:text-[#9CA3AF]">
                           <FileText className="h-4 w-4" />
                         </div>
                         <div className="min-w-0">
@@ -385,18 +388,18 @@ export const HomePage: React.FC = () => {
                           >
                             0x{shortenHash(tx.tx_hash, 8, 5)}
                           </Link>
-                          <span className="block text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                          <span className="block text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
                             {formatRelativeTime(tx.timestamp_ms)}
                           </span>
                         </div>
                       </div>
 
                       <div className="col-span-4 min-w-0 sm:col-span-5">
-                        <div className="truncate text-[12.5px] text-[#111827] dark:text-[#EAECEF]">
+                        <div className="truncate text-[12.5px] text-[#111113] dark:text-[#F4F4F5]">
                           {tx.kindLabel}
-                          {selName ? ` · ${selName.split("(")[0]}()` : ""}
+                          {selName ? ` (${selName.split("(")[0]})` : ""}
                         </div>
-                        <div className="mt-0.5 truncate text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+                        <div className="mt-0.5 truncate text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
                           {tx.targetContract ? (
                             <>
                               Contract{" "}
@@ -409,7 +412,7 @@ export const HomePage: React.FC = () => {
                             </>
                           ) : (
                             <span className="font-mono">
-                              {tx.nullifierCount} nf → {tx.outputCount} notes
+                              {tx.nullifierCount} nf to {tx.outputCount} notes
                             </span>
                           )}
                         </div>
@@ -427,7 +430,7 @@ export const HomePage: React.FC = () => {
                             onClick={() =>
                               void decryptTxNotes(tx.tx_hash, tx.block_height, tx.encryptedNotes)
                             }
-                            className="fs-badge-value hover:border-[#0784C3] hover:text-[#0784C3]"
+                            className="fs-badge-value hover:border-[#111113]"
                           >
                             <Eye className="mr-1 h-3 w-3" /> Decrypt
                           </button>
@@ -443,22 +446,22 @@ export const HomePage: React.FC = () => {
 
             <Link
               to="/txs"
-              className="flex items-center justify-center gap-1.5 border-t border-[#ECEEF1] bg-[#F9FAFB] py-3 text-[11.5px] font-semibold uppercase tracking-[0.04em] text-[#4B5563] transition-colors hover:bg-[#F3F4F6] hover:text-[#0784C3] dark:border-[#20242C] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#1D212A] dark:hover:text-[#58A6FF]"
+              className="flex items-center justify-center gap-1.5 border-t border-[#E5E5E0] bg-[#F7F7F5] py-3 text-[12px] font-semibold text-[#52525B] transition-colors hover:text-[#111113] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA] dark:hover:text-white"
             >
               View all transactions <ArrowRight className="h-3.5 w-3.5" />
             </Link>
           </div>
         </section>
 
-        {/* Compact Verified Contracts & Token Standards Table (Routescan density) */}
+        {/* Verified Contracts Directory */}
         {chainId === 4314 && (
           <section className="fs-card overflow-hidden">
             <div className="fs-card-header">
               <div className="flex items-center gap-2">
-                <h2 className="text-[14px] font-semibold text-[#111827] dark:text-white">
-                  Verified Contracts & Token Standards
+                <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+                  Verified Contracts and Token Standards
                 </h2>
-                <span className="font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
+                <span className="font-mono text-[11.5px] text-[#71717A]">
                   ({MARANAIA_KNOWN_CONTRACTS.length})
                 </span>
               </div>
@@ -476,10 +479,10 @@ export const HomePage: React.FC = () => {
                   <tr>
                     <th>Contract</th>
                     <th>Address</th>
-                    <th>FRC-165 Standard</th>
+                    <th>Standard</th>
                     <th>Privacy Model</th>
                     <th>Deploy Block</th>
-                    <th>Verified</th>
+                    <th>Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -490,12 +493,12 @@ export const HomePage: React.FC = () => {
                         <td className="whitespace-nowrap">
                           <Link
                             to={`/contract/${c.address}`}
-                            className="font-medium text-[#111827] hover:text-[#0784C3] dark:text-[#EAECEF] dark:hover:text-[#58A6FF]"
+                            className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
                           >
                             {c.name}
                           </Link>
                           {c.symbol && (
-                            <span className="ml-1.5 font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
+                            <span className="ml-1.5 font-mono text-[11.5px] text-[#71717A]">
                               ({c.symbol})
                             </span>
                           )}
@@ -527,7 +530,7 @@ export const HomePage: React.FC = () => {
                           </Link>
                         </td>
                         <td>
-                          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#198754] dark:text-[#56D39A]">
+                          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#157347] dark:text-[#6EE7B7]">
                             <CheckCircle2 className="h-3.5 w-3.5" /> Verified
                           </span>
                         </td>
