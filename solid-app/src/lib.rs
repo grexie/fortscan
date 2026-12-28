@@ -872,11 +872,12 @@ fn write_response(
     ResponseOutparam::set(out, Ok(resp));
     if !is_head && !body.is_empty() {
         if let Ok(stream) = out_body.write() {
-            for chunk in body.chunks(8192) {
+            for chunk in body.chunks(4096) {
                 if stream.blocking_write_and_flush(chunk).is_err() {
                     break;
                 }
             }
+            drop(stream);
         }
     }
     let _ = OutgoingBody::finish(out_body, None);

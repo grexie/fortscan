@@ -106,7 +106,7 @@ pub fn send_request(
     if let (Some(b), Some(ob)) = (body, ob) {
         {
             let stream = ob.write().map_err(|_| "outgoing body stream err".to_string())?;
-            for chunk in b.chunks(8192) {
+            for chunk in b.chunks(4096) {
                 stream
                     .blocking_write_and_flush(chunk)
                     .map_err(|_| "outgoing body write err".to_string())?;
