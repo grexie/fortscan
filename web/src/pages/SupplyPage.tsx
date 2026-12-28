@@ -65,8 +65,35 @@ export const SupplyPage: React.FC = () => {
           <PrivacyBadge kind="certified" label="100M Hard Cap" />
         </div>
         <span className="font-mono text-[12px] text-[#6C757D]">
-          SHA3-256("fort:supply:v1:" || SupplySnapshot)
+          {verifyResult?.schemaVersion ?? "fort:supply:v1 / v2"} · FIP-100 / FIP-101 / FIP-116
         </span>
+      </div>
+
+      {/* 3-Allocation Monetary Policy Strip (FIP-100 / FIP-116) */}
+      <div className="fs-card overflow-hidden">
+        <div className="grid grid-cols-1 divide-y divide-[#ECEEF1] md:grid-cols-3 md:divide-x md:divide-y-0 dark:divide-[#20242C]">
+          <div className="p-4">
+            <div className="fs-label">60% Permissionless Rewards</div>
+            <div className="mt-1 font-mono text-[15px] font-semibold">60,000,000 FORT</div>
+            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+              Unminted at genesis · Earned via 5 useful-work pillars
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="fs-label">30% Fortitude Grants DAO (FIP-116)</div>
+            <div className="mt-1 font-mono text-[15px] font-semibold">30,000,000 FORT</div>
+            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+              4 ring-fenced 20y linear pools (15M / 5M / 5M / 5M)
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="fs-label">10% Grexie Development Treasury</div>
+            <div className="mt-1 font-mono text-[15px] font-semibold">10,000,000 FORT</div>
+            <div className="mt-0.5 text-[11.5px] text-[#6C757D]">
+              1 immutable 10-year linear vesting contract
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* 100M Supply Bar */}
@@ -187,13 +214,14 @@ export const SupplyPage: React.FC = () => {
             </thead>
             <tbody>
               {[
-                { k: "genesis_initial_minted", label: "Genesis Vesting Principal (40M Cap)", v: snap?.genesis_initial_minted ?? "0" },
+                { k: "genesis_initial_minted", label: "Genesis Vesting Principal (40M Cap · 5 Contracts)", v: snap?.genesis_initial_minted ?? "0" },
                 { k: "validator_rewards_emitted", label: "Validator & Useful-Work Rewards (60M Cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },
-                { k: "ecosystem_grants_emitted", label: "FIP-101 Ecosystem Development (15M Cap)", v: snap?.ecosystem_grants_emitted ?? "0" },
-                { k: "community_adoption_emitted", label: "FIP-101 Community Adoption (10M Cap)", v: snap?.community_adoption_emitted ?? "0" },
-                { k: "grexie_treasury_emitted", label: "FIP-101 Grexie Development (10M Cap)", v: snap?.grexie_treasury_emitted ?? "0" },
-                { k: "security_research_emitted", label: "FIP-101 Security & Research (5M Cap)", v: snap?.security_research_emitted ?? "0" },
+                { k: "grexie_treasury_emitted", label: "FIP-101 Grexie Development Treasury (10M Cap · 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
+                { k: "ecosystem_grants_emitted", label: "FIP-116 DAO Pool 1: Ecosystem Development (15M Cap · 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
+                { k: "community_adoption_emitted", label: "FIP-116 DAO Pool 2: Community Adoption (5M Cap · 20y)", v: snap?.community_adoption_emitted ?? "0" },
+                { k: "security_research_emitted", label: "FIP-116 DAO Pool 3: Security & Research (5M Cap · 20y)", v: snap?.security_research_emitted ?? "0" },
+                { k: "sponsored_transactions_emitted", label: "FIP-116 DAO Pool 4: FIP-103 Sponsored Transactions (5M Cap · 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
                 { k: "total_base_fee_burned", label: "Total Base Fees Burned (FIP-1559)", v: snap?.total_base_fee_burned ?? "0" },
                 { k: "total_contract_burned", label: "Total Contract Custody Burned (FIP-115)", v: snap?.total_contract_burned ?? "0" },
                 { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },

@@ -65,6 +65,7 @@ export interface SupplySnapshotJson {
   community_adoption_emitted: string;
   grexie_treasury_emitted: string;
   security_research_emitted: string;
+  sponsored_transactions_emitted?: string;
   total_base_fee_burned: string;
   total_contract_burned?: string;
   total_contract_custody?: string;
@@ -75,7 +76,9 @@ export interface SupplySnapshotJson {
 }
 
 export interface SupplyVerificationResult {
+  schemaVersion: "fort:supply:v1:" | "fort:supply:v2:";
   computedSupplyRoot: string;
+  computedSupplyRootV2: string;
   matchesReportedRoot: boolean;
   matchesHeaderRoot: boolean;
   invariantsPassed: boolean;
@@ -83,10 +86,42 @@ export interface SupplyVerificationResult {
 }
 
 /**
- * Recomputes `SHA3-256("fort:supply:v1:" || 14 x u128_le)` byte-for-byte
- * matching `crates/fort-node/src/economics.rs::SupplySnapshot::supply_root`.
+ * Recomputes `SHA3-256("fort:supply:v2:" || 15 x u128_le)` byte-for-byte
+ * matching `crates/fort-state/src/provider.rs::SupplyState::supply_root_v2`
+ * (FIP-104 v2 / FIP-116 monetary policy upgrade adding `sponsored_transactions_emitted`).
+ */
+export function computeFip104SupplyRootV2(snap: SupplySnapshotJson): string {
+  const ordered = [
+    snap.genesis_initial_minted,
+    snap.validator_rewards_emitted,
+    snap.validator_pending_liabilities,
+    snap.ecosystem_grants_emitted,
+    snap.community_adoption_emitted,
+    snap.grexie_treasury_emitted,
+    snap.security_research_emitted,
+    snap.sponsored_transactions_emitted ?? "0",
+    snap.total_base_fee_burned,
+    snap.total_contract_burned ?? "0",
+    snap.total_contract_custody ?? "0",
+    snap.total_priority_tips_paid,
+    snap.legacy_v5_frozen_public_tips,
+    snap.total_emitted,
+    snap.issued_net_of_burns,
+  ];
+  const chunks = [te.encode("fort:supply:v2:"), ...ordered.map((v) => u128le(v))];
+  return bytesToHex(sha3_256(concatBytes(...chunks)), true);
+}
+
+/**
+ * Recomputes canonical `FIP-104` `supply_root` byte-for-byte matching
+ * `crates/fort-state/src/provider.rs::SupplyState::supply_root`:
+ * - Uses `fort:supply:v2:` (15 x u128 LE) when `sponsored_transactions_emitted > 0`
+ * - Uses `fort:supply:v1:` (14 x u128 LE) otherwise for replay compatibility.
  */
 export function computeFip104SupplyRoot(snap: SupplySnapshotJson): string {
+  if (BigInt(snap.sponsored_transactions_emitted || "0") > 0n) {
+    return computeFip104SupplyRootV2(snap);
+  }
   const ordered = [
     snap.genesis_initial_minted,
     snap.validator_rewards_emitted,
@@ -113,7 +148,21 @@ export function verifySupplySnapshotClientSide(
   reportedSupplyRoot?: string | null,
   headerSupplyRoot?: string | null
 ): SupplyVerificationResult {
-  const computed = computeFip104SupplyRoot(snap);
+  const sponsored = BigInt(snap.sponsored_transactions_emitted || "0");
+  const computedV1OrAuto = computeFip104SupplyRoot(snap);
+  const computedV2 = computeFip104SupplyRootV2(snap);
+
+  const normReported = reportedSupplyRoot ? normalizeHex(reportedSupplyRoot, true) : null;
+  const normHeader = headerSupplyRoot ? normalizeHex(headerSupplyRoot, true) : null;
+
+  // Match either canonical auto root (v1 when sponsored==0, v2 when sponsored>0) or explicit v2 root
+  const matchedV2Explicit =
+    (normReported !== null && normReported === computedV2) ||
+    (normHeader !== null && normHeader === computedV2);
+  const schemaVersion: "fort:supply:v1:" | "fort:supply:v2:" =
+    sponsored > 0n || matchedV2Explicit ? "fort:supply:v2:" : "fort:supply:v1:";
+  const computed = schemaVersion === "fort:supply:v2:" ? computedV2 : computedV1OrAuto;
+
   const g = BigInt(snap.genesis_initial_minted || "0");
   const vr = BigInt(snap.validator_rewards_emitted || "0");
   const vp = BigInt(snap.validator_pending_liabilities || "0");
@@ -127,10 +176,11 @@ export function verifySupplySnapshotClientSide(
   const totalEmitted = BigInt(snap.total_emitted || "0");
   const issuedNet = BigInt(snap.issued_net_of_burns || "0");
 
+  const isMonetaryPolicyChain = chainId === 4134 || chainId === 4314;
   const totalBurns = baseBurn + contractBurn;
   const expectedEmitted = g + vr;
   const expectedNet =
-    chainId === 4134
+    isMonetaryPolicyChain && g > 0n
       ? totalEmitted - totalBurns
       : totalEmitted > totalBurns
         ? totalEmitted - totalBurns
@@ -140,17 +190,18 @@ export function verifySupplySnapshotClientSide(
     {
       label: "100M FORT Lifetime Hard Cap",
       passed: totalEmitted + vp <= MAX_SUPPLY_CAP,
-      detail: `total_emitted + pending <= 100,000,000 FORT`,
+      detail: "total_emitted + pending <= 100,000,000 FORT",
     },
     {
-      label: "40M Genesis Vesting Cap",
+      label: "40M Genesis Vesting Cap (10M Grexie + 30M DAO)",
       passed:
         g <= GENESIS_VESTING_CAP &&
-        eco <= 15_000_000n * FORT_BASE &&
-        com <= 10_000_000n * FORT_BASE &&
         grx <= 10_000_000n * FORT_BASE &&
-        sec <= 5_000_000n * FORT_BASE,
-      detail: "All four FIP-101 treasury counters within caps",
+        eco <= 15_000_000n * FORT_BASE &&
+        com <= 5_000_000n * FORT_BASE &&
+        sec <= 5_000_000n * FORT_BASE &&
+        sponsored <= 5_000_000n * FORT_BASE,
+      detail: "Grexie (10M, 10y) + 4 ring-fenced FIP-116 DAO pools (15M / 5M / 5M / 5M, 20y)",
     },
     {
       label: "60M Five-Pillar Rewards Pool Cap",
@@ -164,16 +215,15 @@ export function verifySupplySnapshotClientSide(
     },
     {
       label: "Net Burn Conservation Equation",
-      passed: issuedNet === expectedNet && (chainId !== 4134 || custody <= issuedNet),
+      passed: issuedNet === expectedNet && (!(isMonetaryPolicyChain && g > 0n) || custody <= issuedNet),
       detail: "issued_net_of_burns == total_emitted - total_base_fee_burned - total_contract_burned",
     },
   ];
 
-  const normReported = reportedSupplyRoot ? normalizeHex(reportedSupplyRoot, true) : null;
-  const normHeader = headerSupplyRoot ? normalizeHex(headerSupplyRoot, true) : null;
-
   return {
+    schemaVersion,
     computedSupplyRoot: computed,
+    computedSupplyRootV2: computedV2,
     matchesReportedRoot: normReported ? computed === normReported : true,
     matchesHeaderRoot: normHeader ? computed === normHeader : false,
     invariantsPassed: checks.every((c) => c.passed),
