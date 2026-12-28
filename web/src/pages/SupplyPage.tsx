@@ -13,12 +13,38 @@ import {
 } from "../crypto/verify";
 
 export const SupplyPage: React.FC = () => {
-  const { chainId, supply: ctxSupply } = useApp();
+  const { chainId, supply: ctxSupply, wsState } = useApp();
   const [supply, setSupply] = useState<SupplyResponse | null>(ctxSupply);
-  const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(null);
+  const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(() =>
+    ctxSupply
+      ? verifySupplySnapshotClientSide(
+          ctxSupply.snapshot,
+          ctxSupply.chain_id,
+          ctxSupply.supply_root,
+          ctxSupply.header_supply_root
+        )
+      : null
+  );
   const [loading, setLoading] = useState(!ctxSupply);
 
+  // React immediately to live WebSocket supply updates from AppContext
   useEffect(() => {
+    if (!ctxSupply) return;
+    setSupply(ctxSupply);
+    setLoading(false);
+    setVerifyResult(
+      verifySupplySnapshotClientSide(
+        ctxSupply.snapshot,
+        ctxSupply.chain_id,
+        ctxSupply.supply_root,
+        ctxSupply.header_supply_root
+      )
+    );
+  }, [ctxSupply]);
+
+  // Only perform a one-shot HTTP fallback if WebSocket isn't live and no supply snapshot exists yet
+  useEffect(() => {
+    if (ctxSupply || wsState === "live") return;
     let active = true;
     const load = async () => {
       setLoading(true);
@@ -45,7 +71,7 @@ export const SupplyPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [chainId]);
+  }, [chainId, ctxSupply, wsState]);
 
   const snap = supply?.snapshot;
   const totalEmitted = BigInt(snap?.total_emitted || "0");

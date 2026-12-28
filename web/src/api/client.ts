@@ -545,79 +545,223 @@ export const fortscanApi = {
   },
 };
 
-// --- Direct Archive RPC WebSocket Manager (with zero-crash fallback) ---
+// --- Direct Archive RPC WebSocket Manager (JSON-RPC 2.0 + Push Subscriptions, Zero Polling) ---
 
 export type WsConnectionState = "connecting" | "live" | "polling" | "offline";
+
+export interface FortitudeWsCallbacks {
+  onState: (state: WsConnectionState) => void;
+  onStatus?: (status: NodeStatus) => void;
+  onSupply?: (supply: SupplyResponse) => void;
+  onInitialBlocks?: (blocks: BlockRpc[]) => void;
+  onBlock?: (block: BlockRpc) => void;
+  onPendingTx?: (txHash: string) => void;
+  onError?: (message: string) => void;
+}
 
 export class FortitudeWsClient {
   private ws: WebSocket | null = null;
   private closed = false;
   private retryTimer: number | null = null;
+  private retryDelayMs = 1_000;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    {
+      resolve: (val: any) => void;
+      reject: (err: Error) => void;
+      timer: number;
+    }
+  >();
+  private blocksSubId: string | null = null;
+  private pendingTxSubId: string | null = null;
 
   constructor(
     private readonly chainId: ChainId,
-    private readonly onHead: (head: any) => void,
-    private readonly onState: (state: WsConnectionState) => void
+    private readonly callbacks: FortitudeWsCallbacks
   ) {}
+
+  get isOpen(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
 
   connect() {
     const net = NETWORKS[this.chainId];
     if (!net?.live || !net.wsUrl) {
-      this.onState("offline");
+      this.callbacks.onState("offline");
       return;
     }
     this.closed = false;
-    this.openSocket(net.wsUrl);
+    const base = net.wsUrl;
+    const url = base.includes("?") ? `${base}&mode=rpc` : `${base}?mode=rpc`;
+    this.openSocket(url);
+  }
+
+  /** Executes a JSON-RPC 2.0 call directly over the active WebSocket (zero HTTP overhead). */
+  call<T = any>(method: string, params: unknown[] = [], timeoutMs = 12_000): Promise<T> {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("WebSocket not connected"));
+        return;
+      }
+      const id = this.nextId++;
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`WS RPC timeout for ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async refreshStatusAndSupply(): Promise<void> {
+    if (!this.isOpen) return;
+    const [stRes, supRes] = await Promise.allSettled([
+      this.call<NodeStatus>("fort_status", []),
+      this.call<SupplyResponse>("fort_getSupply", []),
+    ]);
+    if (stRes.status === "fulfilled" && stRes.value) {
+      this.callbacks.onStatus?.(stRes.value);
+    }
+    if (supRes.status === "fulfilled" && supRes.value) {
+      this.callbacks.onSupply?.(supRes.value);
+    }
+  }
+
+  async refreshSupply(): Promise<void> {
+    if (!this.isOpen) return;
+    try {
+      const sup = await this.call<SupplyResponse>("fort_getSupply", []);
+      if (sup) this.callbacks.onSupply?.(sup);
+    } catch {
+      // ignore transient WS RPC error
+    }
+  }
+
+  private rejectAllPending(reason: string) {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(reason));
+    }
+    this.pending.clear();
+  }
+
+  private async subscribeOverWs() {
+    if (!this.isOpen || this.closed) return;
+    try {
+      const [blkSubRes, mpSubRes] = await Promise.allSettled([
+        this.call<string>("fort_subscribe", ["newBlocks", { include_witnesses: false }]),
+        this.call<string>("fort_subscribe", ["newPendingTransactions"]),
+      ]);
+
+      if (blkSubRes.status === "fulfilled" && typeof blkSubRes.value === "string") {
+        this.blocksSubId = blkSubRes.value;
+      } else if (blkSubRes.status === "rejected") {
+        this.callbacks.onError?.(blkSubRes.reason?.message || "WebSocket newBlocks subscribe failed");
+      }
+      if (mpSubRes.status === "fulfilled" && typeof mpSubRes.value === "string") {
+        this.pendingTxSubId = mpSubRes.value;
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private openSocket(wsUrl: string) {
     if (this.closed) return;
     try {
-      this.onState("connecting");
+      this.callbacks.onState("connecting");
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
+      this.blocksSubId = null;
+      this.pendingTxSubId = null;
 
       ws.onopen = () => {
-        this.onState("live");
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "fort_subscribe", params: ["newHeads"] }));
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "fort_subscribe", params: ["finality"] }));
+        if (this.closed || this.ws !== ws) return;
+        this.retryDelayMs = 1_000;
+        this.callbacks.onState("live");
+        void this.subscribeOverWs();
       };
 
       ws.onmessage = (ev) => {
+        if (this.closed || this.ws !== ws) return;
+        let msg: any;
         try {
-          const msg = JSON.parse(String(ev.data));
-          if (msg?.method === "fort_subscription" && msg.params?.result) {
-            this.onHead(msg.params.result);
-          }
+          msg = JSON.parse(String(ev.data));
         } catch {
-          // ignore non-json frames
+          return;
+        }
+
+        // 1. Correlated JSON-RPC response
+        if (typeof msg?.id === "number" && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || `RPC error ${msg.error.code}`));
+          } else {
+            entry.resolve(msg.result);
+          }
+          return;
+        }
+
+        // 2. Push subscription notification (`fort_subscription`)
+        if (msg?.method === "fort_subscription" && msg.params?.result) {
+          const subId = msg.params.subscription;
+          const res = msg.params.result;
+          if (subId === this.blocksSubId || (res && typeof res === "object" && "header" in res)) {
+            this.callbacks.onBlock?.(res as BlockRpc);
+          } else if (
+            subId === this.pendingTxSubId ||
+            (res && typeof res === "object" && typeof res.tx_hash === "string")
+          ) {
+            this.callbacks.onPendingTx?.(res.tx_hash);
+          }
         }
       };
 
       ws.onerror = () => {
-        this.onState("polling");
+        if (this.closed || this.ws !== ws) return;
+        this.callbacks.onState("polling");
       };
 
       ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        this.rejectAllPending("WebSocket closed");
         if (this.closed) return;
-        this.onState("polling");
-        this.retryTimer = window.setTimeout(() => this.openSocket(wsUrl), 10_000);
+        this.callbacks.onState("polling");
+        const delay = this.retryDelayMs;
+        this.retryDelayMs = Math.min(15_000, this.retryDelayMs * 2);
+        this.retryTimer = window.setTimeout(() => this.openSocket(wsUrl), delay);
       };
     } catch {
-      this.onState("polling");
+      this.callbacks.onState("polling");
     }
   }
 
   disconnect() {
     this.closed = true;
-    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.rejectAllPending("WebSocket disconnected");
     if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        ws.close();
       } catch {
         // ignore
       }
-      this.ws = null;
     }
   }
 }

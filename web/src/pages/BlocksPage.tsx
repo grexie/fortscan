@@ -10,21 +10,22 @@ import { formatRelativeTime, formatUnits } from "../codec/fip4";
 const PAGE_SIZE = 25;
 
 export const BlocksPage: React.FC = () => {
-  const { chainId, status, latestBlocks } = useApp();
-  const [blocks, setBlocks] = useState<BlockRpc[]>(latestBlocks);
+  const { chainId, status, latestBlocks, wsState, refreshTip } = useApp();
+  const [historicalBlocks, setHistoricalBlocks] = useState<BlockRpc[]>([]);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const tip = status?.finalized_height ?? status?.height ?? 0;
 
-  useEffect(() => {
-    if (page === 0 && latestBlocks.length > 0 && blocks.length === 0) {
-      setBlocks(latestBlocks);
-    }
-  }, [page, latestBlocks, blocks.length]);
-
+  // Page 0 streams directly from WebSocket `latestBlocks` (zero HTTP polling).
+  // Historical pages (`page > 0`) fetch their immutable height slice once on navigation.
   const loadPage = async (targetPage: number) => {
+    if (targetPage === 0) {
+      setErr(null);
+      await refreshTip();
+      return;
+    }
     if (tip <= 0) return;
     const to = Math.max(1, tip - targetPage * PAGE_SIZE);
     const from = Math.max(1, to - PAGE_SIZE + 1);
@@ -33,7 +34,7 @@ export const BlocksPage: React.FC = () => {
     try {
       const resp = await fortscanApi.getBlocks(chainId, from, to);
       const sorted = [...(resp.blocks || [])].sort((a, b) => b.header.height - a.header.height);
-      setBlocks(sorted);
+      setHistoricalBlocks(sorted);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Failed to load blocks");
     } finally {
@@ -42,19 +43,26 @@ export const BlocksPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (tip > 0) {
+    if (page > 0 && tip > 0) {
       void loadPage(page);
     }
-  }, [chainId, tip > 0 ? Math.floor(tip / 10) : 0, page]);
+  }, [chainId, page]);
 
+  const blocks = page === 0 ? latestBlocks : historicalBlocks;
   const totalPages = tip > 0 ? Math.ceil(tip / PAGE_SIZE) : 1;
 
   return (
     <div className="space-y-4">
-      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+      <div className="flex items-center justify-between border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
         <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
           Blocks
         </h1>
+        {page === 0 && wsState === "live" && (
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[#198754] dark:text-[#56D39A]">
+            <span className="h-2 w-2 rounded-full bg-[#198754] dark:bg-[#56D39A]" />
+            Live · WebSocket
+          </span>
+        )}
       </div>
 
       {err && (

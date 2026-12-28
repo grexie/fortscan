@@ -26,7 +26,8 @@ import { isShieldedContract, lookupSelectorName } from "../codec/standards";
 const BlockActivityChart: React.FC<{
   counts: number[];
   heights: number[];
-}> = ({ counts, heights }) => {
+  slotSec: string;
+}> = ({ counts, heights, slotSec }) => {
   const pts = counts.length >= 2 ? counts : [0, 0, 0, 0, 0, 0, 0, 0];
   const maxVal = Math.max(4, ...pts);
   const w = 320;
@@ -50,7 +51,7 @@ const BlockActivityChart: React.FC<{
       <div className="flex items-center justify-between">
         <span className="fs-label">Recent Block Activity (Txns / Block)</span>
         <span className="font-mono text-[11px] text-[#6C757D] dark:text-[#8B949E]">
-          2.0s BFT slot
+          {slotSec}s BFT slot
         </span>
       </div>
       <div className="my-1.5">
@@ -125,7 +126,7 @@ export const HomePage: React.FC = () => {
   const baseBurned = supply?.snapshot?.total_base_fee_burned;
   const custodyTotal = supply?.snapshot?.total_contract_custody;
 
-  const chronoBlocks = [...latestBlocks].reverse();
+  const chronoBlocks = [...latestBlocks.slice(0, 15)].reverse();
   const chartCounts = chronoBlocks.map((b) => b.tx_count ?? b.txs?.length ?? 0);
   const chartHeights = chronoBlocks.map((b) => b.header.height);
 
@@ -261,7 +262,7 @@ export const HomePage: React.FC = () => {
             </div>
 
             {/* Column 3: Minimalist Activity Chart */}
-            <BlockActivityChart counts={chartCounts} heights={chartHeights} />
+            <BlockActivityChart counts={chartCounts} heights={chartHeights} slotSec={slotSec} />
           </div>
         </section>
 

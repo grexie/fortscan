@@ -178,6 +178,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const network = NETWORKS[chainId];
   const fetchingRef = useRef(false);
+  const wsRef = useRef<FortitudeWsClient | null>(null);
+  const pendingTxSetRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const root = document.documentElement;
@@ -213,7 +215,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTheme((t) => (t === "dark" ? "light" : "dark"));
   }, []);
 
-  const refreshTip = useCallback(async () => {
+  const refreshTipHttp = useCallback(async () => {
     if (fetchingRef.current) return;
     if (!NETWORKS[chainId].live) {
       setLoadingTip(false);
@@ -230,18 +232,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (stRes.status === "fulfilled") {
         const st = stRes.value;
-        setStatus(st);
+        setStatus((prev) => {
+          if (!prev) return st;
+          // Preserve any newer block height already pushed via WebSocket while merging full status fields
+          return {
+            ...st,
+            height: Math.max(st.height, prev.height),
+            finalized_height: Math.max(st.finalized_height, prev.finalized_height),
+          };
+        });
         setRpcError(null);
         const tip = st.finalized_height || st.height;
         if (tip > 0) {
-          const from = Math.max(1, tip - 14);
+          const from = Math.max(1, tip - 24);
           try {
             const batch = await fortscanApi.getBlocks(chainId, from, tip);
-            const sorted = [...(batch.blocks || [])].sort(
-              (a, b) => b.header.height - a.header.height
-            );
-            setLatestBlocks(sorted);
-            setLatestTxs(extractRecentTxsFromBlocks(sorted));
+            const fetched = batch.blocks || [];
+            setLatestBlocks((prev) => {
+              const byHeight = new Map<number, BlockRpc>();
+              for (const b of fetched) byHeight.set(b.header.height, b);
+              for (const b of prev) byHeight.set(b.header.height, b);
+              const merged = Array.from(byHeight.values())
+                .sort((a, b) => b.header.height - a.header.height)
+                .slice(0, 25);
+              setLatestTxs(extractRecentTxsFromBlocks(merged).slice(0, 50));
+              return merged;
+            });
           } catch {
             // Keep prior blocks if batch temporarily throttled
           }
@@ -255,34 +271,166 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       if (supRes.status === "fulfilled") setSupply(supRes.value);
-      if (mpRes.status === "fulfilled") setMempool(mpRes.value);
+      if (mpRes.status === "fulfilled") {
+        const mp = mpRes.value;
+        pendingTxSetRef.current = new Set(
+          (mp.tx_hashes || []).map((h) => normalizeHex(h, false))
+        );
+        setMempool(mp);
+      }
     } finally {
       setLoadingTip(false);
       fetchingRef.current = false;
     }
   }, [chainId]);
 
-  useEffect(() => {
-    setLoadingTip(true);
-    void refreshTip();
-    const poll = window.setInterval(() => {
-      void refreshTip();
-    }, 6_000);
+  const refreshTip = useCallback(async () => {
+    if (wsRef.current?.isOpen) {
+      await wsRef.current.refreshStatusAndSupply();
+      return;
+    }
+    await refreshTipHttp();
+  }, [refreshTipHttp]);
 
-    const ws = new FortitudeWsClient(
-      chainId,
-      () => {
-        void refreshTip();
+  // 1. Fetch initial view ONCE over REST (cached status, supply, mempool, and latest 25 blocks).
+  // 2. Stream all subsequent live updates strictly over WebSocket (`newBlocks` + `newPendingTransactions`)
+  //    with zero ongoing REST polling.
+  useEffect(() => {
+    if (!NETWORKS[chainId].live) {
+      setWsState("offline");
+      setLoadingTip(false);
+      setRpcError(
+        "Mainnet (Chain 4134) is pre-genesis — switch to Maranaia Testnet (4314) for live chain data."
+      );
+      return;
+    }
+
+    setLoadingTip(true);
+    pendingTxSetRef.current.clear();
+
+    // Immediate one-shot REST snapshot so all 25 recent blocks, KPIs, and supply render on first paint
+    void refreshTipHttp();
+
+    const ws = new FortitudeWsClient(chainId, {
+      onState: setWsState,
+      onStatus: (st) => {
+        setStatus(st);
+        const hashes = Array.from(pendingTxSetRef.current);
+        setMempool({
+          count: st.mempool_len ?? hashes.length,
+          bytes: 0,
+          tx_hashes: hashes,
+        });
+        setRpcError(null);
+        setLoadingTip(false);
       },
-      setWsState
-    );
+      onSupply: (sup) => {
+        setSupply(sup);
+      },
+      onBlock: (blk) => {
+        setRpcError(null);
+        setLoadingTip(false);
+
+        const h = blk.header.height;
+        const includedHashes: string[] = Array.isArray((blk as any).tx_hashes)
+          ? (blk as any).tx_hashes
+          : [];
+        for (const txH of includedHashes) {
+          pendingTxSetRef.current.delete(normalizeHex(txH, false));
+        }
+        const remainingHashes = Array.from(pendingTxSetRef.current);
+        const remainingPending = remainingHashes.length;
+
+        setMempool((prev) => ({
+          count: remainingPending,
+          bytes: remainingPending === 0 ? 0 : (prev?.bytes ?? 0),
+          tx_hashes: remainingHashes,
+        }));
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const nextHeight = Math.max(prev.height, h);
+          const nextFinalized = blk.finalized
+            ? Math.max(prev.finalized_height, h)
+            : prev.finalized_height;
+          return {
+            ...prev,
+            protocol_version: blk.header.protocol_version ?? prev.protocol_version,
+            height: nextHeight,
+            finalized_height: nextFinalized,
+            state_root: blk.header.state_root ? normalizeHex(blk.header.state_root, false) : prev.state_root,
+            accounts_root: blk.header.accounts_root ? normalizeHex(blk.header.accounts_root, false) : prev.accounts_root,
+            note_root: blk.header.note_root ? normalizeHex(blk.header.note_root, false) : prev.note_root,
+            nullifier_root: blk.header.nullifier_root ? normalizeHex(blk.header.nullifier_root, false) : prev.nullifier_root,
+            bft_round: blk.header.round ?? prev.bft_round,
+            mempool_len: remainingPending,
+          };
+        });
+
+        setLatestBlocks((prev) => {
+          const byHeight = new Map<number, BlockRpc>();
+          byHeight.set(h, blk);
+          for (const b of prev) {
+            if (!byHeight.has(b.header.height)) byHeight.set(b.header.height, b);
+          }
+          return Array.from(byHeight.values())
+            .sort((a, b) => b.header.height - a.header.height)
+            .slice(0, 25);
+        });
+
+        const blockTxs = extractRecentTxsFromBlocks([blk]);
+        if (blockTxs.length > 0) {
+          setLatestTxs((prev) => {
+            const seen = new Set<string>();
+            const merged: RecentTxSummary[] = [];
+            for (const tx of [...blockTxs, ...prev]) {
+              if (!seen.has(tx.tx_hash)) {
+                seen.add(tx.tx_hash);
+                merged.push(tx);
+              }
+            }
+            return merged.slice(0, 50);
+          });
+        }
+
+        // Refresh supply snapshot over the SAME WebSocket when txs execute or every ~30 blocks
+        const txCount = blk.tx_count ?? blk.txs?.length ?? 0;
+        if (txCount > 0 || h % 30 === 0) {
+          void ws.refreshSupply();
+        }
+      },
+      onPendingTx: (txHash) => {
+        pendingTxSetRef.current.add(normalizeHex(txHash, false));
+        const hashes = Array.from(pendingTxSetRef.current);
+        setMempool((prev) => ({
+          count: hashes.length,
+          bytes: prev?.bytes ?? 0,
+          tx_hashes: hashes,
+        }));
+        setStatus((prev) => (prev ? { ...prev, mempool_len: hashes.length } : prev));
+      },
+      onError: (msg) => {
+        setRpcError(msg);
+      },
+    });
+
+    wsRef.current = ws;
     ws.connect();
 
     return () => {
-      clearInterval(poll);
       ws.disconnect();
+      if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [chainId, refreshTip]);
+  }, [chainId, refreshTipHttp]);
+
+  // Fallback HTTP polling activates ONLY if WebSocket drops (`wsState === "polling"`)
+  // and stops immediately as soon as WebSocket reconnects (`wsState === "live"`).
+  useEffect(() => {
+    if (wsState !== "polling" || !NETWORKS[chainId].live) return;
+    const fallbackPoll = window.setInterval(() => {
+      void refreshTipHttp();
+    }, 15_000);
+    return () => clearInterval(fallbackPoll);
+  }, [wsState, chainId, refreshTipHttp]);
 
   const connectViewSession = useCallback(async () => {
     setWalletBusy(true);
