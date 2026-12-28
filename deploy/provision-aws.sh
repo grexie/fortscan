@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent AWS Provisioner for Fortscan (10 Clean DynamoDB Tables + S3 /sources + Scoped IAM + $15/mo Budget)
+# Matches deploy/terraform/main.tf 1-for-1 (Phase 1A Free Tier: <= 25 total RCU / 25 total WCU).
+
+REGION="${AWS_REGION:-eu-west-1}"
+CHAIN_ID="${FORT_CHAIN_ID:-4314}"
+PREFIX="${DYNAMODB_TABLE_PREFIX:-fortscan}"
+ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+BUCKET="${SOURCES_S3_BUCKET:-grexie-fortscan-sources-${ACCOUNT_ID}-${REGION}}"
+IAM_USER="fortscan-solid-runtime"
+
+echo "==> Provisioning Fortscan AWS resources in ${REGION} (Account ${ACCOUNT_ID}, Chain ${CHAIN_ID})"
+
+create_simple_table() {
+  local name="${PREFIX}_${CHAIN_ID}_$1"
+  local pk="$2"
+  local sk="$3"
+  local rcu="$4"
+  local wcu="$5"
+
+  if aws dynamodb describe-table --table-name "$name" --region "$REGION" >/dev/null 2>&1; then
+    echo "  ✓ Table $name already exists"
+    return
+  fi
+
+  if [ -z "$sk" ]; then
+    aws dynamodb create-table \
+      --region "$REGION" \
+      --table-name "$name" \
+      --attribute-definitions "AttributeName=${pk},AttributeType=S" \
+      --key-schema "AttributeName=${pk},KeyType=HASH" \
+      --provisioned-throughput "ReadCapacityUnits=${rcu},WriteCapacityUnits=${wcu}" \
+      --tags "Key=Project,Value=fortscan" "Key=ChainId,Value=${CHAIN_ID}" >/dev/null
+  else
+    aws dynamodb create-table \
+      --region "$REGION" \
+      --table-name "$name" \
+      --attribute-definitions "AttributeName=${pk},AttributeType=S" "AttributeName=${sk},AttributeType=S" \
+      --key-schema "AttributeName=${pk},KeyType=HASH" "AttributeName=${sk},KeyType=RANGE" \
+      --provisioned-throughput "ReadCapacityUnits=${rcu},WriteCapacityUnits=${wcu}" \
+      --tags "Key=Project,Value=fortscan" "Key=ChainId,Value=${CHAIN_ID}" >/dev/null
+  fi
+  echo "  + Created table $name (${rcu} RCU / ${wcu} WCU)"
+}
+
+# Total across all 10 tables + 1 GSI = 23 RCU / 23 WCU (strictly within AWS 25 RCU/WCU Free Tier!)
+create_simple_table "contracts"        "address"          ""              2 2
+create_simple_table "directory"        "category"         "deploy_rank"   2 2
+create_simple_table "nft_items"        "contract_address" "token_id_hex"  2 2
+create_simple_table "commitments"      "commitment"       ""              2 2
+create_simple_table "nullifiers"       "nullifier"        ""              2 2
+create_simple_table "contract_txs"     "contract_address" "tx_order"      3 3
+create_simple_table "tag_activity"     "caller_tag"       "tx_order"      2 2
+create_simple_table "verified_sources" "address"          ""              2 2
+create_simple_table "meta"             "key"              ""              2 2
+
+# Table 10: token_holders + sparse GSI `by_balance`
+HOLDERS_TABLE="${PREFIX}_${CHAIN_ID}_token_holders"
+if aws dynamodb describe-table --table-name "$HOLDERS_TABLE" --region "$REGION" >/dev/null 2>&1; then
+  echo "  ✓ Table $HOLDERS_TABLE already exists"
+else
+  aws dynamodb create-table \
+    --region "$REGION" \
+    --table-name "$HOLDERS_TABLE" \
+    --attribute-definitions \
+      "AttributeName=contract_address,AttributeType=S" \
+      "AttributeName=holder_tag32,AttributeType=S" \
+      "AttributeName=balance_rank,AttributeType=S" \
+    --key-schema \
+      "AttributeName=contract_address,KeyType=HASH" \
+      "AttributeName=holder_tag32,KeyType=RANGE" \
+    --provisioned-throughput "ReadCapacityUnits=2,WriteCapacityUnits=2" \
+    --global-secondary-indexes '[
+      {
+        "IndexName": "by_balance",
+        "KeySchema": [
+          {"AttributeName": "contract_address", "KeyType": "HASH"},
+          {"AttributeName": "balance_rank", "KeyType": "RANGE"}
+        ],
+        "Projection": {"ProjectionType": "ALL"},
+        "ProvisionedThroughput": {"ReadCapacityUnits": 2, "WriteCapacityUnits": 2}
+      }
+    ]' \
+    --tags "Key=Project,Value=fortscan" "Key=ChainId,Value=${CHAIN_ID}" >/dev/null
+  echo "  + Created table $HOLDERS_TABLE (with GSI by_balance)"
+fi
+
+echo "==> Ensuring S3 solid-storage bucket s3://${BUCKET}"
+if ! aws s3api head-bucket --bucket "$BUCKET" --region "$REGION" 2>/dev/null; then
+  aws s3api create-bucket \
+    --bucket "$BUCKET" \
+    --region "$REGION" \
+    --create-bucket-configuration "LocationConstraint=${REGION}" >/dev/null
+  echo "  + Created bucket s3://${BUCKET}"
+else
+  echo "  ✓ Bucket s3://${BUCKET} already exists"
+fi
+
+aws s3api put-public-access-block \
+  --bucket "$BUCKET" \
+  --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+
+echo "==> Ensuring scoped IAM user ${IAM_USER}"
+aws iam create-user --user-name "$IAM_USER" >/dev/null 2>&1 || true
+
+POLICY_JSON=$(cat <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
+      "Resource": [
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*/index/*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}",
+        "arn:aws:s3:::${BUCKET}/*"
+      ]
+    }
+  ]
+}
+EOF
+)
+aws iam put-user-policy --user-name "$IAM_USER" --policy-name "fortscan-runtime-scoped" --policy-document "$POLICY_JSON"
+echo "  ✓ Attached least-privilege DynamoDB + S3 read policy to ${IAM_USER}"
+
+echo "==> Ensuring \$15/month AWS Budget guardrail"
+aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name "fortscan-monthly-guardrail" >/dev/null 2>&1 || \
+aws budgets create-budget \
+  --account-id "$ACCOUNT_ID" \
+  --budget '{
+    "BudgetName": "fortscan-monthly-guardrail",
+    "BudgetLimit": {"Amount": "15", "Unit": "USD"},
+    "TimeUnit": "MONTHLY",
+    "BudgetType": "COST"
+  }' \
+  --notifications-with-subscribers '[{
+    "Notification": {
+      "NotificationType": "ACTUAL",
+      "ComparisonOperator": "GREATER_THAN",
+      "Threshold": 80,
+      "ThresholdType": "PERCENTAGE"
+    },
+    "Subscribers": [{"SubscriptionType": "EMAIL", "Address": "tim@grexie.com"}]
+  }]' >/dev/null 2>&1 || echo "  ! Budget creation skipped (already exists or permissions)"
+
+echo "✓ AWS provisioning complete (10 tables + S3 ${BUCKET} + IAM ${IAM_USER})"

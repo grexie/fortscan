@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+import {
+  bytesToHex,
+  computeLegacyBalanceKeyHex,
+  computeMappingSlotKey,
+  decodeFip4Value,
+  decodeFortAddress,
+  encodeFip4Arg,
+  encodeFortAddress,
+  fip4SelectorHex,
+  formatUnits,
+  frc165InterfaceIdHex,
+  parseUnits,
+} from "./fip4";
+
+/**
+ * Protocol parity tests pinned directly against Fortitude `specs/FIXTURES.json`
+ * and `specs/FIP-4.md`.
+ */
+describe("@fortscan/codec FIP-4 & FIXTURES.json protocol parity", () => {
+  it("matches every canonical FIP-4 4-byte SHA3-256 selector in specs/FIXTURES.json", () => {
+    expect(fip4SelectorHex("init()")).toBe("0x00000000");
+    expect(fip4SelectorHex("init(string,string,u8,uint256)")).toBe("0x00000000");
+    expect(fip4SelectorHex("supportsInterface(bytes4)")).toBe("0x80ada41b");
+    expect(fip4SelectorHex("name()")).toBe("0x07ba2a17");
+    expect(fip4SelectorHex("symbol()")).toBe("0x231782d8");
+    expect(fip4SelectorHex("decimals()")).toBe("0x5d1fb5f9");
+    expect(fip4SelectorHex("iconUrl()")).toBe("0x2ad397d8");
+    expect(fip4SelectorHex("totalSupply()")).toBe("0x1f1881f8");
+    expect(fip4SelectorHex("balanceOf(tag32)")).toBe("0x8dfff6ad");
+    expect(fip4SelectorHex("transfer(tag32,uint256)")).toBe("0x3b1f033a");
+    expect(fip4SelectorHex("approve(tag32,uint256)")).toBe("0x6572bdbb");
+    expect(fip4SelectorHex("allowance(tag32,tag32)")).toBe("0x9078e1e9");
+    expect(fip4SelectorHex("transferFrom(tag32,tag32,uint256)")).toBe("0xbfaf925b");
+  });
+
+  it("matches FRC-165 XOR interface IDs for IFRC165 and IFRC20", () => {
+    expect(frc165InterfaceIdHex(["supportsInterface(bytes4)"])).toBe("0x80ada41b");
+    expect(
+      frc165InterfaceIdHex([
+        "name()",
+        "symbol()",
+        "decimals()",
+        "iconUrl()",
+        "totalSupply()",
+        "balanceOf(tag32)",
+        "transfer(tag32,uint256)",
+        "approve(tag32,uint256)",
+        "allowance(tag32,tag32)",
+        "transferFrom(tag32,tag32,uint256)",
+      ])
+    ).toBe("0xb03c3088");
+  });
+
+  it("round-trips Bech32m fort1... addresses pinned to FIP-4337 vectors in specs/FIXTURES.json", () => {
+    const addr0 = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+    const hex0 = "5860eb70a931945f46274a5dcbbd540f6b9cbc97a02cd81618f7dcba8db5c470";
+    const decoded = decodeFortAddress(addr0);
+    expect(bytesToHex(decoded)).toBe(hex0);
+    expect(encodeFortAddress(decoded)).toBe(addr0);
+  });
+
+  it("encodes and decodes FIP-4 little-endian primitives, strings, bytes, and arrays", () => {
+    const u256 = encodeFip4Arg("uint256", "1500000000000000000");
+    expect(u256.length).toBe(32);
+    expect(decodeFip4Value("uint256", u256).value).toBe(1500000000000000000n);
+
+    const str = encodeFip4Arg("string", "Fortitude");
+    expect(decodeFip4Value("string", str).value).toBe("Fortitude");
+
+    const arr = encodeFip4Arg("u64[]", ["1", "42", "4314"]);
+    expect(decodeFip4Value("u64[]", arr).value).toEqual([1n, 42n, 4314n]);
+  });
+
+  it("computes deterministic forlica-slots-v1 mapping keys and legacy b:<tag32> keys", () => {
+    const slotKey = computeMappingSlotKey(
+      1,
+      "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+      "fort1"
+    );
+    expect(slotKey).toMatch(/^0x[0-9a-f]{64}$/);
+
+    const legacy = computeLegacyBalanceKeyHex(
+      "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877"
+    );
+    expect(legacy).toBe("623a5860eb70a931945f46274a5dcbbd540f6b9cbc97a02cd81618f7dcba8db5c470");
+  });
+
+  it("formats and parses 18-decimal FORT units cleanly", () => {
+    expect(formatUnits(40_120_000n * 10n ** 18n)).toBe("40,120,000");
+    expect(formatUnits(1_500_000_000_000_000_000n)).toBe("1.5");
+    expect(parseUnits("25.5", 18)).toBe(25_500_000_000_000_000_000n);
+    expect(() => parseUnits("1,5", 18)).toThrow();
+  });
+});

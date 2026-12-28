@@ -1,0 +1,21 @@
+{
+  "name": "fortscan",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fortscan (fortscan.grexie.com) — Open-source, ad-free, Routescan-grade block explorer for Fortitude (FORT) built natively on Solid Hosted + 10-table AWS DynamoDB.",
+  "workspaces": [
+    "packages/fort-wallet-rpc",
+    "web",
+    "index-worker",
+    "verifier"
+  ],
+  "scripts": {
+    "build:rpc": "npm --workspace=@fortscan/fort-wallet-rpc run build",
+    "build:web": "npm --workspace=@fortscan/web run build",
+    "build:worker": "npm --workspace=@fortscan/index-worker run build",
+    "build:verifier": "npm --workspace=@fortscan/verifier run build",
+    "build": "npm run build:rpc && npm run build:web && npm run build:worker && npm run build:verifier",
+    "test": "npm --workspace=@fortscan/fort-wallet-rpc run test && npm --workspace=@fortscan/web run test"
+  },
+  "license": "MIT OR Apache-2.0"
+}

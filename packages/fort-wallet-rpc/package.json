@@ -1,0 +1,25 @@
+{
+  "name": "@fortscan/fort-wallet-rpc",
+  "version": "1.0.0",
+  "description": "Origin-isolated Wallet View Oracle & Contract Write Bridge interfaces and Zod schemas for Fortscan + Honeypot.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.7"
+  }
+}

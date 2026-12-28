@@ -1,0 +1,578 @@
+/**
+ * @fortscan/codec — FIP-4 Deterministic Binary ABI, SHA3-256 Method Selectors,
+ * Bech32m `fort1...` Address Codec, and `forlica-slots-v1` Mapping Slot Helper.
+ *
+ * Verified 1-for-1 against Fortitude specs/FIP-4.md, specs/FIXTURES.json,
+ * and STORAGE-SLOTS.md.
+ */
+
+import { keccak_256, sha3_256 } from "@noble/hashes/sha3";
+import { bech32m } from "@scure/base";
+
+export const FORT_HRP = "fort";
+export const FORT_DECIMALS = 18;
+export const INIT_SELECTOR_HEX = "0x00000000";
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+export function bytesToHex(bytes: Uint8Array, prefix = false): string {
+  let out = prefix ? "0x" : "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim().replace(/^0x/i, "");
+  if (clean.length === 0) return new Uint8Array(0);
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error(`Invalid hex string: "${hex.slice(0, 24)}"`);
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function normalizeHex(hex: string | number[] | Uint8Array | null | undefined, prefix = false): string {
+  if (!hex) return "";
+  if (typeof hex === "string") {
+    const clean = hex.trim().replace(/^0x/i, "").toLowerCase();
+    return prefix ? `0x${clean}` : clean;
+  }
+  const bytes = hex instanceof Uint8Array ? hex : Uint8Array.from(hex);
+  return bytesToHex(bytes, prefix);
+}
+
+export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+/** Canonicalize integer type aliases per FIP-4 (`uint64` -> `u64`, `uint8` -> `u8`, etc.). */
+export function canonicalizeType(t: string): string {
+  const s = t.trim();
+  if (s.endsWith("[]")) {
+    return `${canonicalizeType(s.slice(0, -2))}[]`;
+  }
+  switch (s) {
+    case "uint8":
+      return "u8";
+    case "int8":
+      return "i8";
+    case "uint16":
+      return "u16";
+    case "int16":
+      return "i16";
+    case "uint32":
+      return "u32";
+    case "int32":
+      return "i32";
+    case "uint64":
+      return "u64";
+    case "int64":
+      return "i64";
+    case "uint":
+      return "uint256";
+    case "int":
+      return "int256";
+    default:
+      return s;
+  }
+}
+
+export function canonicalizeSignature(sig: string): string {
+  const m = sig.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/);
+  if (!m) return sig.trim();
+  const [, name, rawArgs] = m;
+  if (!rawArgs.trim()) return `${name}()`;
+  const args = rawArgs
+    .split(",")
+    .map((p) => canonicalizeType(p.trim().split(/\s+/)[0] || ""))
+    .filter(Boolean);
+  return `${name}(${args.join(",")})`;
+}
+
+/**
+ * Computes canonical 4-byte FIP-4 method selector:
+ * - `init` / `init(...)` -> permanently reserved `0x00000000`
+ * - Regular methods -> `SHA3-256(UTF8(canonical_sig))[0..4]`
+ */
+export function fip4Selector(signature: string): Uint8Array {
+  const canon = canonicalizeSignature(signature);
+  if (canon === "init" || canon.startsWith("init(")) {
+    return new Uint8Array([0, 0, 0, 0]);
+  }
+  return sha3_256(te.encode(canon)).slice(0, 4);
+}
+
+export function fip4SelectorHex(signature: string): string {
+  return bytesToHex(fip4Selector(signature), true);
+}
+
+/** Computes canonical 4-byte FRC-165 interface ID (bitwise XOR of core selectors). */
+export function frc165InterfaceId(signatures: readonly string[]): Uint8Array {
+  const out = new Uint8Array(4);
+  for (const sig of signatures) {
+    const sel = fip4Selector(sig);
+    for (let i = 0; i < 4; i++) out[i] ^= sel[i];
+  }
+  return out;
+}
+
+export function frc165InterfaceIdHex(signatures: readonly string[]): string {
+  return bytesToHex(frc165InterfaceId(signatures), true);
+}
+
+// --- Bech32m `fort1...` Address Codec ---
+
+export function encodeFortAddress(bytes: Uint8Array): string {
+  if (bytes.length !== 32) {
+    throw new Error(`Fortitude address must be 32 bytes (got ${bytes.length})`);
+  }
+  return bech32m.encode(FORT_HRP, bech32m.toWords(bytes));
+}
+
+export function decodeFortAddress(input: string): Uint8Array {
+  const trimmed = input.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith(`${FORT_HRP}1`)) {
+    if (trimmed !== lower && trimmed !== trimmed.toUpperCase()) {
+      throw new Error("Mixed-case Bech32m Fortitude address is invalid");
+    }
+    const decoded = bech32m.decode(lower as `${string}1${string}`);
+    if (decoded.prefix !== FORT_HRP) {
+      throw new Error(`Unexpected HRP "${decoded.prefix}"`);
+    }
+    const bytes = new Uint8Array(bech32m.fromWords(decoded.words));
+    if (bytes.length !== 32) {
+      throw new Error(`Invalid Fortitude address length: ${bytes.length} bytes`);
+    }
+    return bytes;
+  }
+  const bytes = hexToBytes(trimmed);
+  if (bytes.length !== 32) {
+    throw new Error(`Address must be fort1... Bech32m or 32-byte hex`);
+  }
+  return bytes;
+}
+
+export function isValidFortAddress(input: string): boolean {
+  try {
+    const t = input.trim().toLowerCase();
+    if (!t.startsWith("fort1")) return false;
+    return decodeFortAddress(t).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+// --- Integer LE helpers ---
+
+function encodeUnsignedLe(value: bigint, byteLen: number): Uint8Array {
+  const max = 1n << BigInt(byteLen * 8);
+  if (value < 0n || value >= max) {
+    throw new Error(`Unsigned integer out of range for ${byteLen * 8}-bit type`);
+  }
+  const out = new Uint8Array(byteLen);
+  let v = value;
+  for (let i = 0; i < byteLen; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function decodeUnsignedLe(bytes: Uint8Array, offset: number, byteLen: number): bigint {
+  if (offset + byteLen > bytes.length) {
+    throw new Error(`Truncated ${byteLen}-byte unsigned integer at offset ${offset}`);
+  }
+  let v = 0n;
+  for (let i = byteLen - 1; i >= 0; i--) {
+    v = (v << 8n) | BigInt(bytes[offset + i]);
+  }
+  return v;
+}
+
+function encodeSignedLe(value: bigint, byteLen: number): Uint8Array {
+  const bits = BigInt(byteLen * 8);
+  const min = -(1n << (bits - 1n));
+  const max = (1n << (bits - 1n)) - 1n;
+  if (value < min || value > max) {
+    throw new Error(`Signed integer out of range for i${bits}`);
+  }
+  const unsigned = value < 0n ? (1n << bits) + value : value;
+  return encodeUnsignedLe(unsigned, byteLen);
+}
+
+function decodeSignedLe(bytes: Uint8Array, offset: number, byteLen: number): bigint {
+  const bits = BigInt(byteLen * 8);
+  const u = decodeUnsignedLe(bytes, offset, byteLen);
+  return u >= 1n << (bits - 1n) ? u - (1n << bits) : u;
+}
+
+function parseBigIntInput(raw: string | number | bigint): bigint {
+  if (typeof raw === "bigint") return raw;
+  if (typeof raw === "number") return BigInt(Math.trunc(raw));
+  const s = raw.trim();
+  if (!s) return 0n;
+  return BigInt(s);
+}
+
+export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof = false): Uint8Array {
+  const type = canonicalizeType(rawType);
+
+  if (type.endsWith("[]")) {
+    const elemType = type.slice(0, -2);
+    const items = Array.isArray(value)
+      ? value
+      : typeof value === "string"
+        ? value.trim().startsWith("[")
+          ? JSON.parse(value)
+          : value
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean)
+        : [];
+    if (items.length > 0xffff) throw new Error("FIP-4 array exceeds u16 length");
+    const lenBuf = encodeUnsignedLe(BigInt(items.length), 2);
+    return concatBytes(lenBuf, ...items.map((item: unknown) => encodeFip4Arg(elemType, item)));
+  }
+
+  switch (type) {
+    case "bool": {
+      const b =
+        typeof value === "boolean"
+          ? value
+          : String(value).trim().toLowerCase() === "true" || String(value).trim() === "1";
+      return new Uint8Array([b ? 1 : 0]);
+    }
+    case "u8":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 1);
+    case "i8":
+      return encodeSignedLe(parseBigIntInput(value as string), 1);
+    case "u16":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 2);
+    case "i16":
+      return encodeSignedLe(parseBigIntInput(value as string), 2);
+    case "u32":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 4);
+    case "i32":
+      return encodeSignedLe(parseBigIntInput(value as string), 4);
+    case "u64":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 8);
+    case "i64":
+      return encodeSignedLe(parseBigIntInput(value as string), 8);
+    case "uint128":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 16);
+    case "int128":
+      return encodeSignedLe(parseBigIntInput(value as string), 16);
+    case "uint256":
+      return encodeUnsignedLe(parseBigIntInput(value as string), 32);
+    case "int256":
+      return encodeSignedLe(parseBigIntInput(value as string), 32);
+    case "bytes4": {
+      const b = value instanceof Uint8Array ? value : hexToBytes(String(value ?? ""));
+      if (b.length !== 4) throw new Error(`bytes4 requires 4 bytes (got ${b.length})`);
+      return b;
+    }
+    case "bytes32": {
+      const s = String(value ?? "").trim();
+      if (s.toLowerCase().startsWith("fort1")) return decodeFortAddress(s);
+      const b = value instanceof Uint8Array ? value : hexToBytes(s);
+      if (b.length !== 32) throw new Error(`bytes32 requires 32 bytes (got ${b.length})`);
+      return b;
+    }
+    case "tag32":
+    case "address": {
+      if (value instanceof Uint8Array) {
+        if (value.length !== 32) throw new Error(`${type} requires 32 bytes`);
+        return value;
+      }
+      return decodeFortAddress(String(value ?? ""));
+    }
+    case "string": {
+      const b = te.encode(String(value ?? ""));
+      if (b.length > 0xffff) throw new Error("FIP-4 string exceeds u16 length");
+      return concatBytes(encodeUnsignedLe(BigInt(b.length), 2), b);
+    }
+    case "bytes": {
+      const b = value instanceof Uint8Array ? value : hexToBytes(String(value ?? ""));
+      if (isTrailingZkProof) {
+        if (b.length > 196_608) throw new Error("L2 zkProof exceeds 196,608-byte cap");
+        return concatBytes(encodeUnsignedLe(BigInt(b.length), 4), b);
+      }
+      if (b.length > 0xffff) throw new Error("FIP-4 bytes exceeds u16 length");
+      return concatBytes(encodeUnsignedLe(BigInt(b.length), 2), b);
+    }
+    default:
+      throw new Error(`Unsupported FIP-4 type: ${rawType}`);
+  }
+}
+
+export function decodeFip4Value(
+  rawType: string,
+  bytes: Uint8Array,
+  offset = 0,
+  isTrailingZkProof = false
+): { value: unknown; formatted: string; nextOffset: number } {
+  const type = canonicalizeType(rawType);
+
+  if (type.endsWith("[]")) {
+    const elemType = type.slice(0, -2);
+    const count = Number(decodeUnsignedLe(bytes, offset, 2));
+    let cur = offset + 2;
+    const vals: unknown[] = [];
+    const fmts: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const r = decodeFip4Value(elemType, bytes, cur);
+      vals.push(r.value);
+      fmts.push(r.formatted);
+      cur = r.nextOffset;
+    }
+    return { value: vals, formatted: `[${fmts.join(", ")}]`, nextOffset: cur };
+  }
+
+  switch (type) {
+    case "bool": {
+      if (offset + 1 > bytes.length) throw new Error("Truncated bool");
+      const v = bytes[offset] !== 0;
+      return { value: v, formatted: v ? "true" : "false", nextOffset: offset + 1 };
+    }
+    case "u8":
+    case "u16":
+    case "u32":
+    case "u64":
+    case "uint128":
+    case "uint256": {
+      const sz =
+        type === "u8" ? 1 : type === "u16" ? 2 : type === "u32" ? 4 : type === "u64" ? 8 : type === "uint128" ? 16 : 32;
+      const v = decodeUnsignedLe(bytes, offset, sz);
+      return { value: v, formatted: v.toString(), nextOffset: offset + sz };
+    }
+    case "i8":
+    case "i16":
+    case "i32":
+    case "i64":
+    case "int128":
+    case "int256": {
+      const sz =
+        type === "i8" ? 1 : type === "i16" ? 2 : type === "i32" ? 4 : type === "i64" ? 8 : type === "int128" ? 16 : 32;
+      const v = decodeSignedLe(bytes, offset, sz);
+      return { value: v, formatted: v.toString(), nextOffset: offset + sz };
+    }
+    case "bytes4": {
+      if (offset + 4 > bytes.length) throw new Error("Truncated bytes4");
+      const hex = bytesToHex(bytes.slice(offset, offset + 4), true);
+      return { value: hex, formatted: hex, nextOffset: offset + 4 };
+    }
+    case "bytes32":
+    case "tag32": {
+      if (offset + 32 > bytes.length) throw new Error(`Truncated ${type}`);
+      const hex = bytesToHex(bytes.slice(offset, offset + 32), true);
+      return { value: hex, formatted: hex, nextOffset: offset + 32 };
+    }
+    case "address": {
+      if (offset + 32 > bytes.length) throw new Error("Truncated address");
+      const addr = encodeFortAddress(bytes.slice(offset, offset + 32));
+      return { value: addr, formatted: addr, nextOffset: offset + 32 };
+    }
+    case "string": {
+      const len = Number(decodeUnsignedLe(bytes, offset, 2));
+      const start = offset + 2;
+      if (start + len > bytes.length) throw new Error("Truncated string");
+      const str = td.decode(bytes.slice(start, start + len));
+      return { value: str, formatted: str, nextOffset: start + len };
+    }
+    case "bytes": {
+      const lenSize = isTrailingZkProof ? 4 : 2;
+      const len = Number(decodeUnsignedLe(bytes, offset, lenSize));
+      const start = offset + lenSize;
+      if (start + len > bytes.length) throw new Error("Truncated bytes");
+      const hex = bytesToHex(bytes.slice(start, start + len), true);
+      return { value: hex, formatted: hex, nextOffset: start + len };
+    }
+    default:
+      throw new Error(`Unsupported FIP-4 return type: ${rawType}`);
+  }
+}
+
+export interface AbiParam {
+  name: string;
+  type: string;
+  private?: boolean;
+}
+
+export interface AbiMethod {
+  name: string;
+  mutability: "view" | "nonpayable" | "payable" | "shielded";
+  inputs: AbiParam[];
+  outputs: AbiParam[];
+  l2CircuitId?: string;
+  description?: string;
+}
+
+export function methodCanonicalSignature(method: AbiMethod): string {
+  const publicInputs = method.inputs.filter((i) => !i.private);
+  const types = publicInputs.map((i) => canonicalizeType(i.type));
+  if (method.mutability === "shielded" && types[types.length - 1] !== "bytes") {
+    types.push("bytes"); // Trailing FIP-114 L2 zkProof
+  }
+  return `${method.name}(${types.join(",")})`;
+}
+
+export function encodeMethodCall(method: AbiMethod, argValues: unknown[]): Uint8Array {
+  const sig = methodCanonicalSignature(method);
+  const sel = fip4Selector(sig);
+  const publicInputs = method.inputs.filter((i) => !i.private);
+  const encodedArgs = publicInputs.map((inp, idx) =>
+    encodeFip4Arg(inp.type, argValues[idx], method.mutability === "shielded" && idx === publicInputs.length - 1 && inp.type === "bytes")
+  );
+  return concatBytes(sel, ...encodedArgs);
+}
+
+export function decodeMethodOutputs(
+  method: AbiMethod,
+  outputHex: string
+): Array<{ name: string; type: string; value: unknown; formatted: string }> {
+  const bytes = hexToBytes(outputHex);
+  if (method.outputs.length === 0) return [];
+  let offset = 0;
+  return method.outputs.map((out, idx) => {
+    const res = decodeFip4Value(out.type, bytes, offset);
+    offset = res.nextOffset;
+    return {
+      name: out.name || `out_${idx}`,
+      type: out.type,
+      value: res.value,
+      formatted: res.formatted,
+    };
+  });
+}
+
+// --- forlica-slots-v1 Mapping Slot Helper (STORAGE-SLOTS.md) ---
+
+/** Encodes a 32-byte big-endian word for `solid:chain-state/slots` base slot index. */
+export function encodeSlotWordBe(slotIndex: bigint | number): Uint8Array {
+  let v = BigInt(slotIndex);
+  const out = new Uint8Array(32);
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+/**
+ * Computes `mapping-slot(K, P) = keccak256(K || P)` per STORAGE-SLOTS.md.
+ * `keyType`: `"tag32" | "fort1" | "bytes32" | "uint256"`.
+ */
+export function computeMappingSlotKey(
+  parentSlotHexOrIndex: string | number | bigint,
+  keyInput: string,
+  keyType: "tag32" | "fort1" | "bytes32" | "uint256" = "tag32"
+): string {
+  let parentWord: Uint8Array;
+  if (typeof parentSlotHexOrIndex === "string" && parentSlotHexOrIndex.trim().startsWith("0x")) {
+    const raw = hexToBytes(parentSlotHexOrIndex);
+    parentWord = new Uint8Array(32);
+    parentWord.set(raw, 32 - raw.length);
+  } else {
+    parentWord = encodeSlotWordBe(BigInt(parentSlotHexOrIndex));
+  }
+
+  let keyWord: Uint8Array;
+  if (keyType === "uint256") {
+    keyWord = encodeSlotWordBe(BigInt(keyInput.trim() || "0"));
+  } else if (keyType === "fort1" || keyInput.trim().toLowerCase().startsWith("fort1")) {
+    keyWord = decodeFortAddress(keyInput.trim());
+  } else {
+    const raw = hexToBytes(keyInput.trim());
+    if (raw.length > 32) throw new Error("Mapping key exceeds 32 bytes");
+    keyWord = new Uint8Array(32);
+    keyWord.set(raw, 32 - raw.length);
+  }
+
+  return bytesToHex(keccak_256(concatBytes(keyWord, parentWord)), true);
+}
+
+/** Computes legacy KV FRC-20 balance key: `b:<tag32_32bytes>` in hex. */
+export function computeLegacyBalanceKeyHex(tag32OrAddr: string): string {
+  const tagBytes = decodeFortAddress(tag32OrAddr);
+  return bytesToHex(concatBytes(te.encode("b:"), tagBytes), false);
+}
+
+// --- Human-Readable Unit Formatting ---
+
+export function formatUnits(
+  raw: bigint | string | number,
+  decimals = FORT_DECIMALS,
+  maxFrac = 6
+): string {
+  const val = typeof raw === "bigint" ? raw : BigInt(String(raw || "0").trim());
+  const neg = val < 0n;
+  const abs = neg ? -val : val;
+  const base = 10n ** BigInt(decimals);
+  const whole = abs / base;
+  const frac = abs % base;
+  const wholeFormatted = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const sign = neg ? "-" : "";
+  if (decimals === 0 || frac === 0n || maxFrac === 0) return `${sign}${wholeFormatted}`;
+  const fracStr = frac
+    .toString()
+    .padStart(decimals, "0")
+    .slice(0, maxFrac)
+    .replace(/0+$/, "");
+  return fracStr ? `${sign}${wholeFormatted}.${fracStr}` : `${sign}${wholeFormatted}`;
+}
+
+export function formatCompactFort(raw: bigint | string | number): string {
+  const val = typeof raw === "bigint" ? raw : BigInt(String(raw || "0").trim());
+  const fort = Number(val / 10n ** 14n) / 10_000;
+  if (fort >= 1_000_000) return `${(fort / 1_000_000).toFixed(2)}M`;
+  if (fort >= 1_000) return `${(fort / 1_000).toFixed(2)}K`;
+  return formatUnits(val, FORT_DECIMALS, 4);
+}
+
+export function parseUnits(input: string, decimals = FORT_DECIMALS): bigint {
+  const clean = input.trim();
+  if (clean.includes(",")) {
+    throw new Error("Commas are disallowed in token amounts; use digits and optional '.'");
+  }
+  if (!/^\d+(\.\d+)?$/.test(clean)) {
+    throw new Error("Enter a valid non-negative decimal number");
+  }
+  const [w, f = ""] = clean.split(".");
+  if (f.length > decimals) {
+    throw new Error(`Maximum ${decimals} decimal places allowed`);
+  }
+  return BigInt(w) * 10n ** BigInt(decimals) + BigInt(f.padEnd(decimals, "0") || "0");
+}
+
+export function shortenHash(hash: string | null | undefined, start = 8, end = 6): string {
+  if (!hash) return "—";
+  if (hash.length <= start + end + 3) return hash;
+  return `${hash.slice(0, start)}…${hash.slice(-end)}`;
+}
+
+export function formatRelativeTime(timestampMs: number): string {
+  if (!timestampMs) return "—";
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ${diffSec % 60}s ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ${diffMin % 60}m ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}

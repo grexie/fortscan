@@ -1,0 +1,17 @@
+# Phase 2 Optional Multi-Slot Solid Hosted Stack (`solid_hosted_deploy_stack`)
+version: "1"
+stack: fortscan
+services:
+  web:
+    artifact: ../solid-app/fortscan.solid
+    allow_egress_tunnel: true
+    domains:
+      - fortscan.grexie.com
+    env:
+      AWS_REGION: eu-west-1
+      DYNAMODB_TABLE_PREFIX: fortscan
+      FORT_RPC_4314_URL: https://rpc.testnet-maranaia.fortitude.grexie.com
+      FORT_RPC_4134_URL: https://rpc.mainnet.fortitude.grexie.com
+    mounts:
+      - path: /sources
+        readonly: true

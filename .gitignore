@@ -1,0 +1,13 @@
+node_modules/
+dist/
+target/
+*.solid
+.env
+.env.*
+!.env.example
+.DS_Store
+coverage/
+*.tsbuildinfo
+.terraform/
+*.tfstate
+*.tfstate.*

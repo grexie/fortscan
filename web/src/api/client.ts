@@ -1,0 +1,608 @@
+/**
+ * Fortscan API & Archive RPC Client + Live WebSocket Manager.
+ *
+ * All Archive RPC calls go through Solid Hosted's `/rpc/*` cached proxy
+ * (immutable 1-year edge headers on finalized blocks/txs/receipts; 1-2s SWR on tip).
+ * Secondary indexes (contracts, holders, NFTs, tag32, commitments, nullifiers, verified sources)
+ * come from `/api/v1/*` backed by the 10-table AWS DynamoDB index & `/sources` S3 VFS.
+ */
+
+import { MARANAIA_KNOWN_CONTRACTS, NETWORKS, type ChainId } from "./networks";
+import type {
+  BlockRpc,
+  CodeInfoRpc,
+  CommitteeResponse,
+  ContractRecord,
+  ContractTxRecord,
+  CustodyBucketRpc,
+  CustodyInfoRpc,
+  DecodedLogRpc,
+  MempoolInfo,
+  NftItemRecord,
+  NodeStatus,
+  SupplyResponse,
+  TagActivityRecord,
+  TokenHolderRecord,
+  TxLookupRpc,
+  UniversalSearchHit,
+  ValidatorsResponse,
+  VerifiedSourceBundle,
+} from "./types";
+import type { FinalityCertificateJson } from "../crypto/verify";
+import { isValidFortAddress } from "../codec/fip4";
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly payload?: unknown
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      accept: "application/json",
+      ...(init?.body ? { "content-type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let parsed: any = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    throw new ApiError(res.status, `HTTP ${res.status}: ${text.slice(0, 140)}`);
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, parsed?.error || parsed?.message || `HTTP ${res.status}`, parsed);
+  }
+  return parsed as T;
+}
+
+function withChain(path: string, chainId: ChainId): string {
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}chain=${chainId}`;
+}
+
+export const fortscanApi = {
+  // ---- Archive RPC via Solid Hosted LRU + Edge Cache Proxy ----
+
+  getStatus(chainId: ChainId): Promise<NodeStatus> {
+    return fetchJson<NodeStatus>(withChain("/rpc/status", chainId));
+  },
+
+  getProtocolParams(chainId: ChainId): Promise<Record<string, any>> {
+    return fetchJson(withChain("/rpc/protocol-params", chainId));
+  },
+
+  getMempool(chainId: ChainId): Promise<MempoolInfo> {
+    return fetchJson<MempoolInfo>(withChain("/rpc/mempool", chainId));
+  },
+
+  getSupply(chainId: ChainId): Promise<SupplyResponse> {
+    return fetchJson<SupplyResponse>(withChain("/rpc/supply", chainId));
+  },
+
+  getValidators(chainId: ChainId): Promise<ValidatorsResponse> {
+    return fetchJson<ValidatorsResponse>(withChain("/rpc/validators", chainId));
+  },
+
+  getCommittee(chainId: ChainId): Promise<CommitteeResponse> {
+    return fetchJson<CommitteeResponse>(withChain("/rpc/committee", chainId));
+  },
+
+  getStorageNetworkStatus(chainId: ChainId): Promise<Record<string, any>> {
+    return fetchJson(withChain("/rpc/storage/status", chainId));
+  },
+
+  getProverStatus(chainId: ChainId): Promise<Record<string, any>> {
+    return fetchJson(withChain("/rpc/prover/status", chainId));
+  },
+
+  getArchiveSegments(chainId: ChainId): Promise<Record<string, any>> {
+    return fetchJson(withChain("/rpc/archive/segments", chainId));
+  },
+
+  getBlocks(chainId: ChainId, from: number, to: number): Promise<{ from: number; to: number; count: number; blocks: BlockRpc[] }> {
+    return fetchJson(withChain(`/rpc/blocks?from=${from}&to=${to}&witnesses=false`, chainId));
+  },
+
+  getBlock(chainId: ChainId, heightOrTag: string | number, witnesses = false): Promise<BlockRpc> {
+    return fetchJson(
+      withChain(`/rpc/block/${encodeURIComponent(String(heightOrTag))}${witnesses ? "" : "?witnesses=false"}`, chainId)
+    );
+  },
+
+  getBlockByHash(chainId: ChainId, hash: string): Promise<BlockRpc> {
+    return fetchJson(withChain(`/rpc/block/hash/${encodeURIComponent(hash)}?witnesses=false`, chainId));
+  },
+
+  getBlockReceipts(chainId: ChainId, height: number): Promise<{ receipts: any[]; decoded_logs: DecodedLogRpc[] }> {
+    return fetchJson(withChain(`/rpc/block/${height}/receipts`, chainId));
+  },
+
+  getFinalityCertificate(chainId: ChainId, height: number): Promise<FinalityCertificateJson> {
+    return fetchJson(withChain(`/rpc/finality/${height}`, chainId));
+  },
+
+  getLatestFinality(chainId: ChainId): Promise<FinalityCertificateJson> {
+    return fetchJson(withChain("/rpc/finality/latest", chainId));
+  },
+
+  getFinalityList(chainId: ChainId, after = 0, limit = 100): Promise<{ count: number; heights: number[]; has_more: boolean; next_after?: number }> {
+    return fetchJson(withChain(`/rpc/finality/list?after=${after}&limit=${limit}`, chainId));
+  },
+
+  getTx(chainId: ChainId, hash: string, includeWitness = true): Promise<TxLookupRpc> {
+    return fetchJson(
+      withChain(`/rpc/tx/${encodeURIComponent(hash)}${includeWitness ? "" : "?witnesses=false"}`, chainId)
+    );
+  },
+
+  getTxStatus(chainId: ChainId, hash: string): Promise<{ status: string; receipt?: any }> {
+    return fetchJson(withChain(`/rpc/tx-status/${encodeURIComponent(hash)}`, chainId));
+  },
+
+  getNullifier(chainId: ChainId, hex: string): Promise<{ nullifier: string; spent: boolean }> {
+    return fetchJson(withChain(`/rpc/nullifier/${encodeURIComponent(hex)}`, chainId));
+  },
+
+  getNotes(chainId: ChainId, from = 0, limit = 25): Promise<any> {
+    return fetchJson(withChain(`/rpc/notes?from=${from}&limit=${limit}&compact=1&envelope=1`, chainId));
+  },
+
+  getNotePath(chainId: ChainId, leafIndex: number): Promise<any> {
+    return fetchJson(withChain(`/rpc/note-path/${leafIndex}`, chainId));
+  },
+
+  getAccount(chainId: ChainId, addr: string, height?: number): Promise<any> {
+    const q = height !== undefined ? `?height=${height}` : "";
+    return fetchJson(withChain(`/rpc/account/${encodeURIComponent(addr)}${q}`, chainId));
+  },
+
+  getCode(chainId: ChainId, addr: string, height?: number): Promise<CodeInfoRpc> {
+    const q = height !== undefined ? `?height=${height}` : "";
+    return fetchJson(withChain(`/rpc/code/${encodeURIComponent(addr)}${q}`, chainId));
+  },
+
+  getStorageAt(
+    chainId: ChainId,
+    addr: string,
+    keyHex: string,
+    height?: number
+  ): Promise<{ value_hex: string | null; height: number; state_root: string }> {
+    const cleanKey = keyHex.trim().replace(/^0x/i, "");
+    const q = height !== undefined ? `?height=${height}` : "";
+    return fetchJson(
+      withChain(`/rpc/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}${q}`, chainId)
+    );
+  },
+
+  getStorageProof(chainId: ChainId, addr: string, keyHex: string): Promise<any> {
+    const cleanKey = keyHex.trim().replace(/^0x/i, "");
+    return fetchJson(
+      withChain(`/rpc/proof/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}`, chainId)
+    );
+  },
+
+  getCustody(chainId: ChainId, addr: string, height?: number): Promise<CustodyInfoRpc> {
+    const q = height !== undefined ? `?height=${height}` : "";
+    return fetchJson(withChain(`/rpc/custody/${encodeURIComponent(addr)}${q}`, chainId));
+  },
+
+  getCustodyBucket(
+    chainId: ChainId,
+    addr: string,
+    bucketIdHex: string,
+    height?: number
+  ): Promise<CustodyBucketRpc> {
+    const cleanBucket = bucketIdHex.trim().replace(/^0x/i, "");
+    const q = height !== undefined ? `?height=${height}` : "";
+    return fetchJson(
+      withChain(
+        `/rpc/custody/${encodeURIComponent(addr)}/bucket/${encodeURIComponent(cleanBucket)}${q}`,
+        chainId
+      )
+    );
+  },
+
+  callContract(
+    chainId: ChainId,
+    params: { to: string; data_hex: string; caller_tag_hex?: string; height?: number }
+  ): Promise<{ output_hex: string; caller_tag_hex: string; height: number; state_root: string }> {
+    return fetchJson(withChain("/rpc/call", chainId), {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  },
+
+  getLogs(
+    chainId: ChainId,
+    params: { address?: string; from_block?: number; to_block?: number; event?: string; limit?: number }
+  ): Promise<{ from_block: number; to_block: number; count: number; truncated: boolean; logs: DecodedLogRpc[] }> {
+    const qs = new URLSearchParams();
+    if (params.address) qs.set("address", params.address);
+    if (params.from_block !== undefined) qs.set("from_block", String(params.from_block));
+    if (params.to_block !== undefined) qs.set("to_block", String(params.to_block));
+    if (params.event) qs.set("event", params.event);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    return fetchJson(withChain(`/rpc/logs?${qs.toString()}`, chainId));
+  },
+
+  // ---- Secondary Indexes via Fortscan `/api/v1/*` (10-Table AWS DynamoDB + `/sources` VFS) ----
+
+  async getContractsDirectory(
+    chainId: ChainId,
+    category = "ALL",
+    limit = 50
+  ): Promise<{ items: ContractRecord[]; source: "dynamodb" | "seed" }> {
+    try {
+      const resp = await fetchJson<{ items: ContractRecord[] }>(
+        withChain(`/api/v1/contracts?category=${encodeURIComponent(category)}&limit=${limit}`, chainId)
+      );
+      if (resp.items && resp.items.length > 0) {
+        return { items: resp.items, source: "dynamodb" };
+      }
+    } catch {
+      // Fallback to seeded Maranaia fixtures if DynamoDB table is empty
+    }
+    if (chainId === 4314) {
+      const cat = category.toUpperCase();
+      const filtered = MARANAIA_KNOWN_CONTRACTS.filter(
+        (c) => cat === "ALL" || c.interfaces.some((i) => i.toUpperCase() === cat)
+      );
+      return { items: filtered, source: "seed" };
+    }
+    return { items: [], source: "dynamodb" };
+  },
+
+  async getContractMeta(chainId: ChainId, address: string): Promise<ContractRecord | null> {
+    try {
+      const resp = await fetchJson<{ item: ContractRecord | null }>(
+        withChain(`/api/v1/contracts/${encodeURIComponent(address)}`, chainId)
+      );
+      if (resp.item) return resp.item;
+    } catch {
+      // Fall through to known fixtures
+    }
+    if (chainId === 4314) {
+      const match = MARANAIA_KNOWN_CONTRACTS.find(
+        (c) => c.address.toLowerCase() === address.trim().toLowerCase()
+      );
+      if (match) return match;
+    }
+    return null;
+  },
+
+  async getContractTxs(
+    chainId: ChainId,
+    address: string,
+    limit = 25
+  ): Promise<{ items: ContractTxRecord[]; nextCursor?: string }> {
+    try {
+      return await fetchJson(
+        withChain(`/api/v1/contracts/${encodeURIComponent(address)}/txs?limit=${limit}`, chainId)
+      );
+    } catch {
+      return { items: [] };
+    }
+  },
+
+  async getTokenHolders(
+    chainId: ChainId,
+    address: string,
+    limit = 50
+  ): Promise<{ items: TokenHolderRecord[]; nextCursor?: string }> {
+    try {
+      return await fetchJson(
+        withChain(`/api/v1/contracts/${encodeURIComponent(address)}/holders?limit=${limit}`, chainId)
+      );
+    } catch {
+      return { items: [] };
+    }
+  },
+
+  async getNftItems(
+    chainId: ChainId,
+    address: string,
+    limit = 48
+  ): Promise<{ items: NftItemRecord[]; nextCursor?: string }> {
+    try {
+      return await fetchJson(
+        withChain(`/api/v1/contracts/${encodeURIComponent(address)}/nfts?limit=${limit}`, chainId)
+      );
+    } catch {
+      return { items: [] };
+    }
+  },
+
+  async getTagActivity(
+    chainId: ChainId,
+    tagHex: string,
+    limit = 50
+  ): Promise<{ items: TagActivityRecord[]; nextCursor?: string }> {
+    try {
+      const clean = tagHex.trim().replace(/^0x/i, "").toLowerCase();
+      return await fetchJson(
+        withChain(`/api/v1/tags/${encodeURIComponent(clean)}/activity?limit=${limit}`, chainId)
+      );
+    } catch {
+      return { items: [] };
+    }
+  },
+
+  async getVerifiedSource(chainId: ChainId, address: string): Promise<VerifiedSourceBundle | null> {
+    try {
+      return await fetchJson<VerifiedSourceBundle>(
+        withChain(`/api/v1/sources/${encodeURIComponent(address)}`, chainId)
+      );
+    } catch {
+      if (chainId === 4314) {
+        try {
+          const all = await fetchJson<Record<string, VerifiedSourceBundle>>("/verified-sources.json");
+          return all[address.trim().toLowerCase()] ?? null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  },
+
+  async verifyContractSource(payload: {
+    chainId: ChainId;
+    address: string;
+    forcVersion: string;
+    storageTarget: "slots" | "legacy";
+    entryFile: string;
+    files: Record<string, string>;
+    initArgsHex?: string;
+  }): Promise<{
+    verified: boolean;
+    address: string;
+    code_sha256?: string;
+    onchain_code_hash?: string;
+    message?: string;
+    error?: string;
+  }> {
+    return fetchJson("/api/v1/verify", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getIndexerMeta(chainId: ChainId): Promise<{ height: number; block_hash: string; updated_at: string } | null> {
+    try {
+      return await fetchJson(withChain("/api/v1/indexer/status", chainId));
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Universal Search (Spec Section 6.1):
+   * - Decimal integer -> /block/:h
+   * - Bech32m fort1... -> /contract/:addr
+   * - 64-hex -> parallel probe tx, block/hash, commitments, nullifiers, tag32
+   * - Text -> verified token/contract prefix match
+   */
+  async universalSearch(chainId: ChainId, rawQuery: string): Promise<UniversalSearchHit[]> {
+    const q = rawQuery.trim();
+    if (!q) return [];
+    const hits: UniversalSearchHit[] = [];
+
+    // 1. Decimal block height
+    if (/^\d+$/.test(q)) {
+      hits.push({
+        kind: "block",
+        id: q,
+        title: `Block #${Number(q).toLocaleString()}`,
+        subtitle: "Jump directly to finalized block height",
+        route: `/block/${q}`,
+        badge: "BLOCK",
+      });
+      return hits;
+    }
+
+    // 2. Bech32m fort1... contract / validator address
+    if (isValidFortAddress(q)) {
+      const addr = q.toLowerCase();
+      const known = MARANAIA_KNOWN_CONTRACTS.find((c) => c.address === addr);
+      hits.push({
+        kind: "contract",
+        id: addr,
+        title: known ? `${known.name}${known.symbol ? ` (${known.symbol})` : ""}` : addr,
+        subtitle: known ? addr : "Inspect Fortitude contract, storage, holders & code",
+        route: `/contract/${addr}`,
+        badge: known?.interfaces.find((i) => i !== "FRC165") ?? "CONTRACT",
+      });
+      return hits;
+    }
+
+    // 3. 64-hex parallel probe (tx, block/hash, commitment, nullifier, tag32)
+    const hexClean = q.replace(/^0x/i, "").toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(hexClean)) {
+      const [backendRes, txRes, blkRes, nfRes] = await Promise.allSettled([
+        fetchJson<{ hits: UniversalSearchHit[] }>(
+          withChain(`/api/v1/search?q=${encodeURIComponent(hexClean)}`, chainId)
+        ),
+        this.getTx(chainId, hexClean, false),
+        this.getBlockByHash(chainId, hexClean),
+        this.getNullifier(chainId, hexClean),
+      ]);
+
+      if (txRes.status === "fulfilled" && txRes.value?.tx_hash) {
+        hits.push({
+          kind: "tx",
+          id: hexClean,
+          title: `Transaction 0x${hexClean.slice(0, 12)}…`,
+          subtitle: txRes.value.block_height
+            ? `Block #${txRes.value.block_height.toLocaleString()} · ${txRes.value.status}`
+            : txRes.value.status,
+          route: `/tx/${hexClean}`,
+          badge: "TX",
+        });
+      }
+      if (blkRes.status === "fulfilled" && blkRes.value?.header) {
+        hits.push({
+          kind: "block",
+          id: String(blkRes.value.header.height),
+          title: `Block #${blkRes.value.header.height.toLocaleString()}`,
+          subtitle: `Hash 0x${hexClean.slice(0, 16)}…`,
+          route: `/block/${blkRes.value.header.height}`,
+          badge: "BLOCK",
+        });
+      }
+      if (backendRes.status === "fulfilled" && Array.isArray(backendRes.value?.hits)) {
+        for (const h of backendRes.value.hits) {
+          if (!hits.some((x) => x.route === h.route && x.kind === h.kind)) {
+            hits.push(h);
+          }
+        }
+      }
+      if (nfRes.status === "fulfilled" && nfRes.value?.spent) {
+        if (!hits.some((x) => x.kind === "nullifier")) {
+          hits.push({
+            kind: "nullifier",
+            id: hexClean,
+            title: `Spent Nullifier 0x${hexClean.slice(0, 14)}…`,
+            subtitle: "Verified spent in on-chain nullifier SMT",
+            route: `/tag/${hexClean}`,
+            badge: "SPENT NULLIFIER",
+          });
+        }
+      }
+      // Always offer direct tx / tag32 lookup if probe found nothing
+      if (hits.length === 0) {
+        hits.push(
+          {
+            kind: "tx",
+            id: hexClean,
+            title: `Lookup Transaction 0x${hexClean.slice(0, 14)}…`,
+            subtitle: "Open transaction detail view",
+            route: `/tx/${hexClean}`,
+            badge: "TX",
+          },
+          {
+            kind: "tag32",
+            id: hexClean,
+            title: `Inspect tag32 0x${hexClean.slice(0, 14)}…`,
+            subtitle: "View cross-contract caller tag & note-tag activity",
+            route: `/tag/${hexClean}`,
+            badge: "TAG32",
+          }
+        );
+      }
+      return hits;
+    }
+
+    // 4. Text prefix match against DynamoDB directory + known contracts
+    const qLower = q.toLowerCase();
+    try {
+      const srv = await fetchJson<{ hits: UniversalSearchHit[] }>(
+        withChain(`/api/v1/search?q=${encodeURIComponent(q)}`, chainId)
+      );
+      if (srv.hits?.length) hits.push(...srv.hits);
+    } catch {
+      // ignore backend fallback
+    }
+    if (chainId === 4314) {
+      for (const c of MARANAIA_KNOWN_CONTRACTS) {
+        const hay = `${c.name} ${c.symbol ?? ""} ${c.interfaces.join(" ")} ${c.address}`.toLowerCase();
+        if (hay.includes(qLower) && !hits.some((h) => h.id === c.address)) {
+          hits.push({
+            kind: "contract",
+            id: c.address,
+            title: `${c.name}${c.symbol ? ` (${c.symbol})` : ""}`,
+            subtitle: c.address,
+            route: `/contract/${c.address}`,
+            badge: c.interfaces.find((i) => i !== "FRC165") ?? "CONTRACT",
+          });
+        }
+      }
+    }
+    return hits.slice(0, 12);
+  },
+};
+
+// --- Direct Archive RPC WebSocket Manager (with zero-crash fallback) ---
+
+export type WsConnectionState = "connecting" | "live" | "polling" | "offline";
+
+export class FortitudeWsClient {
+  private ws: WebSocket | null = null;
+  private closed = false;
+  private retryTimer: number | null = null;
+
+  constructor(
+    private readonly chainId: ChainId,
+    private readonly onHead: (head: any) => void,
+    private readonly onState: (state: WsConnectionState) => void
+  ) {}
+
+  connect() {
+    const net = NETWORKS[this.chainId];
+    if (!net?.live || !net.wsUrl) {
+      this.onState("offline");
+      return;
+    }
+    this.closed = false;
+    this.openSocket(net.wsUrl);
+  }
+
+  private openSocket(wsUrl: string) {
+    if (this.closed) return;
+    try {
+      this.onState("connecting");
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.onState("live");
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "fort_subscribe", params: ["newHeads"] }));
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "fort_subscribe", params: ["finality"] }));
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data));
+          if (msg?.method === "fort_subscription" && msg.params?.result) {
+            this.onHead(msg.params.result);
+          }
+        } catch {
+          // ignore non-json frames
+        }
+      };
+
+      ws.onerror = () => {
+        this.onState("polling");
+      };
+
+      ws.onclose = () => {
+        if (this.closed) return;
+        this.onState("polling");
+        this.retryTimer = window.setTimeout(() => this.openSocket(wsUrl), 10_000);
+      };
+    } catch {
+      this.onState("polling");
+    }
+  }
+
+  disconnect() {
+    this.closed = true;
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+  }
+}
