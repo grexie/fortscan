@@ -180,6 +180,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const fetchingRef = useRef(false);
   const wsRef = useRef<FortitudeWsClient | null>(null);
   const pendingTxSetRef = useRef<Set<string>>(new Set());
+  const initialRestLoadedRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -248,6 +249,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           try {
             const batch = await fortscanApi.getBlocks(chainId, from, tip);
             const fetched = batch.blocks || [];
+            if (fetched.length > 0) {
+              initialRestLoadedRef.current = true;
+            }
             setLatestBlocks((prev) => {
               const byHeight = new Map<number, BlockRpc>();
               for (const b of fetched) byHeight.set(b.header.height, b);
@@ -307,12 +311,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setLoadingTip(true);
     pendingTxSetRef.current.clear();
+    initialRestLoadedRef.current = false;
 
     // Immediate one-shot REST snapshot so all 25 recent blocks, KPIs, and supply render on first paint
     void refreshTipHttp();
 
     const ws = new FortitudeWsClient(chainId, {
-      onState: setWsState,
+      onState: (next) => {
+        setWsState(next);
+        if (next === "polling") {
+          initialRestLoadedRef.current = false;
+        } else if (next === "live" && !initialRestLoadedRef.current) {
+          // Backfill once over REST if initial load occurred while upstream RPC was restarting
+          void refreshTipHttp();
+        }
+      },
       onStatus: (st) => {
         setStatus(st);
         const hashes = Array.from(pendingTxSetRef.current);
