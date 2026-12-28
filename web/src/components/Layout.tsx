@@ -264,22 +264,14 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       <header className="sticky top-0 z-40 border-b border-[#E5E7EB] bg-white/95 backdrop-blur dark:border-[#20242C] dark:bg-[#13151A]/95">
         <div className="fs-container flex h-[54px] items-center justify-between gap-4">
           {/* Brand Wordmark */}
-          <Link to="/" className="flex items-center gap-2">
-            <svg
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <rect width="24" height="24" rx="5" className="fill-[#111827] dark:fill-[#EAECEF]" />
-              <path
-                d="M7 6.5H17V9.2H10.1V11.4H15.5V14H10.1V17.5H7V6.5Z"
-                className="fill-white dark:fill-[#0C0D10]"
-              />
-            </svg>
+          <Link to="/" className="flex items-center gap-2.5">
+            <img
+              src="/logo.png"
+              alt="Fortitude"
+              width={28}
+              height={28}
+              className="h-7 w-7 shrink-0 rounded-full"
+            />
             <span className="text-[17px] font-bold tracking-[-0.02em] text-[#111827] dark:text-white">
               Fortscan
             </span>
@@ -449,6 +441,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div className="grid grid-cols-1 gap-8 md:grid-cols-4">
             <div className="md:col-span-2">
               <div className="flex items-center gap-2">
+                <img
+                  src="/logo.png"
+                  alt="Fortitude"
+                  width={20}
+                  height={20}
+                  className="h-5 w-5 shrink-0 rounded-full"
+                />
                 <span className="text-[15px] font-bold tracking-tight text-[#111827] dark:text-white">
                   Fortscan
                 </span>

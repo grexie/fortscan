@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, Loader2, Search, X } from "lucide-react";
+import { ArrowRight, ChevronDown, Loader2, Search, X } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type { UniversalSearchHit } from "../api/types";
 import { useApp } from "../context/AppContext";
@@ -104,18 +104,21 @@ export const UniversalSearch: React.FC<{
         }
       >
         {isHero && (
-          <select
-            aria-label="Search filter"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value as SearchFilter)}
-            className="hidden h-full cursor-pointer border-r border-[#E5E7EB] bg-transparent pl-2.5 pr-6 text-[13px] font-medium text-[#374151] focus:outline-none sm:block dark:border-[#262B35] dark:text-[#C9D1D9]"
-          >
-            <option value="all" className="dark:bg-[#13161C]">All Filters</option>
-            <option value="contracts" className="dark:bg-[#13161C]">Contracts & Tokens</option>
-            <option value="txs" className="dark:bg-[#13161C]">Txns / Notes</option>
-            <option value="blocks" className="dark:bg-[#13161C]">Blocks</option>
-            <option value="tags" className="dark:bg-[#13161C]">tag32</option>
-          </select>
+          <div className="relative hidden h-full items-center border-r border-[#E5E7EB] sm:flex dark:border-[#262B35]">
+            <select
+              aria-label="Search filter"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value as SearchFilter)}
+              className="h-full cursor-pointer appearance-none bg-transparent pl-3 pr-7 text-[13px] font-medium text-[#374151] focus:outline-none dark:text-[#C9D1D9]"
+            >
+              <option value="all" className="dark:bg-[#13161C]">All Filters</option>
+              <option value="contracts" className="dark:bg-[#13161C]">Contracts &amp; Tokens</option>
+              <option value="txs" className="dark:bg-[#13161C]">Txns / Notes</option>
+              <option value="blocks" className="dark:bg-[#13161C]">Blocks</option>
+              <option value="tags" className="dark:bg-[#13161C]">tag32</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[#6C757D] dark:text-[#8B949E]" />
+          </div>
         )}
 
         {!isHero && <Search className="h-3.5 w-3.5 shrink-0 text-[#9CA3AF]" />}
