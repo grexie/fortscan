@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Blocks, CheckCircle2, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type { BlockRpc } from "../api/types";
 import { useApp } from "../context/AppContext";
@@ -51,76 +51,87 @@ export const BlocksPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-xl font-bold text-slate-900 dark:text-white">
-            <Blocks className="h-5 w-5 text-brand-500" />
-            Finalized Blocks
-          </h1>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Single-slot Chained HotStuff BFT blocks with deterministic ML-DSA-65 finality certificates.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadPage(page)}
-            className="fs-btn-secondary"
-            disabled={loading}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-          <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
-            <button
-              type="button"
-              disabled={page === 0}
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-              className="rounded p-1 disabled:opacity-30"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-            </button>
-            <span className="px-2 font-mono text-[11px] tabular-nums">
-              Page {page + 1} / {totalPages.toLocaleString()}
-            </span>
-            <button
-              type="button"
-              disabled={page + 1 >= totalPages}
-              onClick={() => setPage((p) => p + 1)}
-              className="rounded p-1 disabled:opacity-30"
-            >
-              <ChevronRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
+      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          Blocks
+        </h1>
       </div>
 
       {err && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+        <div className="rounded-lg border border-[#F5D08A] bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
           {err}
         </div>
       )}
 
       <div className="fs-card overflow-hidden">
+        <div className="fs-card-header flex-wrap gap-3">
+          <div className="text-[13px] text-[#4B5563] dark:text-[#9CA3AF]">
+            {tip > 0 ? (
+              <>
+                Total of <strong className="font-mono text-[#111827] dark:text-white">{tip.toLocaleString()}</strong> finalized blocks
+              </>
+            ) : (
+              "Finalized Chained HotStuff BFT blocks"
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() => void loadPage(page)}
+              className="fs-btn-secondary"
+              disabled={loading}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              disabled={page === 0}
+              onClick={() => setPage(0)}
+              className="fs-btn-secondary"
+            >
+              First
+            </button>
+            <button
+              type="button"
+              disabled={page === 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              className="fs-btn-secondary px-2"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <span className="rounded-md border border-[#E5E7EB] bg-[#F8F9FA] px-2.5 py-1.5 font-mono text-[12px] tabular-nums text-[#4B5563] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF]">
+              Page {page + 1} of {totalPages.toLocaleString()}
+            </span>
+            <button
+              type="button"
+              disabled={page + 1 >= totalPages}
+              onClick={() => setPage((p) => p + 1)}
+              className="fs-btn-secondary px-2"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50/90 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+          <table className="fs-table">
+            <thead>
               <tr>
-                <th className="px-4 py-3 font-semibold">Block</th>
-                <th className="px-4 py-3 font-semibold">Age</th>
-                <th className="px-4 py-3 font-semibold">Txs</th>
-                <th className="px-4 py-3 font-semibold">Proposer</th>
-                <th className="px-4 py-3 font-semibold">Round</th>
-                <th className="px-4 py-3 font-semibold">Base Fee Burned</th>
-                <th className="px-4 py-3 font-semibold">Finality</th>
+                <th>Block</th>
+                <th>Age</th>
+                <th>Txn</th>
+                <th>Proposer</th>
+                <th>Round / Proto</th>
+                <th>Base Fee Burned</th>
+                <th>Status</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <tbody>
               {blocks.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
-                    {loading ? "Loading blocks..." : "No blocks loaded yet."}
+                  <td colSpan={7} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                    {loading ? "Loading blocks…" : "Awaiting finalized blocks from upstream RPC."}
                   </td>
                 </tr>
               ) : (
@@ -128,36 +139,31 @@ export const BlocksPage: React.FC = () => {
                   const h = blk.header.height;
                   const txCount = blk.tx_count ?? blk.txs?.length ?? 0;
                   return (
-                    <tr
-                      key={h}
-                      className="transition hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
-                    >
-                      <td className="px-4 py-3 font-mono font-bold tabular-nums">
-                        <Link
-                          to={`/block/${h}`}
-                          className="text-brand-600 hover:underline dark:text-brand-400"
-                        >
-                          #{h.toLocaleString()}
+                    <tr key={h}>
+                      <td className="font-mono font-medium tabular-nums">
+                        <Link to={`/block/${h}`} className="fs-link">
+                          {h.toLocaleString()}
                         </Link>
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap text-slate-500 dark:text-slate-400">
+                      <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
                         {formatRelativeTime(blk.header.timestamp_ms)}
                       </td>
-                      <td className="px-4 py-3 font-mono tabular-nums font-semibold">
-                        {txCount}
+                      <td className="font-mono tabular-nums">
+                        <Link to={`/block/${h}`} className="fs-link">
+                          {txCount}
+                        </Link>
                       </td>
-                      <td className="px-4 py-3">
+                      <td>
                         <HashText value={blk.header.proposer} start={12} end={6} />
                       </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      <td className="font-mono tabular-nums text-[#4B5563] dark:text-[#9CA3AF]">
                         R{blk.header.round ?? 0} · V{blk.header.protocol_version}
                       </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      <td className="font-mono tabular-nums">
                         {formatUnits(blk.header.base_fee_burned ?? 0, 18, 6)} FORT
                       </td>
-                      <td className="px-4 py-3">
+                      <td>
                         <span className="fs-pill-certified">
-                          <CheckCircle2 className="h-3 w-3" />
                           {blk.finalized ? "Finalized" : "Proposed"}
                         </span>
                       </td>

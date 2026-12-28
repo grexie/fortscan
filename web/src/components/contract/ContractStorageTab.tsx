@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Database, KeyRound, Layers, Search, ShieldCheck } from "lucide-react";
+import { Search, ShieldCheck } from "lucide-react";
 import { fortscanApi } from "../../api/client";
 import type { CustodyBucketRpc, CustodyInfoRpc, VerifiedSourceBundle } from "../../api/types";
 import type { ChainId } from "../../api/networks";
@@ -39,14 +39,12 @@ export const ContractStorageTab: React.FC<{
   const [slotLoading, setSlotLoading] = useState(false);
   const [slotErr, setSlotErr] = useState<string | null>(null);
 
-  // Mapping key helper state
   const [mapSlotIndex, setMapSlotIndex] = useState("4");
   const [mapKeyInput, setMapKeyInput] = useState("");
   const [mapKeyType, setMapKeyType] = useState<"tag32" | "fort1" | "bytes32" | "uint256">("tag32");
   const [mapMode, setMapMode] = useState<"slots" | "legacy">("slots");
   const [derivedKey, setDerivedKey] = useState("");
 
-  // FIP-115 Bucket lookup
   const [bucketIdInput, setBucketIdInput] = useState("");
   const [bucketRes, setBucketRes] = useState<CustodyBucketRpc | null>(null);
   const [bucketErr, setBucketErr] = useState<string | null>(null);
@@ -65,7 +63,7 @@ export const ContractStorageTab: React.FC<{
         try {
           proof = await fortscanApi.getStorageProof(chainId, address, key);
         } catch {
-          // Proof optional if node lacks SMT snapshot
+          // optional SMT proof
         }
       }
       setSlotResult({ ...val, proof });
@@ -108,24 +106,20 @@ export const ContractStorageTab: React.FC<{
   };
 
   return (
-    <div className="space-y-5 text-xs">
-      {/* 1. Raw + Historical (?height=H) Slot Reader + Merkle Proof */}
-      <div className="fs-card p-5 space-y-4">
+    <div className="space-y-4 text-[13px]">
+      {/* 1. Raw & Historical Storage Slot Reader */}
+      <div className="fs-card p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-              <Database className="h-4 w-4 text-brand-500" />
-              Live & Historical Storage Slot Inspector (<code>?height=H</code>)
+            <h3 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+              Storage Slot Reader (<code>?height=H</code>)
             </h3>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              Query raw 32-byte slots via <code>GET /storage/{`{addr}`}/{`{key}`}</code> (with
-              optional historical height) and fetch atomic Sparse Merkle Proofs via{" "}
-              <code>GET /proof/storage/...</code>.
+            <p className="mt-0.5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+              Query raw 32-byte slots via <code>GET /storage/{`{addr}`}/{`{key}`}</code> and fetch
+              Sparse Merkle Proofs.
             </p>
           </div>
-          {storageMode && (
-            <span className="fs-pill-certified font-mono">Storage Mode: {storageMode}</span>
-          )}
+          {storageMode && <span className="fs-pill-muted font-mono">mode: {storageMode}</span>}
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
@@ -136,18 +130,18 @@ export const ContractStorageTab: React.FC<{
               value={slotKeyHex}
               onChange={(e) => setSlotKeyHex(e.target.value)}
               placeholder="0x0000...0000"
-              className="fs-input font-mono text-xs"
+              className="fs-input font-mono"
             />
           </div>
           <div>
-            <label className="fs-label mb-1 block">Historical Height (Optional)</label>
+            <label className="fs-label mb-1 block">Historical Height</label>
             <input
               type="number"
               min={1}
               value={histHeight}
               onChange={(e) => setHistHeight(e.target.value)}
               placeholder="Latest"
-              className="fs-input font-mono text-xs"
+              className="fs-input font-mono"
             />
           </div>
         </div>
@@ -169,35 +163,33 @@ export const ContractStorageTab: React.FC<{
             className="fs-btn-secondary"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
-            Read + SMT Merkle Proof
+            Read + SMT Proof
           </button>
         </div>
 
         {slotErr && (
-          <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+          <div className="rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
             {slotErr}
           </div>
         )}
 
         {slotResult && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-2 dark:border-slate-800 dark:bg-slate-900/50">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-700 dark:text-slate-200">
-                Value at Height #{slotResult.height.toLocaleString()}
-              </span>
-              <span className="font-mono text-[11px] text-slate-400">
+          <div className="rounded-lg border border-[#E5E7EB] bg-[#F8F9FA] p-3.5 space-y-2 dark:border-[#242830] dark:bg-[#171A21]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <span className="font-medium">Height #{slotResult.height.toLocaleString()}</span>
+              <span className="font-mono text-[#6C757D]">
                 state_root: {slotResult.state_root.slice(0, 14)}…
               </span>
             </div>
-            <pre className="overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-emerald-300 break-all">
-              {slotResult.value_hex ? `0x${slotResult.value_hex}` : "null (unwritten / zero slot)"}
+            <pre className="overflow-auto break-all rounded bg-[#0F1117] p-3 font-mono text-[11.5px] text-[#56D39A]">
+              {slotResult.value_hex ? `0x${slotResult.value_hex}` : "null (zero / unwritten slot)"}
             </pre>
             {slotResult.proof && (
-              <details className="pt-1">
-                <summary className="cursor-pointer font-semibold text-brand-600 dark:text-brand-400">
+              <details>
+                <summary className="fs-link cursor-pointer text-[12px] font-medium">
                   View Sparse Merkle Proof ({slotResult.proof.proof?.length ?? 0} sibling steps)
                 </summary>
-                <pre className="mt-2 max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[10px] text-slate-300">
+                <pre className="mt-2 max-h-60 overflow-auto rounded bg-[#0F1117] p-3 font-mono text-[11px] text-[#E6EDF3]">
                   {JSON.stringify(slotResult.proof, null, 2)}
                 </pre>
               </details>
@@ -206,26 +198,28 @@ export const ContractStorageTab: React.FC<{
         )}
       </div>
 
-      {/* 2. Verified `forlica-slots-v1` State Layout Auto-Decoder */}
+      {/* 2. Verified State Variables */}
       {sourceBundle?.layout?.fields && sourceBundle.layout.fields.length > 0 && (
-        <div className="fs-card p-5 space-y-3">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-            Verified State Variables (<code>{sourceBundle.layout.version}</code>)
-          </h3>
-          <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+        <div className="fs-card overflow-hidden">
+          <div className="fs-card-header">
+            <h3 className="text-[13.5px] font-semibold text-[#111827] dark:text-white">
+              Verified State Layout (<code>{sourceBundle.layout.version}</code>)
+            </h3>
+          </div>
+          <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
             {sourceBundle.layout.fields.map((f) => (
               <div
                 key={f.name + f.slot}
                 className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
               >
                 <div>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white">
+                  <span className="font-mono font-semibold text-[#111827] dark:text-white">
                     {f.name}
                   </span>
-                  <span className="ml-2 font-mono text-[11px] text-slate-500">{f.type}</span>
+                  <span className="ml-2 font-mono text-[12px] text-[#6C757D]">{f.type}</span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[11px] text-slate-400">slot {f.slot}</span>
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-[12px] text-[#6C757D]">slot {f.slot}</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -235,7 +229,7 @@ export const ContractStorageTab: React.FC<{
                       setSlotKeyHex(padded);
                       void readSlot(padded, false);
                     }}
-                    className="fs-btn-secondary py-1 text-[11px]"
+                    className="fs-btn-secondary py-1 text-[11.5px]"
                   >
                     Inspect
                   </button>
@@ -246,17 +240,14 @@ export const ContractStorageTab: React.FC<{
         </div>
       )}
 
-      {/* 3. tag32 / fort1 Mapping Key Helper */}
-      <div className="fs-card p-5 space-y-4">
+      {/* 3. Mapping Key Helper */}
+      <div className="fs-card p-4 space-y-3.5">
         <div>
-          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-            <KeyRound className="h-4 w-4 text-amber-500" />
+          <h3 className="text-[14px] font-semibold text-[#111827] dark:text-white">
             <code>tag32</code> / <code>fort1</code> Mapping Key Helper
           </h3>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Compute deterministic <code>forlica-slots-v1</code> mapping slots (
-            <code>keccak256(K || P)</code>) or legacy FRC-20 keys (<code>b:&lt;tag32&gt;</code>) and
-            read directly.
+          <p className="mt-0.5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+            Compute <code>keccak256(K || P)</code> slots or legacy <code>b:&lt;tag32&gt;</code> keys.
           </p>
         </div>
 
@@ -266,9 +257,9 @@ export const ContractStorageTab: React.FC<{
             <select
               value={mapMode}
               onChange={(e) => setMapMode(e.target.value as "slots" | "legacy")}
-              className="fs-input text-xs"
+              className="fs-input"
             >
-              <option value="slots">forlica-slots-v1 (keccak256)</option>
+              <option value="slots">forlica-slots-v1</option>
               <option value="legacy">Legacy KV (b:&lt;tag32&gt;)</option>
             </select>
           </div>
@@ -280,7 +271,7 @@ export const ContractStorageTab: React.FC<{
                   type="text"
                   value={mapSlotIndex}
                   onChange={(e) => setMapSlotIndex(e.target.value)}
-                  className="fs-input font-mono text-xs"
+                  className="fs-input font-mono"
                 />
               </div>
               <div>
@@ -288,7 +279,7 @@ export const ContractStorageTab: React.FC<{
                 <select
                   value={mapKeyType}
                   onChange={(e) => setMapKeyType(e.target.value as any)}
-                  className="fs-input text-xs"
+                  className="fs-input"
                 >
                   <option value="tag32">tag32 (64-hex)</option>
                   <option value="fort1">fort1... address</option>
@@ -305,7 +296,7 @@ export const ContractStorageTab: React.FC<{
               value={mapKeyInput}
               onChange={(e) => setMapKeyInput(e.target.value)}
               placeholder="fort1... or 0x..."
-              className="fs-input font-mono text-xs"
+              className="fs-input font-mono"
             />
           </div>
         </div>
@@ -325,47 +316,33 @@ export const ContractStorageTab: React.FC<{
           )}
         </div>
         {derivedKey && (
-          <div className="text-[11px] text-slate-500">
+          <div className="text-[12px] text-[#6C757D]">
             Derived Key: <HashText value={derivedKey} full />
           </div>
         )}
       </div>
 
-      {/* 4. FIP-115 Shielded Custody & Reserved Bucket Inspector */}
-      <div className="fs-card p-5 space-y-4">
+      {/* 4. FIP-115 Custody & Reserved Bucket Inspector */}
+      <div className="fs-card p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-            <Layers className="h-4 w-4 text-indigo-500" />
-            FIP-115 Shielded Custody & Bucket Inspector
+          <h3 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+            FIP-115 Shielded Custody &amp; Reserved Buckets
           </h3>
           {custody?.fip115_active && <span className="fs-pill-certified">FIP-115 Active</span>}
         </div>
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-xl border border-slate-200/80 p-3 dark:border-slate-800">
-            <div className="fs-label">Custody Balance</div>
-            <div className="mt-1 font-mono text-sm font-bold">
-              {formatUnits(custody?.custody_balance ?? "0", 18, 6)} FORT
+          {[
+            { label: "Custody Balance", val: `${formatUnits(custody?.custody_balance ?? "0", 18, 6)} FORT` },
+            { label: "Reserved Total", val: `${formatUnits(custody?.reserved_total ?? "0", 18, 6)} FORT` },
+            { label: "Free Balance", val: `${formatUnits(custody?.free_balance ?? "0", 18, 6)} FORT` },
+            { label: "Active Buckets", val: String(custody?.active_bucket_count ?? 0) },
+          ].map((item) => (
+            <div key={item.label} className="rounded-lg border border-[#E5E7EB] p-3 dark:border-[#242830]">
+              <div className="fs-label">{item.label}</div>
+              <div className="mt-1 font-mono text-[13.5px] font-semibold">{item.val}</div>
             </div>
-          </div>
-          <div className="rounded-xl border border-slate-200/80 p-3 dark:border-slate-800">
-            <div className="fs-label">Reserved Total</div>
-            <div className="mt-1 font-mono text-sm font-bold">
-              {formatUnits(custody?.reserved_total ?? "0", 18, 6)} FORT
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-200/80 p-3 dark:border-slate-800">
-            <div className="fs-label">Free Balance</div>
-            <div className="mt-1 font-mono text-sm font-bold">
-              {formatUnits(custody?.free_balance ?? "0", 18, 6)} FORT
-            </div>
-          </div>
-          <div className="rounded-xl border border-slate-200/80 p-3 dark:border-slate-800">
-            <div className="fs-label">Active Buckets</div>
-            <div className="mt-1 font-mono text-sm font-bold">
-              {custody?.active_bucket_count ?? 0}
-            </div>
-          </div>
+          ))}
         </div>
 
         <form onSubmit={inspectBucket} className="flex flex-wrap gap-2">
@@ -373,27 +350,27 @@ export const ContractStorageTab: React.FC<{
             type="text"
             value={bucketIdInput}
             onChange={(e) => setBucketIdInput(e.target.value)}
-            placeholder="Inspect FIP-115 ReservedBucket ID (32-byte hex)"
-            className="fs-input flex-1 font-mono text-xs"
+            placeholder="FIP-115 ReservedBucket ID (32-byte hex)"
+            className="fs-input flex-1 font-mono"
           />
           <button type="submit" disabled={bucketLoading} className="fs-btn-secondary">
             {bucketLoading ? "Fetching..." : "Inspect Bucket"}
           </button>
         </form>
 
-        {bucketErr && <div className="text-rose-600 dark:text-rose-400">{bucketErr}</div>}
+        {bucketErr && <div className="text-[12px] text-[#DC2626]">{bucketErr}</div>}
 
         {bucketRes && (
-          <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+          <div className="rounded-lg border border-[#E5E7EB] p-3.5 dark:border-[#242830]">
             {!bucketRes.exists ? (
-              <div className="text-slate-500">
+              <div className="text-[#6C757D]">
                 Bucket <code>0x{bucketRes.bucket_id}</code> does not exist at height #{bucketRes.height}.
               </div>
             ) : (
-              <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <dl className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div>
                   <dt className="fs-label">Effective State</dt>
-                  <dd className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  <dd className="font-mono font-semibold text-[#198754] dark:text-[#56D39A]">
                     {bucketRes.effective_state} (stored: {bucketRes.state})
                   </dd>
                 </div>
@@ -402,27 +379,27 @@ export const ContractStorageTab: React.FC<{
                   <dd className="font-mono">{bucketRes.epoch}</dd>
                 </div>
                 <div>
-                  <dt className="fs-label">Balance / Encumbered / Unencumbered</dt>
-                  <dd className="font-mono">
+                  <dt className="fs-label">Balance / Encumbered / Free</dt>
+                  <dd className="font-mono text-[12px]">
                     {formatUnits(bucketRes.balance ?? "0", 18, 6)} /{" "}
                     {formatUnits(bucketRes.encumbered_balance ?? "0", 18, 6)} /{" "}
                     {formatUnits(bucketRes.unencumbered_balance ?? "0", 18, 6)} FORT
                   </dd>
                 </div>
                 <div>
-                  <dt className="fs-label">Deadlines (Acceptance Expiry / Final Reclaim)</dt>
-                  <dd className="font-mono">
+                  <dt className="fs-label">Deadlines</dt>
+                  <dd className="font-mono text-[12px]">
                     #{bucketRes.acceptance_expiry} / #{bucketRes.final_reclaim_height}
                   </dd>
                 </div>
                 <div>
-                  <dt className="fs-label">Owner ID Commitment</dt>
+                  <dt className="fs-label">Owner ID</dt>
                   <dd>
                     <HashText value={`0x${bucketRes.owner_id}`} />
                   </dd>
                 </div>
                 <div>
-                  <dt className="fs-label">Beneficiary ID Commitment</dt>
+                  <dt className="fs-label">Beneficiary ID</dt>
                   <dd>
                     <HashText value={`0x${bucketRes.beneficiary_id}`} />
                   </dd>
@@ -433,44 +410,38 @@ export const ContractStorageTab: React.FC<{
         )}
       </div>
 
-      {/* 5. Specialized FRC-134 Settlement Inspector (Phase 1C Spec) */}
+      {/* 5. FRC-134 Settlement Reference */}
       {isFrc134 && (
-        <div className="fs-card p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-              <ShieldCheck className="h-4 w-4 text-emerald-500" />
-              FRC-134 Decentralised Service Settlement Reference
+        <div className="fs-card overflow-hidden">
+          <div className="fs-card-header">
+            <h3 className="text-[13.5px] font-semibold text-[#111827] dark:text-white">
+              FRC-134 Service Settlement Assurance Classes
             </h3>
-            <span className="fs-pill-certified">IFRC134Settlement · 0x235169ae</span>
+            <span className="fs-pill-certified font-mono">0x235169ae</span>
           </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            <code>FRC-134</code> enforces beneficiary exclusivity, consumer veto windows (
-            <code>T_veto_consumer = T_delivered + satisfaction_blocks</code>), and Tier 1 / Tier 2
-            batch settlement strictly inside immutable contract bytecode over FIP-115 buckets.
-          </p>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[11px]">
-              <thead className="border-b border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900/50">
+            <table className="fs-table">
+              <thead>
                 <tr>
-                  <th className="px-3 py-2">Tag</th>
-                  <th className="px-3 py-2">Assurance Class</th>
-                  <th className="px-3 py-2">Collateral Backing</th>
-                  <th className="px-3 py-2">Exclusive</th>
-                  <th className="px-3 py-2">Loss Guarantee</th>
+                  <th>Tag</th>
+                  <th>Assurance Class</th>
+                  <th>Collateral Backing</th>
+                  <th>Exclusive</th>
+                  <th>Guarantee</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              <tbody>
                 {FRC134_ASSURANCE_CLASSES.map((c) => (
                   <tr key={c.tag}>
-                    <td className="px-3 py-2 font-mono">{c.tag}</td>
-                    <td className="px-3 py-2 font-mono font-bold">{c.name}</td>
-                    <td className="px-3 py-2">{c.backing}</td>
-                    <td className="px-3 py-2">
+                    <td className="font-mono">{c.tag}</td>
+                    <td className="font-mono font-semibold">{c.name}</td>
+                    <td>{c.backing}</td>
+                    <td>
                       <span className={c.exclusive === "Yes" ? "fs-pill-shielded" : "fs-pill-muted"}>
                         {c.exclusive}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-slate-500 dark:text-slate-400">{c.risk}</td>
+                    <td className="text-[#6C757D] dark:text-[#8B949E]">{c.risk}</td>
                   </tr>
                 ))}
               </tbody>

@@ -26,11 +26,11 @@ export const CopyButton: React.FC<{
     <button
       type="button"
       onClick={onCopy}
-      title={copied ? "Copied!" : `Copy ${label || value}`}
-      className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 ${className}`}
+      title={copied ? "Copied" : `Copy ${label || value}`}
+      className={`inline-flex items-center gap-1 rounded p-0.5 text-[#9CA3AF] transition-colors hover:text-[#374151] dark:text-[#6E7681] dark:hover:text-[#D1D5DB] ${className}`}
     >
       {copied ? (
-        <Check className="h-3.5 w-3.5 text-emerald-500" />
+        <Check className="h-3.5 w-3.5 text-[#198754] dark:text-[#56D39A]" />
       ) : (
         <Copy className="h-3.5 w-3.5" />
       )}
@@ -52,11 +52,7 @@ export const HashText: React.FC<{
   return (
     <span className={`inline-flex items-center gap-1 font-mono tabular-nums ${className}`}>
       {to ? (
-        <Link
-          to={to}
-          title={value}
-          className="text-brand-600 hover:text-brand-500 hover:underline dark:text-brand-400 dark:hover:text-brand-300"
-        >
+        <Link to={to} title={value} className="fs-link">
           {display}
         </Link>
       ) : (

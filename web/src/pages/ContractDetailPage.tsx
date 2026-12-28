@@ -1,21 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
-import {
-  CheckCircle2,
-  Code2,
-  Database,
-  Download,
-  Eye,
-  FileCode2,
-  Image as ImageIcon,
-  Layers,
-  Lock,
-  Play,
-  Send,
-  ShieldCheck,
-  Sparkles,
-  Users,
-} from "lucide-react";
+import { CheckCircle2, Download, Eye, ShieldCheck } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type {
   CodeInfoRpc,
@@ -83,7 +68,6 @@ export const ContractDetailPage: React.FC = () => {
   const [selectedSourceFile, setSelectedSourceFile] = useState<string>("");
   const [loading, setLoading] = useState(true);
 
-  // Shielded personal decryption state via Honeypot View Oracle
   const [shieldedHoldings, setShieldedHoldings] = useState<DecryptedContractActivityView | null>(
     null
   );
@@ -135,7 +119,6 @@ export const ContractDetailPage: React.FC = () => {
       if (nftR.status === "fulfilled") setNfts(nftR.value.items || []);
       if (logsR.status === "fulfilled") setLogs(logsR.value.logs || []);
 
-      // Live FRC-165 interface probe + totalSupply() / shieldedRoot() / noteCount()
       const detected = new Set<string>(loadedMeta?.interfaces || []);
       try {
         const supportsSel = fip4Selector("supportsInterface(bytes4)");
@@ -159,7 +142,6 @@ export const ContractDetailPage: React.FC = () => {
 
       if (active) setDetectedStandards(Array.from(detected));
 
-      // Query aggregate supply / shieldedRoot / noteCount best-effort
       const readSimple = async (sig: string, retType: string) => {
         const res = await fortscanApi.callContract(chainId, {
           to: addr,
@@ -207,7 +189,7 @@ export const ContractDetailPage: React.FC = () => {
       let session = viewSession;
       if (!session || Date.now() >= session.expiresAtMs) {
         session = await connectViewSession();
-        if (!session) throw new Error("Connect Honeypot View-Only Session to decrypt personal holdings.");
+        if (!session) throw new Error("Connect Honeypot View-Only Session to decrypt holdings.");
       }
       const std = (interfaces.find((i) =>
         ["FRC34", "FRC734", "FRC3455", "FRC2634", "FRC4634"].includes(i.toUpperCase())
@@ -251,206 +233,243 @@ export const ContractDetailPage: React.FC = () => {
   const isVerified = Boolean(sourceBundle?.verified || meta?.verified);
   const totalSupplyBig = totalSupply ? BigInt(totalSupply) : 0n;
 
-  const tabs: Array<{ id: ContractTabId; label: string; icon: React.ReactNode; badge?: string | number }> = [
-    { id: "txs", label: "Transactions", icon: <Layers className="h-3.5 w-3.5" />, badge: txs.length || undefined },
+  const tabs: Array<{ id: ContractTabId; label: string; check?: boolean; count?: number }> = [
+    { id: "txs", label: "Transactions", count: txs.length || undefined },
     {
       id: "holders",
-      label: shielded ? "Shielded Activity & Holdings" : isNft ? "Holders & NFTs" : "Holders / tag32",
-      icon: shielded ? <Lock className="h-3.5 w-3.5" /> : <Users className="h-3.5 w-3.5" />,
-      badge: !shielded && holders.length > 0 ? holders.length : undefined,
+      label: shielded ? "Shielded Holdings" : isNft ? "Holders & NFTs" : "Holders",
+      count: !shielded && holders.length > 0 ? holders.length : undefined,
     },
-    {
-      id: "code",
-      label: "Code & ABI",
-      icon: <Code2 className="h-3.5 w-3.5" />,
-      badge: isVerified ? "✓" : undefined,
-    },
-    { id: "storage", label: "Storage & FIP-115 Custody", icon: <Database className="h-3.5 w-3.5" /> },
-    { id: "read", label: "Read Contract", icon: <Play className="h-3.5 w-3.5" /> },
-    { id: "write", label: "Write Contract", icon: <Send className="h-3.5 w-3.5" /> },
+    { id: "code", label: "Contract", check: isVerified },
+    { id: "storage", label: "Storage & Custody" },
+    { id: "read", label: "Read Contract" },
+    { id: "write", label: "Write Contract" },
   ];
 
   return (
-    <div className="space-y-5">
-      {/* Contract Header Card */}
-      <div className="fs-card p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                {meta?.name || "Fortitude Smart Contract"}
-                {meta?.symbol ? (
-                  <span className="ml-2 font-mono text-sm font-semibold text-slate-500">
-                    ({meta.symbol})
-                  </span>
-                ) : null}
-              </h1>
-              {shielded ? (
-                <PrivacyBadge kind="shielded" />
-              ) : (
-                <PrivacyBadge kind="scoped" />
-              )}
-              {isVerified && <PrivacyBadge kind="verified" label="VERIFIED SOURCE" />}
-              {codeInfo?.proxy?.is_fip1967_proxy && <PrivacyBadge kind="proxy" />}
-            </div>
+    <div className="space-y-4">
+      {/* Classic Etherscan / Routescan Contract Address Header */}
+      <div className="border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+            Contract
+          </h1>
+          <HashText
+            value={addr}
+            full
+            className="text-[13.5px] text-[#4B5563] dark:text-[#C9D1D9]"
+          />
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {meta?.name && (
+            <span className="fs-pill-scoped font-semibold text-[#111827] dark:text-white">
+              {meta.name}
+              {meta.symbol ? ` (${meta.symbol})` : ""}
+            </span>
+          )}
+          <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
+          {isVerified && <PrivacyBadge kind="verified" label="Verified Source" />}
+          {codeInfo?.proxy?.is_fip1967_proxy && <PrivacyBadge kind="proxy" />}
+          {interfaces
+            .filter((i) => i !== "FRC165")
+            .map((i) => (
+              <StandardPill key={i} standard={i} />
+            ))}
+        </div>
+      </div>
 
-            <div className="mt-2 text-xs">
-              <HashText value={addr} full />
-            </div>
-            {meta?.description && (
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                {meta.description}
-              </p>
-            )}
+      {/* FIP-1967 Proxy Banner */}
+      {codeInfo?.proxy?.is_fip1967_proxy && codeInfo.proxy.implementation && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-4 py-2.5 text-[12.5px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#79B8FF]">
+          <strong>FIP-1967 Proxy</strong> ({codeInfo.proxy.frozen ? "Frozen" : "Upgradeable"}) —
+          Implementation:{" "}
+          <HashText
+            value={codeInfo.proxy.implementation.address}
+            to={`/contract/${codeInfo.proxy.implementation.address}`}
+          />
+        </div>
+      )}
+
+      {/* Etherscan / Routescan 2-Column Overview & More Info Cards */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="fs-card p-4">
+          <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+            Overview
           </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {interfaces
-              .filter((i) => i !== "FRC165")
-              .map((i) => (
-                <StandardPill key={i} standard={i} />
-              ))}
-            {!isVerified && (
-              <Link to={`/verify?address=${addr}`} className="fs-btn-secondary">
-                <ShieldCheck className="h-3.5 w-3.5" /> Verify Source
-              </Link>
-            )}
+          <div className="space-y-3 text-[13px]">
+            <div>
+              <div className="fs-label">Total Supply</div>
+              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111827] dark:text-white">
+                {totalSupply ? `${formatUnits(totalSupply, decimals, 4)} ${meta?.symbol ?? ""}` : "—"}
+              </div>
+            </div>
+            <div>
+              <div className="fs-label">FIP-115 Shielded Custody</div>
+              <div className="mt-0.5 font-mono font-medium tabular-nums text-[#111827] dark:text-white">
+                {custody ? `${formatUnits(custody.custody_balance, 18, 4)} FORT` : "0 FORT"}
+              </div>
+            </div>
+            <div>
+              <div className="fs-label">Bytecode Size (64 KiB Cap)</div>
+              <div className="mt-0.5 font-mono text-[12.5px] text-[#4B5563] dark:text-[#C9D1D9]">
+                {codeSize > 0
+                  ? `${codeSize.toLocaleString()} bytes (${(codeSize / 1024).toFixed(2)} KiB)`
+                  : loading
+                    ? "Loading…"
+                    : "—"}
+              </div>
+            </div>
           </div>
         </div>
 
-        {/* FIP-1967 Proxy Banner */}
-        {codeInfo?.proxy?.is_fip1967_proxy && codeInfo.proxy.implementation && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-indigo-500" />
-              <span>
-                <strong>FIP-1967 Upgradeable Proxy</strong> ({codeInfo.proxy.frozen ? "Frozen" : "Active"}) —
-                Implementation:
-              </span>
-              <HashText
-                value={codeInfo.proxy.implementation.address}
-                to={`/contract/${codeInfo.proxy.implementation.address}`}
-              />
-            </div>
+        <div className="fs-card p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-[13px] font-semibold text-[#111827] dark:text-white">
+              More Info
+            </span>
+            {!isVerified && (
+              <Link to={`/verify?address=${addr}`} className="fs-link text-[12px] font-medium">
+                Verify Source →
+              </Link>
+            )}
           </div>
-        )}
-
-        {/* Quick Telemetry Grid */}
-        <div className="grid grid-cols-2 gap-3 pt-1 sm:grid-cols-4 text-xs">
-          <div className="rounded-lg border border-slate-100 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/40">
-            <div className="fs-label">Total Supply</div>
-            <div className="mt-1 font-mono font-bold text-slate-900 dark:text-white">
-              {totalSupply ? `${formatUnits(totalSupply, decimals, 4)} ${meta?.symbol ?? ""}` : "—"}
+          <div className="space-y-3 text-[13px]">
+            <div>
+              <div className="fs-label">Deploy Block & Storage Mode</div>
+              <div className="mt-0.5 flex items-center gap-2 font-mono text-[12.5px]">
+                {meta?.deploy_height ? (
+                  <Link to={`/block/${meta.deploy_height}`} className="fs-link">
+                    Block #{meta.deploy_height.toLocaleString()}
+                  </Link>
+                ) : (
+                  <span className="text-[#6C757D]">Live</span>
+                )}
+                <span className="text-[#9CA3AF]">·</span>
+                <span className="text-[#4B5563] dark:text-[#C9D1D9]">
+                  --storage {codeInfo?.storage_mode || sourceBundle?.storage_target || "slots"}
+                </span>
+              </div>
             </div>
-          </div>
-          <div className="rounded-lg border border-slate-100 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/40">
-            <div className="fs-label">FIP-115 Custody</div>
-            <div className="mt-1 font-mono font-bold text-slate-900 dark:text-white">
-              {custody ? `${formatUnits(custody.custody_balance, 18, 4)} FORT` : "0 FORT"}
+            <div>
+              <div className="fs-label">Code SHA-256</div>
+              <div className="mt-0.5 text-[12.5px]">
+                {codeHash ? (
+                  <HashText value={`0x${codeHash.replace(/^0x/i, "")}`} start={14} end={10} />
+                ) : (
+                  <span className="text-[#6C757D]">—</span>
+                )}
+              </div>
             </div>
-          </div>
-          <div className="rounded-lg border border-slate-100 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/40">
-            <div className="fs-label">Bytecode Size (64 KiB Cap)</div>
-            <div className="mt-1 font-mono font-bold text-slate-900 dark:text-white">
-              {codeSize > 0 ? `${(codeSize / 1024).toFixed(2)} KiB` : loading ? "…" : "—"}
-            </div>
-          </div>
-          <div className="rounded-lg border border-slate-100 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/40">
-            <div className="fs-label">Storage / Deploy</div>
-            <div className="mt-1 font-mono font-bold text-slate-900 dark:text-white">
-              {codeInfo?.storage_mode || sourceBundle?.storage_target || "slots"} ·{" "}
-              {meta?.deploy_height ? `#${meta.deploy_height.toLocaleString()}` : "Live"}
-            </div>
+            {meta?.description && (
+              <div>
+                <div className="fs-label">Description</div>
+                <div className="mt-0.5 text-[12.5px] text-[#4B5563] dark:text-[#9CA3AF]">
+                  {meta.description}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* 6 Flagship Tabs */}
-      <div className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => selectTab(t.id)}
-            className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2.5 text-xs font-semibold transition ${
-              tab === t.id
-                ? "border-brand-600 text-brand-600 dark:border-brand-400 dark:text-brand-400"
-                : "border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-            }`}
-          >
-            {t.icon}
-            {t.label}
-            {t.badge !== undefined && (
-              <span className="rounded-full bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                {t.badge}
-              </span>
-            )}
-          </button>
-        ))}
+      {/* Routescan / Etherscan Pill Tab Strip */}
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        {tabs.map((t) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => selectTab(t.id)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
+                active
+                  ? "bg-[#0784C3] text-white dark:bg-[#0969DA]"
+                  : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6] dark:border-[#242830] dark:bg-[#13151A] dark:text-[#C9D1D9] dark:hover:bg-[#1C2029]"
+              }`}
+            >
+              <span>{t.label}</span>
+              {t.check && (
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 ${active ? "text-white" : "text-[#198754] dark:text-[#56D39A]"}`}
+                />
+              )}
+              {t.count !== undefined && (
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] ${
+                    active
+                      ? "bg-white/20 text-white"
+                      : "bg-[#F3F4F6] text-[#6C757D] dark:bg-[#1F242E] dark:text-[#8B949E]"
+                  }`}
+                >
+                  {t.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* TAB 1: Transactions */}
       {tab === "txs" && (
         <div className="fs-card overflow-hidden">
           <div className="fs-card-header">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Contract Transactions · fortscan_{chainId}_contract_txs
+            <span className="text-[13px] font-medium text-[#4B5563] dark:text-[#9CA3AF]">
+              Latest Contract Transactions
+            </span>
+            <span className="font-mono text-[11px] text-[#8B949E]">
+              fortscan_{chainId}_contract_txs
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+            <table className="fs-table">
+              <thead>
                 <tr>
-                  <th className="px-4 py-3">Tx Hash</th>
-                  <th className="px-4 py-3">Method (FIP-4)</th>
-                  <th className="px-4 py-3">Caller tag32</th>
-                  <th className="px-4 py-3">Age</th>
-                  <th className="px-4 py-3">Fuel</th>
-                  <th className="px-4 py-3">Status</th>
+                  <th>Txn Hash</th>
+                  <th>Method</th>
+                  <th>Caller tag32</th>
+                  <th>Age</th>
+                  <th>Fuel</th>
+                  <th>Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              <tbody>
                 {txs.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
-                      {loading
-                        ? "Querying contract transaction history..."
-                        : "No indexed calls recorded yet for this contract."}
+                    <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                      {loading ? "Loading contract transactions…" : "No indexed contract calls yet."}
                     </td>
                   </tr>
                 ) : (
                   txs.map((t) => {
                     const selName = lookupSelectorName(t.selector);
                     return (
-                      <tr key={t.tx_order + t.tx_hash} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                        <td className="px-4 py-3">
+                      <tr key={t.tx_order + t.tx_hash}>
+                        <td>
                           <HashText value={`0x${t.tx_hash}`} to={`/tx/${t.tx_hash}`} />
                         </td>
-                        <td className="px-4 py-3">
+                        <td>
                           <span className="fs-pill-scoped font-mono">
                             {selName ? selName.split("(")[0] : t.selector || t.kind}
                           </span>
                         </td>
-                        <td className="px-4 py-3">
+                        <td>
                           {t.caller_tag ? (
                             <HashText value={`0x${t.caller_tag}`} to={`/tag/${t.caller_tag}`} />
                           ) : (
-                            <span className="text-slate-400">—</span>
+                            <span className="text-[#9CA3AF]">—</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-slate-500 dark:text-slate-400">
+                        <td className="whitespace-nowrap text-[#6C757D] dark:text-[#8B949E]">
                           {formatRelativeTime(t.timestamp_ms)}
                         </td>
-                        <td className="px-4 py-3 font-mono tabular-nums">
-                          {t.fuel.toLocaleString()}
-                        </td>
-                        <td className="px-4 py-3">
+                        <td className="font-mono tabular-nums">{t.fuel.toLocaleString()}</td>
+                        <td>
                           {t.success ? (
-                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                            <span className="text-[12px] font-medium text-[#198754] dark:text-[#56D39A]">
                               Success
                             </span>
                           ) : (
-                            <span className="font-semibold text-rose-600 dark:text-rose-400">
+                            <span className="text-[12px] font-medium text-[#DC2626] dark:text-[#F87171]">
                               Failed
                             </span>
                           )}
@@ -465,25 +484,25 @@ export const ContractDetailPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 2: Holders / tag32 & NFTs OR Shielded ZK-STARK Personal Decryption */}
+      {/* TAB 2: Holders / tag32 & NFTs OR Shielded ZK-STARK Holdings */}
       {tab === "holders" &&
         (shielded ? (
-          <div className="space-y-4 text-xs">
-            {/* CRITICAL SPEC INVARIANT: Never fake a public holder leaderboard for shielded tokens! */}
-            <div className="fs-card border-emerald-200/80 p-5 dark:border-emerald-500/30">
+          <div className="space-y-4">
+            <div className="fs-card p-5">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="max-w-2xl">
-                  <PrivacyBadge kind="shielded" label="ZERO-KNOWLEDGE SHIELDED STANDARD" />
-                  <h3 className="mt-2 text-sm font-bold text-slate-900 dark:text-white">
-                    Private Balances Are Cryptographically Hidden (No Public Holder Leaderboard)
-                  </h3>
-                  <p className="mt-1 leading-relaxed text-slate-600 dark:text-slate-300">
-                    This contract implements a FIP-114 Level 2 shielded standard (
-                    <code>{interfaces.filter((i) => i !== "FRC165").join(", ")}</code>). Individual
-                    balances, owners, and token IDs are encrypted inside ML-KEM-768 notes and proven
-                    with <code>Fip114L2Air</code> ZK-STARKs. Connect Honeypot to decrypt{" "}
-                    <strong>only your own holdings</strong> locally inside Honeypot's isolated
-                    origin.
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[14px] font-semibold text-[#111827] dark:text-white">
+                      Shielded Token Balances (No Public Holder Leaderboard)
+                    </h3>
+                    <PrivacyBadge kind="shielded" />
+                  </div>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">
+                    This contract implements{" "}
+                    <code className="font-mono">{interfaces.filter((i) => i !== "FRC165").join(", ")}</code>{" "}
+                    (FIP-114 Level 2). Balances and ownership notes are encrypted with ML-KEM-768 and
+                    verified via ZK-STARKs. Use Honeypot to decrypt only your own holdings inside its
+                    isolated origin.
                   </p>
                 </div>
 
@@ -493,24 +512,24 @@ export const ContractDetailPage: React.FC = () => {
                   onClick={() => void onViewMyShieldedHoldings()}
                   className="fs-btn-primary shrink-0"
                 >
-                  <Eye className="h-4 w-4" />
-                  {decryptingHoldings ? "Decrypting in Honeypot..." : "View My Shielded Holdings"}
+                  <Eye className="h-3.5 w-3.5" />
+                  {decryptingHoldings ? "Decrypting..." : "View My Shielded Holdings"}
                 </button>
               </div>
 
               {holdingsErr && (
-                <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+                <div className="mt-3 rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
                   {holdingsErr}
                 </div>
               )}
 
               {shieldedHoldings && (
-                <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-                  <div className="font-bold text-emerald-800 dark:text-emerald-200">
-                    Your Local Decrypted Holdings (Matched {shieldedHoldings.matchedNotesCount} notes)
+                <div className="mt-4 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-4 dark:border-[#1E3A2F] dark:bg-[#10241C]">
+                  <div className="text-[12.5px] font-semibold text-[#0F5132] dark:text-[#56D39A]">
+                    Decrypted Local Holdings ({shieldedHoldings.matchedNotesCount} matched notes)
                   </div>
                   {shieldedHoldings.totalBalanceBaseUnits && (
-                    <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white">
+                    <div className="mt-1 font-mono text-[18px] font-semibold text-[#111827] dark:text-white">
                       {formatUnits(shieldedHoldings.totalBalanceBaseUnits, decimals, 6)}{" "}
                       {meta?.symbol ?? ""}
                     </div>
@@ -528,43 +547,45 @@ export const ContractDetailPage: React.FC = () => {
               )}
             </div>
 
-            {/* Aggregate Public Shielded Pool Metrics */}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="fs-card p-4">
                 <div className="fs-label">Aggregate Supply</div>
-                <div className="mt-1 font-mono text-base font-bold">
-                  {totalSupply ? `${formatUnits(totalSupply, decimals, 4)} ${meta?.symbol ?? ""}` : "Shielded"}
+                <div className="mt-1 font-mono text-[15px] font-semibold">
+                  {totalSupply
+                    ? `${formatUnits(totalSupply, decimals, 4)} ${meta?.symbol ?? ""}`
+                    : "Shielded"}
                 </div>
               </div>
               <div className="fs-card p-4">
-                <div className="fs-label">Shielded Map Merkle Root</div>
-                <div className="mt-1">
-                  {shieldedRoot ? <HashText value={shieldedRoot} /> : <span className="text-slate-400">—</span>}
+                <div className="fs-label">Shielded Map Root</div>
+                <div className="mt-1 text-[12.5px]">
+                  {shieldedRoot ? <HashText value={shieldedRoot} /> : <span className="text-[#9CA3AF]">—</span>}
                 </div>
               </div>
               <div className="fs-card p-4">
                 <div className="fs-label">Shielded Note Leaves</div>
-                <div className="mt-1 font-mono text-base font-bold">{noteCount ?? logs.length}</div>
+                <div className="mt-1 font-mono text-[15px] font-semibold">
+                  {noteCount ?? logs.length}
+                </div>
               </div>
             </div>
 
-            {/* Commitment / Nullifier / Note-Tag Activity Stream */}
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                <span className="text-[13px] font-medium text-[#4B5563] dark:text-[#9CA3AF]">
                   Shielded Note-Tag & Commitment Event Stream ({logs.length})
                 </span>
               </div>
               {logs.length === 0 ? (
-                <div className="px-5 py-8 text-center text-slate-500">
+                <div className="px-4 py-10 text-center text-[13px] text-[#6C757D] dark:text-[#8B949E]">
                   No recent shielded contract events in the active log window.
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
                   {logs.map((l) => (
                     <div
                       key={`${l.tx_hash}-${l.log_index}`}
-                      className="flex flex-wrap items-center justify-between gap-2 px-5 py-3"
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12.5px]"
                     >
                       <div className="flex items-center gap-2">
                         <span className="fs-pill-shielded font-mono">
@@ -572,7 +593,7 @@ export const ContractDetailPage: React.FC = () => {
                         </span>
                         <HashText value={`0x${l.tx_hash}`} to={`/tx/${l.tx_hash}`} />
                       </div>
-                      <span className="font-mono text-[11px] text-slate-400">
+                      <span className="font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
                         Block #{l.block_height.toLocaleString()} · {l.data_hex.length / 2}B
                       </span>
                     </div>
@@ -582,32 +603,33 @@ export const ContractDetailPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="space-y-5">
-            {/* Public-Holder Ranked Table */}
+          <div className="space-y-4">
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Ranked Public Holders (Contract-Scoped tag32) · fortscan_{chainId}_token_holders
+                <span className="text-[13px] font-medium text-[#4B5563] dark:text-[#9CA3AF]">
+                  Token Holders (Contract-Scoped tag32)
                 </span>
-                <PrivacyBadge kind="scoped" />
+                <span className="font-mono text-[11px] text-[#8B949E]">
+                  fortscan_{chainId}_token_holders
+                </span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+                <table className="fs-table">
+                  <thead>
                     <tr>
-                      <th className="px-4 py-3">Rank</th>
-                      <th className="px-4 py-3">Holder (tag32 / fort1)</th>
-                      <th className="px-4 py-3">Balance / Count</th>
-                      <th className="px-4 py-3">% Share</th>
-                      <th className="px-4 py-3">Last Active Block</th>
+                      <th>Rank</th>
+                      <th>Holder (tag32 / fort1)</th>
+                      <th>Quantity</th>
+                      <th>Percentage</th>
+                      <th>Last Active</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  <tbody>
                     {holders.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
+                        <td colSpan={5} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
                           {publicHolder
-                            ? "No indexed token holders yet — index-worker updates holders live on every Transfer/Mint/Burn."
+                            ? "No indexed token holders yet — index-worker updates holders on Transfer/Mint/Burn."
                             : "This contract does not expose a public holder standard."}
                         </td>
                       </tr>
@@ -622,33 +644,30 @@ export const ContractDetailPage: React.FC = () => {
                           ? `/contract/${h.holder_tag32}`
                           : `/tag/${h.holder_tag32.replace(/^0x/i, "")}`;
                         return (
-                          <tr key={h.holder_tag32} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                            <td className="px-4 py-3 font-mono text-slate-400">#{idx + 1}</td>
-                            <td className="px-4 py-3">
+                          <tr key={h.holder_tag32}>
+                            <td className="font-mono text-[#6C757D]">{idx + 1}</td>
+                            <td>
                               <HashText value={h.holder_tag32} to={tagRoute} start={12} end={6} />
                             </td>
-                            <td className="px-4 py-3 font-mono font-bold tabular-nums">
+                            <td className="font-mono font-medium tabular-nums">
                               {formatUnits(bal, isNft ? 0 : decimals, isNft ? 0 : 4)}{" "}
                               {meta?.symbol ?? ""}
                             </td>
-                            <td className="px-4 py-3">
+                            <td>
                               <div className="flex items-center gap-2">
-                                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#242830]">
                                   <div
-                                    className="h-full bg-brand-600"
+                                    className="h-full bg-[#0784C3] dark:bg-[#58A6FF]"
                                     style={{ width: `${Math.min(100, pct)}%` }}
                                   />
                                 </div>
-                                <span className="font-mono text-[11px] tabular-nums">
+                                <span className="font-mono text-[12px] tabular-nums">
                                   {pct.toFixed(2)}%
                                 </span>
                               </div>
                             </td>
-                            <td className="px-4 py-3 font-mono tabular-nums">
-                              <Link
-                                to={`/block/${h.last_height}`}
-                                className="text-brand-600 hover:underline dark:text-brand-400"
-                              >
+                            <td className="font-mono tabular-nums">
+                              <Link to={`/block/${h.last_height}`} className="fs-link">
                                 #{h.last_height.toLocaleString()}
                               </Link>
                             </td>
@@ -661,15 +680,13 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
 
-            {/* NFT Inventory Grid for FRC-721 / FRC-1155 */}
             {isNft && (
-              <div className="fs-card p-5">
-                <div className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500">
-                  <ImageIcon className="h-4 w-4 text-brand-500" />
-                  NFT Inventory Grid ({nfts.length}) · fortscan_{chainId}_nft_items
+              <div className="fs-card p-4">
+                <div className="mb-3 text-[13px] font-semibold text-[#111827] dark:text-white">
+                  NFT Inventory ({nfts.length})
                 </div>
                 {nfts.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-slate-500">
+                  <div className="py-6 text-center text-[13px] text-[#6C757D]">
                     No minted NFT items indexed yet.
                   </div>
                 ) : (
@@ -677,15 +694,15 @@ export const ContractDetailPage: React.FC = () => {
                     {nfts.map((item) => (
                       <div
                         key={item.token_id_hex}
-                        className="rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-800"
+                        className="rounded-lg border border-[#E5E7EB] p-3 text-[12px] dark:border-[#242830]"
                       >
-                        <div className="flex aspect-square items-center justify-center rounded-lg bg-slate-100 font-mono text-xs text-slate-400 dark:bg-slate-900">
+                        <div className="flex aspect-square items-center justify-center rounded bg-[#F3F4F6] font-mono text-[#6C757D] dark:bg-[#1B1F27]">
                           #{item.token_id_hex.slice(-8)}
                         </div>
-                        <div className="mt-2 font-mono font-bold text-slate-900 dark:text-white">
-                          ID 0x{item.token_id_hex.slice(0, 8)}…
+                        <div className="mt-2 font-mono font-semibold text-[#111827] dark:text-white">
+                          0x{item.token_id_hex.slice(0, 8)}…
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
+                        <div className="mt-0.5 text-[11px] text-[#6C757D]">
                           Owner:{" "}
                           <HashText
                             value={item.owner_tag32}
@@ -704,34 +721,32 @@ export const ContractDetailPage: React.FC = () => {
           </div>
         ))}
 
-      {/* TAB 3: Code & Verified Source */}
+      {/* TAB 3: Contract Code & Verified Source */}
       {tab === "code" && (
-        <div className="space-y-4 text-xs">
-          <div className="fs-card p-5 space-y-4">
+        <div className="space-y-4">
+          <div className="fs-card p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                {isVerified ? (
-                  <CheckCircle2 className="h-5 w-5 text-emerald-500" />
-                ) : (
-                  <FileCode2 className="h-5 w-5 text-slate-400" />
+                {isVerified && (
+                  <CheckCircle2 className="h-4 w-4 text-[#198754] dark:text-[#56D39A]" />
                 )}
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  <div className="text-[13.5px] font-semibold text-[#111827] dark:text-white">
                     {isVerified
-                      ? "Forlica Source Deterministically Verified (code_sha256 Match)"
-                      : "Contract Bytecode (Unverified Source)"}
-                  </h3>
-                  <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                      ? "Contract Source Code Verified (Exact Match)"
+                      : "Contract Bytecode (Source Not Verified)"}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
                     {sourceBundle
-                      ? `forc ${sourceBundle.forc_version} · --storage ${sourceBundle.storage_target} · Verified ${sourceBundle.verified_at}`
-                      : `Storage Mode: ${codeInfo?.storage_mode ?? "unknown"}`}
+                      ? `Compiler: forc ${sourceBundle.forc_version} · Target: --storage ${sourceBundle.storage_target}`
+                      : `Storage Mode: ${codeInfo?.storage_mode ?? "slots"}`}
                   </div>
                 </div>
               </div>
               <div className="flex items-center gap-2">
                 <button type="button" onClick={downloadAbi} className="fs-btn-secondary">
                   <Download className="h-3.5 w-3.5" />
-                  Download FIP-4 ABI JSON
+                  Export FIP-4 ABI
                 </button>
                 <Link to={`/verify?address=${addr}`} className="fs-btn-primary">
                   <ShieldCheck className="h-3.5 w-3.5" />
@@ -740,41 +755,46 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-lg border border-slate-200/80 p-3 dark:border-slate-800">
+            <div className="grid grid-cols-1 gap-3 border-t border-[#ECEEF1] pt-3 sm:grid-cols-2 dark:border-[#20242C]">
+              <div>
                 <div className="fs-label">On-Chain Code SHA-256</div>
-                <div className="mt-1">
+                <div className="mt-1 text-[12.5px]">
                   {codeHash ? <HashText value={`0x${codeHash.replace(/^0x/i, "")}`} full /> : "—"}
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-200/80 p-3 dark:border-slate-800">
+              <div>
                 <div className="flex items-center justify-between">
-                  <span className="fs-label">Bytecode Cap ({codeSize.toLocaleString()} / 65,536 B)</span>
-                  <span className="font-mono text-[11px]">{codeSizePct.toFixed(1)}%</span>
+                  <span className="fs-label">
+                    Wasm Component Cap ({codeSize.toLocaleString()} / 65,536 B)
+                  </span>
+                  <span className="font-mono text-[11.5px] text-[#6C757D]">
+                    {codeSizePct.toFixed(1)}%
+                  </span>
                 </div>
-                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                  <div className="h-full bg-brand-600" style={{ width: `${codeSizePct}%` }} />
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#242830]">
+                  <div
+                    className="h-full bg-[#0784C3] dark:bg-[#58A6FF]"
+                    style={{ width: `${codeSizePct}%` }}
+                  />
                 </div>
               </div>
             </div>
 
             {sourceBundle?.init_args_hex && (
-              <div className="rounded-lg border border-slate-200/80 p-3 dark:border-slate-800">
-                <div className="fs-label">Constructor init (0x00000000) Args</div>
-                <div className="mt-1 font-mono text-[11px] break-all">
+              <div className="border-t border-[#ECEEF1] pt-3 dark:border-[#20242C]">
+                <div className="fs-label">Constructor init (0x00000000) Arguments</div>
+                <div className="mt-1 break-all font-mono text-[12px] text-[#374151] dark:text-[#C9D1D9]">
                   {sourceBundle.init_args_hex}
                 </div>
               </div>
             )}
 
             {sourceBundle?.l2_circuits && sourceBundle.l2_circuits.length > 0 && (
-              <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-                <div className="fs-label text-emerald-700 dark:text-emerald-300">
-                  FIP-114 Level 2 FTL2DS01 Circuit Verifier IDs
-                </div>
-                <div className="mt-2 space-y-1">
+              <div className="border-t border-[#ECEEF1] pt-3 dark:border-[#20242C]">
+                <div className="fs-label">FIP-114 Level 2 Circuit Verifier IDs</div>
+                <div className="mt-1.5 space-y-1">
                   {sourceBundle.l2_circuits.map((c) => (
-                    <div key={c.verifier_id} className="flex justify-between font-mono text-[11px]">
+                    <div key={c.verifier_id} className="flex justify-between font-mono text-[12px]">
                       <span>{c.name}</span>
                       <HashText value={c.verifier_id} />
                     </div>
@@ -784,40 +804,42 @@ export const ContractDetailPage: React.FC = () => {
             )}
           </div>
 
-          {/* Multi-file Forlica Source Viewer */}
           {sourceBundle?.files && Object.keys(sourceBundle.files).length > 0 && (
             <div className="fs-card overflow-hidden">
-              <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/60">
-                {Object.keys(sourceBundle.files).map((fname) => (
-                  <button
-                    key={fname}
-                    type="button"
-                    onClick={() => setSelectedSourceFile(fname)}
-                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold ${
-                      (selectedSourceFile || Object.keys(sourceBundle.files!)[0]) === fname
-                        ? "bg-brand-600 text-white"
-                        : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                    }`}
-                  >
-                    {fname}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-1 border-b border-[#E5E7EB] bg-[#F8F9FA] px-3 py-2 dark:border-[#23272F] dark:bg-[#171A21]">
+                {Object.keys(sourceBundle.files).map((fname) => {
+                  const activeFile =
+                    (selectedSourceFile || Object.keys(sourceBundle.files!)[0]) === fname;
+                  return (
+                    <button
+                      key={fname}
+                      type="button"
+                      onClick={() => setSelectedSourceFile(fname)}
+                      className={`rounded px-2.5 py-1 font-mono text-[11.5px] font-medium ${
+                        activeFile
+                          ? "bg-[#111827] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                          : "text-[#4B5563] hover:bg-[#E5E7EB]/60 dark:text-[#9CA3AF] dark:hover:bg-[#232833]"
+                      }`}
+                    >
+                      {fname}
+                    </button>
+                  );
+                })}
               </div>
-              <pre className="max-h-[520px] overflow-auto bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-slate-100">
+              <pre className="max-h-[540px] overflow-auto bg-[#0F1117] p-4 font-mono text-[12px] leading-relaxed text-[#E6EDF3]">
                 {sourceBundle.files[selectedSourceFile || Object.keys(sourceBundle.files)[0]]}
               </pre>
             </div>
           )}
 
-          {/* Bytecode / Component Inspector */}
           {codeInfo?.bytecode_hex && (
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
-                <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
-                  Deployed WebAssembly Component Bytecode (wasm32-wasip2 · {codeInfo.code_size.toLocaleString()} bytes)
+                <span className="text-[13px] font-semibold text-[#111827] dark:text-white">
+                  Deployed Bytecode (wasm32-wasip2 · {codeInfo.code_size.toLocaleString()} bytes)
                 </span>
               </div>
-              <pre className="max-h-60 overflow-auto bg-slate-950 p-4 font-mono text-[10px] text-slate-300 break-all whitespace-pre-wrap">
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all bg-[#0F1117] p-4 font-mono text-[11px] text-[#C9D1D9]">
                 0x{codeInfo.bytecode_hex.slice(0, 4096)}
                 {codeInfo.bytecode_hex.length > 4096 ? "\n... (truncated preview)" : ""}
               </pre>

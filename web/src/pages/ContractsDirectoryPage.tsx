@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { CheckCircle2, FileCode2, Search, ShieldCheck } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { CheckCircle2, Search } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type { ContractRecord } from "../api/types";
 import { useApp } from "../context/AppContext";
@@ -9,27 +9,34 @@ import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
 import { isShieldedContract } from "../codec/standards";
 
 const CATEGORIES = [
-  { id: "ALL", label: "All Contracts" },
+  { id: "ALL", label: "All" },
   { id: "FRC20", label: "FRC-20" },
   { id: "FRC721", label: "FRC-721" },
   { id: "FRC1155", label: "FRC-1155" },
   { id: "FRC4626", label: "FRC-4626" },
-  { id: "FRC34", label: "FRC-34 (Shielded)" },
-  { id: "FRC734", label: "FRC-734 (Private NFT)" },
+  { id: "FRC34", label: "FRC-34" },
+  { id: "FRC734", label: "FRC-734" },
   { id: "FRC3455", label: "FRC-3455" },
   { id: "FRC2634", label: "FRC-2634" },
   { id: "FRC4634", label: "FRC-4634" },
-  { id: "FRC134", label: "FRC-134 Settlement" },
-  { id: "FRC135", label: "FRC-135 Alias" },
+  { id: "FRC134", label: "FRC-134" },
+  { id: "FRC135", label: "FRC-135" },
 ];
 
 export const ContractsDirectoryPage: React.FC = () => {
   const { chainId } = useApp();
-  const [category, setCategory] = useState("ALL");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialCat = searchParams.get("cat") || "ALL";
+  const [category, setCategory] = useState(initialCat);
   const [filterText, setFilterText] = useState("");
   const [items, setItems] = useState<ContractRecord[]>([]);
   const [source, setSource] = useState<"dynamodb" | "seed">("dynamodb");
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const qCat = searchParams.get("cat") || "ALL";
+    setCategory(qCat);
+  }, [searchParams]);
 
   useEffect(() => {
     let active = true;
@@ -56,155 +63,150 @@ export const ContractsDirectoryPage: React.FC = () => {
       .includes(q);
   });
 
+  const selectCategory = (id: string) => {
+    setCategory(id);
+    if (id === "ALL") setSearchParams({});
+    else setSearchParams({ cat: id });
+  };
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-xl font-bold text-slate-900 dark:text-white">
-            <FileCode2 className="h-5 w-5 text-brand-500" />
-            Contracts & Tokens Directory
-          </h1>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            FRC-165 indexed contracts across public-holder standards and FIP-114 Level 2 shielded ZK-STARK standards.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="fs-pill-muted font-mono text-[10px]">
-            Index: {source === "dynamodb" ? `fortscan_${chainId}_directory` : "Maranaia Fixtures"}
-          </span>
-          <Link to="/verify" className="fs-btn-primary">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            Verify Forlica Source
-          </Link>
-        </div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] pb-3.5 dark:border-[#20242C]">
+        <h1 className="text-[19px] font-semibold tracking-tight text-[#111827] dark:text-white">
+          Verified Contracts & Tokens
+        </h1>
+        <Link to="/verify" className="fs-btn-primary">
+          Verify & Publish Source
+        </Link>
       </div>
 
-      {/* Category Filter Bar + Search */}
-      <div className="fs-card p-4 space-y-3">
-        <div className="flex flex-wrap gap-1.5">
-          {CATEGORIES.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => setCategory(c.id)}
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                category === c.id
-                  ? "bg-brand-600 text-white"
-                  : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300"
-              }`}
-            >
-              {c.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="relative max-w-md">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter by token name, symbol, or fort1... address"
-            className="fs-input pl-8 text-xs"
-          />
-        </div>
-      </div>
-
-      {/* Directory Table */}
+      {/* Directory Card with inline filter bar (Routescan table layout) */}
       <div className="fs-card overflow-hidden">
+        <div className="space-y-3 border-b border-[#ECEEF1] p-4 dark:border-[#20242C]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-1">
+              {CATEGORIES.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => selectCategory(c.id)}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    category === c.id
+                      ? "bg-[#111827] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                      : "border border-[#E5E7EB] bg-white text-[#4B5563] hover:bg-[#F3F4F6] dark:border-[#282D37] dark:bg-[#171A21] dark:text-[#9CA3AF] dark:hover:bg-[#20242E]"
+                  }`}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#9CA3AF]" />
+              <input
+                type="text"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder="Filter by name, symbol, fort1..."
+                className="fs-input pl-8 text-[12px]"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+            <span>
+              Showing <strong className="font-mono text-[#111827] dark:text-white">{visible.length}</strong> indexed contracts
+            </span>
+            <span className="font-mono text-[11px]">
+              {source === "dynamodb" ? `fortscan_${chainId}_directory` : "Maranaia Registry"}
+            </span>
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+          <table className="fs-table">
+            <thead>
               <tr>
-                <th className="px-4 py-3">Contract / Token</th>
-                <th className="px-4 py-3">Address</th>
-                <th className="px-4 py-3">FRC-165 Standards</th>
-                <th className="px-4 py-3">Privacy Class</th>
-                <th className="px-4 py-3">Deploy Block</th>
-                <th className="px-4 py-3">Source</th>
+                <th>Contract / Token</th>
+                <th>Address</th>
+                <th>FRC-165 Standards</th>
+                <th>Privacy Model</th>
+                <th>Deploy Block</th>
+                <th>Source</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
-                    Querying fortscan_{chainId}_directory...
+                  <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                    Loading contracts directory…
                   </td>
                 </tr>
               ) : visible.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
-                    No indexed contracts match this filter yet.
+                  <td colSpan={6} className="py-10 text-center text-[#6C757D] dark:text-[#8B949E]">
+                    No contracts match this filter.
                   </td>
                 </tr>
               ) : (
                 visible.map((c) => {
                   const shielded = isShieldedContract(c.interfaces || []);
                   return (
-                    <tr key={c.address} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                      <td className="px-4 py-3">
+                    <tr key={c.address}>
+                      <td>
                         <Link
                           to={`/contract/${c.address}`}
-                          className="font-semibold text-slate-900 hover:text-brand-600 dark:text-white dark:hover:text-brand-400"
+                          className="font-medium text-[#111827] hover:text-[#0784C3] dark:text-white dark:hover:text-[#58A6FF]"
                         >
                           {c.name || "Unnamed Contract"}
                           {c.symbol ? (
-                            <span className="ml-1.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            <span className="ml-1.5 font-mono text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
                               ({c.symbol})
                             </span>
                           ) : null}
                         </Link>
                         {c.description && (
-                          <div className="mt-0.5 max-w-xs truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="mt-0.5 max-w-xs truncate text-[11.5px] text-[#6C757D] dark:text-[#8B949E]">
                             {c.description}
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td>
                         <HashText value={c.address} to={`/contract/${c.address}`} start={12} end={6} />
                       </td>
-                      <td className="px-4 py-3">
+                      <td>
                         <div className="flex flex-wrap gap-1">
                           {(c.interfaces || [])
                             .filter((i) => i !== "FRC165")
                             .map((i) => (
                               <StandardPill key={i} standard={i} />
                             ))}
-                          {(!c.interfaces || c.interfaces.filter((i) => i !== "FRC165").length === 0) && (
+                          {(!c.interfaces ||
+                            c.interfaces.filter((i) => i !== "FRC165").length === 0) && (
                             <span className="fs-pill-muted">Custom Wasm</span>
                           )}
                         </div>
                       </td>
-                      <td className="px-4 py-3">
-                        {shielded ? (
-                          <PrivacyBadge kind="shielded" />
-                        ) : (
-                          <PrivacyBadge kind="scoped" />
-                        )}
+                      <td>
+                        <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
                       </td>
-                      <td className="px-4 py-3 font-mono tabular-nums">
+                      <td className="font-mono tabular-nums">
                         {c.deploy_height > 0 ? (
-                          <Link
-                            to={`/block/${c.deploy_height}`}
-                            className="text-brand-600 hover:underline dark:text-brand-400"
-                          >
-                            #{c.deploy_height.toLocaleString()}
+                          <Link to={`/block/${c.deploy_height}`} className="fs-link">
+                            {c.deploy_height.toLocaleString()}
                           </Link>
                         ) : (
                           "—"
                         )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td>
                         {c.verified ? (
-                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
+                          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#198754] dark:text-[#56D39A]">
                             <CheckCircle2 className="h-3.5 w-3.5" /> Verified
                           </span>
                         ) : (
-                          <Link
-                            to={`/verify?address=${c.address}`}
-                            className="text-slate-400 hover:text-brand-500 hover:underline"
-                          >
-                            Verify →
+                          <Link to={`/verify?address=${c.address}`} className="fs-link text-[12px]">
+                            Verify
                           </Link>
                         )}
                       </td>

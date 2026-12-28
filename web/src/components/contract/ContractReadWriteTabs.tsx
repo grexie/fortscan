@@ -8,7 +8,6 @@ import {
   KeyRound,
   Play,
   Send,
-  ShieldCheck,
   Terminal,
 } from "lucide-react";
 import { fortscanApi } from "../../api/client";
@@ -101,40 +100,42 @@ const ReadMethodCard: React.FC<{
   };
 
   return (
-    <div className="fs-card overflow-hidden text-xs">
+    <div className="fs-card overflow-hidden text-[13px]">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/40"
+        className="flex w-full items-center justify-between gap-2 bg-[#F9FAFB] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
       >
         <div className="flex flex-wrap items-center gap-2">
           {open ? (
-            <ChevronDown className="h-4 w-4 text-slate-400" />
+            <ChevronDown className="h-4 w-4 text-[#6C757D]" />
           ) : (
-            <ChevronRight className="h-4 w-4 text-slate-400" />
+            <ChevronRight className="h-4 w-4 text-[#6C757D]" />
           )}
-          <span className="font-mono text-slate-400">{index + 1}.</span>
-          <span className="font-mono font-bold text-slate-900 dark:text-white">{method.name}</span>
-          <span className="font-mono text-[11px] text-slate-500">
+          <span className="font-mono text-[#6C757D]">{index + 1}.</span>
+          <span className="font-mono font-semibold text-[#111827] dark:text-white">
+            {method.name}
+          </span>
+          <span className="font-mono text-[12px] text-[#6C757D]">
             ({method.inputs.map((i) => `${i.type} ${i.name}`).join(", ")})
           </span>
         </div>
-        <span className="fs-pill-muted font-mono text-[10px]">{selHex}</span>
+        <span className="fs-pill-muted font-mono">{selHex}</span>
       </button>
 
       {open && (
         <form
           onSubmit={onQuery}
-          className="space-y-3 border-t border-slate-100 px-5 py-4 dark:border-slate-800/80"
+          className="space-y-3 border-t border-[#ECEEF1] px-4 py-4 dark:border-[#20242C]"
         >
           {method.description && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{method.description}</p>
+            <p className="text-[12px] text-[#6C757D] dark:text-[#8B949E]">{method.description}</p>
           )}
           {method.inputs.map((inp, i) => (
             <div key={inp.name + i}>
               <div className="mb-1 flex items-center justify-between">
-                <label className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                  {inp.name} <span className="text-slate-400">({inp.type})</span>
+                <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
+                  {inp.name} <span className="text-[#6C757D]">({inp.type})</span>
                 </label>
                 {inp.type === "uint256" && (
                   <button
@@ -147,7 +148,7 @@ const ReadMethodCard: React.FC<{
                         // ignore
                       }
                     }}
-                    className="text-[10px] font-semibold text-brand-600 hover:underline dark:text-brand-400"
+                    className="fs-link text-[11px] font-medium"
                   >
                     × 10^{decimals}
                   </button>
@@ -169,7 +170,7 @@ const ReadMethodCard: React.FC<{
                         ? "0x..."
                         : inp.type
                 }
-                className="fs-input font-mono text-xs"
+                className="fs-input font-mono"
               />
             </div>
           ))}
@@ -179,23 +180,23 @@ const ReadMethodCard: React.FC<{
               type="text"
               value={callerTag}
               onChange={(e) => setCallerTag(e.target.value)}
-              placeholder="Optional caller_tag_hex (default zero)"
-              className="fs-input font-mono text-[11px]"
+              placeholder="Optional caller_tag_hex"
+              className="fs-input font-mono text-[12px]"
             />
             <input
               type="number"
               min={1}
               value={height}
               onChange={(e) => setHeight(e.target.value)}
-              placeholder="Optional ?height=H (latest)"
-              className="fs-input font-mono text-[11px]"
+              placeholder="Optional ?height=H"
+              className="fs-input font-mono text-[12px]"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button type="submit" disabled={loading} className="fs-btn-primary">
               <Play className="h-3.5 w-3.5" />
-              {loading ? "Calling fort_call..." : "Query"}
+              {loading ? "Querying..." : "Query"}
             </button>
             <button
               type="button"
@@ -203,7 +204,7 @@ const ReadMethodCard: React.FC<{
               className="fs-btn-secondary"
             >
               <Terminal className="h-3.5 w-3.5" />
-              {copiedSnippet === "curl" ? "Copied curl!" : "Copy curl"}
+              {copiedSnippet === "curl" ? "Copied" : "Copy curl"}
             </button>
             <button
               type="button"
@@ -211,37 +212,33 @@ const ReadMethodCard: React.FC<{
               className="fs-btn-secondary"
             >
               <Copy className="h-3.5 w-3.5" />
-              {copiedSnippet === "jsonrpc" ? "Copied JSON-RPC!" : "Copy JSON-RPC"}
+              {copiedSnippet === "jsonrpc" ? "Copied" : "Copy JSON-RPC"}
             </button>
           </div>
 
           {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+            <div className="rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
               {error}
             </div>
           )}
 
           {rawHex !== null && (
-            <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/60 p-3 space-y-1.5 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+            <div className="space-y-1 rounded-md border border-[#D1E7DD] bg-[#F0F9F4] p-3 dark:border-[#1E3A2F] dark:bg-[#10241C]">
               {decoded.length > 0 ? (
                 decoded.map((d) => (
                   <div key={d.name} className="flex flex-wrap items-baseline gap-2">
-                    <span className="font-mono text-[11px] text-slate-500">
+                    <span className="font-mono text-[12px] text-[#6C757D]">
                       {d.name} ({d.type}):
                     </span>
-                    <span className="font-mono font-bold text-slate-900 dark:text-white break-all">
+                    <span className="break-all font-mono font-semibold text-[#111827] dark:text-white">
                       {d.formatted}
                     </span>
                   </div>
                 ))
               ) : (
-                <div className="font-mono text-slate-700 dark:text-slate-200">
-                  Raw: 0x{rawHex || "(empty)"}
-                </div>
+                <div className="font-mono">0x{rawHex || "(empty)"}</div>
               )}
-              <div className="font-mono text-[10px] text-slate-400">
-                output_hex: 0x{rawHex}
-              </div>
+              <div className="font-mono text-[11px] text-[#6C757D]">output_hex: 0x{rawHex}</div>
             </div>
           )}
         </form>
@@ -258,10 +255,10 @@ export const ContractReadTab: React.FC<{
 }> = ({ chainId, address, abi, decimals }) => {
   const viewMethods = abi.filter((m) => m.mutability === "view");
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5">
       {viewMethods.length === 0 ? (
-        <div className="fs-card p-8 text-center text-xs text-slate-500">
-          No read methods discovered in ABI. Verify Forlica source to unlock full custom ABI views.
+        <div className="fs-card p-8 text-center text-[13px] text-[#6C757D]">
+          No read methods discovered in ABI. Verify Forlica source to unlock custom views.
         </div>
       ) : (
         viewMethods.map((m, idx) => (
@@ -323,7 +320,6 @@ const WriteMethodCard: React.FC<{
         privateWitnessHint: hint,
       });
       setReceipt({ txHash: res.txHash, status: res.status });
-      // Poll live finality inline
       void (async () => {
         for (let attempt = 0; attempt < 20; attempt++) {
           await new Promise((r) => setTimeout(r, 2500));
@@ -346,40 +342,42 @@ const WriteMethodCard: React.FC<{
   };
 
   return (
-    <div className="fs-card overflow-hidden text-xs">
+    <div className="fs-card overflow-hidden text-[13px]">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/40"
+        className="flex w-full items-center justify-between gap-2 bg-[#F9FAFB] px-4 py-2.5 text-left transition-colors hover:bg-[#F3F4F6] dark:bg-[#171A21] dark:hover:bg-[#1C2029]"
       >
         <div className="flex flex-wrap items-center gap-2">
           {open ? (
-            <ChevronDown className="h-4 w-4 text-slate-400" />
+            <ChevronDown className="h-4 w-4 text-[#6C757D]" />
           ) : (
-            <ChevronRight className="h-4 w-4 text-slate-400" />
+            <ChevronRight className="h-4 w-4 text-[#6C757D]" />
           )}
-          <span className="font-mono text-slate-400">{index + 1}.</span>
-          <span className="font-mono font-bold text-slate-900 dark:text-white">{method.name}</span>
+          <span className="font-mono text-[#6C757D]">{index + 1}.</span>
+          <span className="font-mono font-semibold text-[#111827] dark:text-white">
+            {method.name}
+          </span>
           {method.mutability === "shielded" && (
             <span className="fs-pill-shielded">FIP-114 L2 Shielded</span>
           )}
         </div>
-        <span className="fs-pill-muted font-mono text-[10px]">{selHex}</span>
+        <span className="fs-pill-muted font-mono">{selHex}</span>
       </button>
 
       {open && (
         <form
           onSubmit={onSubmit}
-          className="space-y-3 border-t border-slate-100 px-5 py-4 dark:border-slate-800/80"
+          className="space-y-3 border-t border-[#ECEEF1] px-4 py-4 dark:border-[#20242C]"
         >
           {method.description && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{method.description}</p>
+            <p className="text-[12px] text-[#6C757D] dark:text-[#8B949E]">{method.description}</p>
           )}
           {publicInputs.map((inp, i) => (
             <div key={inp.name + i}>
               <div className="mb-1 flex items-center justify-between">
-                <label className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                  {inp.name} <span className="text-slate-400">({inp.type})</span>
+                <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
+                  {inp.name} <span className="text-[#6C757D]">({inp.type})</span>
                 </label>
                 {inp.type === "uint256" && (
                   <button
@@ -392,9 +390,9 @@ const WriteMethodCard: React.FC<{
                         // ignore
                       }
                     }}
-                    className="text-[10px] font-semibold text-brand-600 hover:underline dark:text-brand-400"
+                    className="fs-link text-[11px] font-medium"
                   >
-                    Scale × 10^{decimals}
+                    × 10^{decimals}
                   </button>
                 )}
               </div>
@@ -406,45 +404,40 @@ const WriteMethodCard: React.FC<{
                   setInputs((prev) => prev.map((v, idx) => (idx === i ? e.target.value : v)))
                 }
                 placeholder={inp.type}
-                className="fs-input font-mono text-xs"
+                className="fs-input font-mono"
               />
             </div>
           ))}
 
           <div>
-            <label className="fs-label mb-1 block">
-              Optional FIP-115 Shielded FORT Attachment (FORT)
-            </label>
+            <label className="fs-label mb-1 block">Optional FIP-115 FORT Attachment</label>
             <input
               type="text"
               value={attachedFort}
               onChange={(e) => setAttachedFort(e.target.value)}
               placeholder="0.0 (optional)"
-              className="fs-input font-mono text-xs"
+              className="fs-input font-mono"
             />
           </div>
 
           <button type="submit" disabled={submitting} className="fs-btn-primary">
             <Send className="h-3.5 w-3.5" />
-            {submitting ? "Awaiting Honeypot Signature & STARK Proof..." : "Write via Honeypot"}
+            {submitting ? "Awaiting Honeypot Signature..." : "Write"}
           </button>
 
           {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+            <div className="rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
               {error}
             </div>
           )}
 
           {receipt && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
-              <div className="flex items-center gap-2 font-semibold">
-                <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#D1E7DD] bg-[#F0F9F4] p-3 text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#56D39A]">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <CheckCircle2 className="h-4 w-4" />
                 Tx {receipt.status.toUpperCase()}
               </div>
-              <Link
-                to={`/tx/${receipt.txHash.replace(/^0x/i, "")}`}
-                className="font-mono underline"
-              >
+              <Link to={`/tx/${receipt.txHash.replace(/^0x/i, "")}`} className="font-mono underline">
                 {receipt.txHash}
               </Link>
             </div>
@@ -465,20 +458,16 @@ export const ContractWriteTab: React.FC<{
   const writeMethods = abi.filter((m) => m.mutability !== "view");
 
   return (
-    <div className="space-y-4">
-      <div className="fs-card flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
-          <div>
-            <div className="font-bold text-slate-900 dark:text-white">
-              Origin-Isolated Honeypot Write Bridge
-            </div>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <code>spend_sk</code> stays exclusively inside <strong>honeypot.grexie.com</strong>.
-              Honeypot dry-run simulates, displays fees for your explicit approval, proves
-              FTKOAL01/FTL2PF01 STARKs locally, and returns <code>txHash</code> for live BFT tracking.
-            </p>
+    <div className="space-y-3">
+      <div className="fs-card flex flex-wrap items-center justify-between gap-3 p-4 text-[12.5px]">
+        <div>
+          <div className="font-semibold text-[#111827] dark:text-white">
+            Honeypot Write Bridge (Origin-Isolated)
           </div>
+          <p className="mt-0.5 text-[12px] text-[#6C757D] dark:text-[#8B949E]">
+            <code>spend_sk</code> stays inside <strong>honeypot.grexie.com</strong>. Every write
+            simulates and prompts for explicit confirmation inside Honeypot before submitting.
+          </p>
         </div>
         {writeSession ? (
           <span className="fs-pill-shielded">Connected: {writeSession.walletLabel}</span>
@@ -487,17 +476,17 @@ export const ContractWriteTab: React.FC<{
             type="button"
             disabled={walletBusy}
             onClick={() => void connectWriteSession([address])}
-            className="fs-btn-primary"
+            className="fs-btn-secondary"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            Connect Honeypot Write Bridge
+            Connect to Honeypot
           </button>
         )}
       </div>
 
       {writeMethods.length === 0 ? (
-        <div className="fs-card p-8 text-center text-xs text-slate-500">
-          No state-mutating methods in ABI. Verify contract source to expose custom write entrypoints.
+        <div className="fs-card p-8 text-center text-[13px] text-[#6C757D]">
+          No state-mutating methods in ABI. Verify contract source to expose custom write methods.
         </div>
       ) : (
         writeMethods.map((m, idx) => (
