@@ -8,7 +8,7 @@ import { formatUnits } from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
 
 export const TxsPage: React.FC = () => {
-  const { latestTxs, loadingTip, refreshTip, decryptedCache } = useApp();
+  const { latestTxs, freshTxHashes, loadingTip, refreshTip, decryptedCache } = useApp();
   const [filter, setFilter] = useState<"all" | "transfer" | "contract" | "deploy">("all");
 
   const filtered = latestTxs.filter((tx) => {
@@ -86,7 +86,10 @@ export const TxsPage: React.FC = () => {
                   const selName = lookupSelectorName(tx.selectorHex);
                   const matched = decryptedCache[tx.tx_hash]?.find((n) => n.matched);
                   return (
-                    <tr key={tx.tx_hash}>
+                    <tr
+                      key={tx.tx_hash}
+                      className={freshTxHashes.has(tx.tx_hash) ? "fs-row-enter" : undefined}
+                    >
                       <td>
                         <HashText value={`0x${tx.tx_hash}`} to={`/tx/${tx.tx_hash}`} />
                       </td>

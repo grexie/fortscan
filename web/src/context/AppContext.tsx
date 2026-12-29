@@ -39,6 +39,8 @@ interface AppContextValue {
   mempool: MempoolInfo | null;
   latestBlocks: BlockRpc[];
   latestTxs: RecentTxSummary[];
+  freshBlockHeights: ReadonlySet<number>;
+  freshTxHashes: ReadonlySet<string>;
   rpcError: string | null;
   wsState: WsConnectionState;
   loadingTip: boolean;
@@ -193,6 +195,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [mempool, setMempool] = useState<MempoolInfo | null>(null);
   const [latestBlocks, setLatestBlocks] = useState<BlockRpc[]>([]);
   const [latestTxs, setLatestTxs] = useState<RecentTxSummary[]>([]);
+  const [freshBlockHeights, setFreshBlockHeights] = useState<Set<number>>(() => new Set());
+  const [freshTxHashes, setFreshTxHashes] = useState<Set<string>>(() => new Set());
   const [rpcError, setRpcError] = useState<string | null>(null);
   const [wsState, setWsState] = useState<WsConnectionState>("connecting");
   const [loadingTip, setLoadingTip] = useState(true);
@@ -229,6 +233,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [viewSession, nowMs]);
 
+  const markFreshBlock = useCallback((height: number) => {
+    setFreshBlockHeights((prev) => {
+      const next = new Set(prev);
+      next.add(height);
+      return next;
+    });
+    window.setTimeout(() => {
+      setFreshBlockHeights((prev) => {
+        if (!prev.has(height)) return prev;
+        const next = new Set(prev);
+        next.delete(height);
+        return next;
+      });
+    }, 1300);
+  }, []);
+
+  const markFreshTxs = useCallback((hashes: string[]) => {
+    if (hashes.length === 0) return;
+    setFreshTxHashes((prev) => {
+      const next = new Set(prev);
+      for (const h of hashes) next.add(h);
+      return next;
+    });
+    window.setTimeout(() => {
+      setFreshTxHashes((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const h of hashes) {
+          if (next.delete(h)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 1300);
+  }, []);
+
   const setChainId = useCallback((id: ChainId) => {
     setChainIdState(id);
     localStorage.setItem("fortscan_chain", String(id));
@@ -237,6 +276,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setMempool(null);
     setLatestBlocks([]);
     setLatestTxs([]);
+    setFreshBlockHeights(new Set());
+    setFreshTxHashes(new Set());
     setRpcError(null);
   }, []);
 
@@ -279,21 +320,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setLatestTxs((prev) => mergeRecentTxs(mapped, prev));
         };
         applyIndexed(txsRes.value.items);
-        // Progressively backfill older blocks if the recent stretch was mostly empty
-        if (!txsRes.value.complete && txsRes.value.items.length < 25) {
-          void (async () => {
-            let cur = txsRes.value;
-            for (let step = 0; step < 6 && !cur.complete && cur.items.length < 25; step++) {
-              try {
-                cur = await fortscanApi.getRecentTxs(chainId, 100);
-                if (Array.isArray(cur.items) && cur.items.length > 0) {
-                  applyIndexed(cur.items);
-                }
-              } catch {
-                break;
+        if (!txsRes.value.complete && txsRes.value.items.length < 15) {
+          void fortscanApi
+            .getRecentTxs(chainId, 100)
+            .then((next) => {
+              if (Array.isArray(next.items) && next.items.length > 0) {
+                applyIndexed(next.items);
               }
-            }
-          })();
+            })
+            .catch(() => {});
         }
       }
 
@@ -311,7 +346,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setRpcError(null);
         const tip = st.finalized_height || st.height;
         if (tip > 0) {
-          const from = Math.max(1, tip - 24);
+          const from = Math.max(1, tip - 14);
           try {
             const batch = await fortscanApi.getBlocks(chainId, from, tip);
             const fetched = batch.blocks || [];
@@ -469,6 +504,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
 
         setLatestBlocks((prev) => {
+          const isNew = prev.length > 0 && !prev.some((b) => b.header.height === h);
+          if (isNew) {
+            markFreshBlock(h);
+          }
           const byHeight = new Map<number, BlockRpc>();
           byHeight.set(h, blk);
           for (const b of prev) {
@@ -481,7 +520,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const blockTxs = extractRecentTxsFromBlocks([blk]);
         if (blockTxs.length > 0) {
-          setLatestTxs((prev) => mergeRecentTxs(blockTxs, prev));
+          setLatestTxs((prev) => {
+            const existingHashes = new Set(prev.map((t) => t.tx_hash));
+            const newlyArrived = blockTxs
+              .map((t) => t.tx_hash)
+              .filter((txh) => !existingHashes.has(txh));
+            if (prev.length > 0 && newlyArrived.length > 0) {
+              markFreshTxs(newlyArrived);
+            }
+            return mergeRecentTxs(blockTxs, prev);
+          });
         }
 
         // Refresh supply snapshot over the SAME WebSocket when txs execute or every ~30 blocks
@@ -630,6 +678,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mempool,
       latestBlocks,
       latestTxs,
+      freshBlockHeights,
+      freshTxHashes,
       rpcError,
       wsState,
       loadingTip,
@@ -658,6 +708,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mempool,
       latestBlocks,
       latestTxs,
+      freshBlockHeights,
+      freshTxHashes,
       rpcError,
       wsState,
       loadingTip,

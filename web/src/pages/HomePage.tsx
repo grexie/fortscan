@@ -110,6 +110,8 @@ export const HomePage: React.FC = () => {
     mempool,
     latestBlocks,
     latestTxs,
+    freshBlockHeights,
+    freshTxHashes,
     wsState,
     loadingTip,
     viewSession,
@@ -296,7 +298,9 @@ export const HomePage: React.FC = () => {
                   return (
                     <div
                       key={h}
-                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]"
+                      className={`grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]${
+                        freshBlockHeights.has(h) ? " fs-row-enter" : ""
+                      }`}
                     >
                       <div className="col-span-5 flex items-center gap-3 sm:col-span-4">
                         <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#71717A] sm:flex dark:bg-[#1E2129] dark:text-[#9CA3AF]">
@@ -376,7 +380,9 @@ export const HomePage: React.FC = () => {
                   return (
                     <div
                       key={tx.tx_hash}
-                      className="grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]"
+                      className={`grid grid-cols-12 items-center gap-2 px-4 py-3 text-[13px] transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#191C22]${
+                        freshTxHashes.has(tx.tx_hash) ? " fs-row-enter" : ""
+                      }`}
                     >
                       <div className="col-span-5 flex items-center gap-3 sm:col-span-4">
                         <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F7F7F5] text-[#71717A] sm:flex dark:bg-[#1E2129] dark:text-[#9CA3AF]">

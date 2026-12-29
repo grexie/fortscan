@@ -123,3 +123,54 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(113, 113, 122, 0.5);
 }
+
+@keyframes fsRowEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px);
+    background-color: rgba(78, 42, 158, 0.11);
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: rgba(78, 42, 158, 0.08);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: transparent;
+  }
+}
+
+@keyframes fsRowEnterDark {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px);
+    background-color: rgba(196, 181, 253, 0.16);
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: rgba(196, 181, 253, 0.1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: transparent;
+  }
+}
+
+.fs-row-enter {
+  animation: fsRowEnter 1.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark .fs-row-enter {
+  animation: fsRowEnterDark 1.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fs-row-enter,
+  .dark .fs-row-enter {
+    animation: none;
+  }
+}

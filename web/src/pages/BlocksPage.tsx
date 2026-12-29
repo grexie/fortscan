@@ -8,10 +8,10 @@ import { HashText } from "../components/CopyButton";
 import { RelativeTime } from "../components/RelativeTime";
 import { formatUnits } from "../codec/fip4";
 
-const PAGE_SIZE = 25;
+const PAGE_SIZE = 15;
 
 export const BlocksPage: React.FC = () => {
-  const { chainId, status, latestBlocks, wsState, refreshTip } = useApp();
+  const { chainId, status, latestBlocks, freshBlockHeights, wsState, refreshTip } = useApp();
   const [historicalBlocks, setHistoricalBlocks] = useState<BlockRpc[]>([]);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -148,7 +148,10 @@ export const BlocksPage: React.FC = () => {
                   const h = blk.header.height;
                   const txCount = blk.tx_count ?? blk.txs?.length ?? 0;
                   return (
-                    <tr key={h}>
+                    <tr
+                      key={h}
+                      className={page === 0 && freshBlockHeights.has(h) ? "fs-row-enter" : undefined}
+                    >
                       <td className="font-mono font-medium tabular-nums">
                         <Link to={`/block/${h}`} className="fs-link">
                           {h.toLocaleString()}
