@@ -199,46 +199,56 @@ export const ContractStorageTab: React.FC<{
       </div>
 
       {/* 2. Verified State Variables */}
-      {sourceBundle?.layout?.fields && sourceBundle.layout.fields.length > 0 && (
-        <div className="fs-card overflow-hidden">
-          <div className="fs-card-header">
-            <h3 className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
-              Verified State Layout (<code>{sourceBundle.layout.version}</code>)
-            </h3>
-          </div>
-          <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
-            {sourceBundle.layout.fields.map((f) => (
-              <div
-                key={f.name + f.slot}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
-              >
-                <div>
-                  <span className="font-mono font-semibold text-[#111113] dark:text-white">
-                    {f.name}
-                  </span>
-                  <span className="ml-2 font-mono text-[12px] text-[#71717A]">{f.type}</span>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono text-[12px] text-[#71717A]">slot {f.slot}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const padded = f.slot.startsWith("0x")
-                        ? f.slot.slice(2).padStart(64, "0")
-                        : BigInt(f.slot).toString(16).padStart(64, "0");
-                      setSlotKeyHex(padded);
-                      void readSlot(padded, false);
-                    }}
-                    className="fs-btn-secondary py-1 text-[11.5px]"
+      {(() => {
+        const layoutFields = sourceBundle?.layout?.fields ?? sourceBundle?.layout?.storage ?? [];
+        const layoutVersion =
+          sourceBundle?.layout?.version ?? sourceBundle?.layout?.format ?? "forlica-slots-v1";
+        if (layoutFields.length === 0) return null;
+        return (
+          <div className="fs-card overflow-hidden">
+            <div className="fs-card-header">
+              <h3 className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
+                Verified State Layout (<code>{layoutVersion}</code>)
+              </h3>
+            </div>
+            <div className="divide-y divide-[#F0F1F3] dark:divide-[#1E222A]">
+              {layoutFields.map((f) => {
+                const slotStr = String(f.slot ?? "0");
+                const typeStr = f.type || f.ty || "uint256";
+                return (
+                  <div
+                    key={f.name + slotStr}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
                   >
-                    Inspect
-                  </button>
-                </div>
-              </div>
-            ))}
+                    <div>
+                      <span className="font-mono font-semibold text-[#111113] dark:text-white">
+                        {f.name}
+                      </span>
+                      <span className="ml-2 font-mono text-[12px] text-[#71717A]">{typeStr}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono text-[12px] text-[#71717A]">slot {slotStr}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const padded = slotStr.startsWith("0x")
+                            ? slotStr.slice(2).padStart(64, "0")
+                            : BigInt(slotStr).toString(16).padStart(64, "0");
+                          setSlotKeyHex(padded);
+                          void readSlot(padded, false);
+                        }}
+                        className="fs-btn-secondary py-1 text-[11.5px]"
+                      >
+                        Inspect
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 3. Mapping Key Helper */}
       <div className="fs-card p-4 space-y-3.5">

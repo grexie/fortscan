@@ -34,6 +34,7 @@ import {
   isPublicHolderContract,
   isShieldedContract,
   lookupSelectorName,
+  normalizeVerifiedAbi,
 } from "../codec/standards";
 import { honeypotClient, type DecryptedContractActivityView } from "../wallet/client";
 
@@ -148,17 +149,38 @@ export const ContractDetailPage: React.FC = () => {
           to: addr,
           data_hex: bytesToHex(fip4Selector(sig), false),
         });
-        return decodeFip4Value(retType, hexToBytes(res.output_hex)).formatted;
+        const outBytes = hexToBytes(res.output_hex);
+        const effectiveType =
+          retType === "uint256" && outBytes.length === 16
+            ? "uint128"
+            : retType === "uint256" && outBytes.length === 8
+              ? "u64"
+              : retType;
+        return decodeFip4Value(effectiveType, outBytes).formatted;
       };
-      const [tsR, srR, ncR] = await Promise.allSettled([
+      const [tsR, srR, mrR, ncR, nlR] = await Promise.allSettled([
         readSimple("totalSupply()", "uint256"),
         readSimple("shieldedRoot()", "bytes32"),
+        readSimple("merkleRoot()", "bytes32"),
         readSimple("noteCount()", "u64"),
+        readSimple("nextLeafIndex()", "u64"),
       ]);
       if (!active) return;
-      if (tsR.status === "fulfilled") setTotalSupply(tsR.value);
-      if (srR.status === "fulfilled") setShieldedRoot(srR.value);
-      if (ncR.status === "fulfilled") setNoteCount(ncR.value);
+      setTotalSupply(tsR.status === "fulfilled" ? tsR.value : null);
+      setShieldedRoot(
+        srR.status === "fulfilled"
+          ? srR.value
+          : mrR.status === "fulfilled"
+            ? mrR.value
+            : null
+      );
+      setNoteCount(
+        ncR.status === "fulfilled"
+          ? ncR.value
+          : nlR.status === "fulfilled"
+            ? nlR.value
+            : null
+      );
 
       setLoading(false);
     };
@@ -178,8 +200,12 @@ export const ContractDetailPage: React.FC = () => {
   const isFrc134 = isFrc134Contract(interfaces);
   const isNft = interfaces.some((i) => ["FRC721", "FRC1155"].includes(i.toUpperCase()));
   const decimals = meta?.decimals ?? 18;
+  const hasVerifiedAbi = useMemo(
+    () => normalizeVerifiedAbi(sourceBundle?.abi, sourceBundle?.l2_circuits).length > 0,
+    [sourceBundle]
+  );
   const abi = useMemo(
-    () => buildStandardAbi(interfaces, sourceBundle?.abi),
+    () => buildStandardAbi(interfaces, sourceBundle?.abi, sourceBundle?.l2_circuits),
     [interfaces, sourceBundle]
   );
 
@@ -796,7 +822,7 @@ export const ContractDetailPage: React.FC = () => {
                 <div className="mt-1.5 space-y-1">
                   {sourceBundle.l2_circuits.map((c) => (
                     <div key={c.verifier_id} className="flex justify-between font-mono text-[12px]">
-                      <span>{c.name}</span>
+                      <span>{c.name || c.function_name}</span>
                       <HashText value={c.verifier_id} />
                     </div>
                   ))}
@@ -893,12 +919,24 @@ export const ContractDetailPage: React.FC = () => {
 
       {/* TAB 5: Read Contract */}
       {tab === "read" && (
-        <ContractReadTab chainId={chainId} address={addr} abi={abi} decimals={decimals} />
+        <ContractReadTab
+          chainId={chainId}
+          address={addr}
+          abi={abi}
+          decimals={decimals}
+          verifiedAbi={hasVerifiedAbi}
+        />
       )}
 
       {/* TAB 6: Write Contract via Honeypot */}
       {tab === "write" && (
-        <ContractWriteTab chainId={chainId} address={addr} abi={abi} decimals={decimals} />
+        <ContractWriteTab
+          chainId={chainId}
+          address={addr}
+          abi={abi}
+          decimals={decimals}
+          verifiedAbi={hasVerifiedAbi}
+        />
       )}
     </div>
   );

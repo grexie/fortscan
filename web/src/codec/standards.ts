@@ -3,7 +3,8 @@
  * and Built-In ABI Presets for Public-Holder & Shielded ZK-STARK Standards.
  */
 
-import { type AbiMethod, fip4SelectorHex } from "./fip4";
+import type { RawForcAbiDocument, RawForcAbiEntry } from "../api/types";
+import { type AbiMethod, canonicalizeType, fip4SelectorHex } from "./fip4";
 
 export type StandardPrivacyClass = "public-holders" | "shielded-l2" | "settlement" | "infrastructure";
 
@@ -253,11 +254,18 @@ export const FRC34_ABI: AbiMethod[] = [
   { name: "name", mutability: "view", inputs: [], outputs: [{ name: "name", type: "string" }] },
   { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
   { name: "decimals", mutability: "view", inputs: [], outputs: [{ name: "decimals", type: "u8" }] },
-  { name: "totalSupply", mutability: "view", inputs: [], outputs: [{ name: "supply", type: "uint256" }] },
-  { name: "shieldedRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
-  { name: "noteCount", mutability: "view", inputs: [], outputs: [{ name: "count", type: "u64" }] },
+  { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
+  { name: "totalSupply", mutability: "view", inputs: [], outputs: [{ name: "supply", type: "uint128" }] },
+  { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
   {
-    name: "isNullifierSpent",
+    name: "isValidRoot",
+    mutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "valid", type: "bool" }],
+  },
+  {
+    name: "isNullified",
     mutability: "view",
     inputs: [{ name: "nullifier", type: "bytes32" }],
     outputs: [{ name: "spent", type: "bool" }],
@@ -267,10 +275,14 @@ export const FRC34_ABI: AbiMethod[] = [
     mutability: "shielded",
     inputs: [
       { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier", type: "bytes32" },
+      { name: "nullifier0", type: "bytes32" },
+      { name: "nullifier1", type: "bytes32" },
       { name: "outCommitment0", type: "bytes32" },
       { name: "outCommitment1", type: "bytes32" },
+      { name: "outStealthTag0", type: "bytes32" },
+      { name: "outStealthTag1", type: "bytes32" },
       { name: "encryptedPayload", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
     ],
     outputs: [{ name: "ok", type: "bool" }],
     description: "Private FIP-114 Level 2 shielded transfer proven locally in Honeypot with Fip114L2Air.",
@@ -280,10 +292,14 @@ export const FRC34_ABI: AbiMethod[] = [
     mutability: "shielded",
     inputs: [
       { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier", type: "bytes32" },
+      { name: "nullifier0", type: "bytes32" },
+      { name: "nullifier1", type: "bytes32" },
       { name: "changeCommitment", type: "bytes32" },
-      { name: "burnAmount", type: "uint256" },
+      { name: "changeStealthTag", type: "bytes32" },
+      { name: "burnAmount", type: "uint128" },
+      { name: "burnReceipt", type: "bytes32" },
       { name: "encryptedChange", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
     ],
     outputs: [{ name: "ok", type: "bool" }],
   },
@@ -387,8 +403,109 @@ export const FRC135_ABI: AbiMethod[] = [
   },
 ];
 
-export function buildStandardAbi(interfaces: string[], customAbi?: AbiMethod[] | null): AbiMethod[] {
-  if (customAbi && customAbi.length > 0) return customAbi;
+/**
+ * Normalizes any verified ABI shape returned by Fortscan into executable `AbiMethod[]`:
+ * - `forc` ContractAbi document `{ compiler, contract, interface_ids, entries, circuits }`
+ * - Raw `forc` `AbiEntry[]` array
+ * - Solidity ABI JSON array (`{ type: "function", stateMutability, ... }`)
+ * - Pre-normalized `AbiMethod[]`
+ */
+export function normalizeVerifiedAbi(
+  rawAbi?: AbiMethod[] | RawForcAbiEntry[] | RawForcAbiDocument | null,
+  l2Circuits?: Array<{ name?: string; function_name?: string; verifier_id: string }> | null
+): AbiMethod[] {
+  if (!rawAbi) return [];
+
+  const doc = !Array.isArray(rawAbi) && typeof rawAbi === "object" ? rawAbi : null;
+  const rawEntries: RawForcAbiEntry[] = Array.isArray(rawAbi)
+    ? rawAbi
+    : Array.isArray(doc?.entries)
+      ? doc.entries
+      : [];
+
+  if (rawEntries.length === 0) return [];
+
+  const circuitMap = new Map<string, string>();
+  const allCircuits = [...(doc?.circuits || []), ...(l2Circuits || [])];
+  for (const c of allCircuits) {
+    const fnName = c.function_name || c.name;
+    if (fnName && c.verifier_id) {
+      circuitMap.set(fnName, c.verifier_id);
+      const short = fnName.includes("::") ? fnName.split("::").pop()! : fnName;
+      circuitMap.set(short, c.verifier_id);
+    }
+  }
+
+  const out: AbiMethod[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of rawEntries) {
+    const kind = (entry.kind || entry.type || "function").toLowerCase();
+    const name = (entry.name || "").trim();
+    if (!name || name === "init") continue;
+    if (
+      kind === "constructor" ||
+      kind === "event" ||
+      kind === "error" ||
+      kind === "fallback" ||
+      kind === "receive"
+    ) {
+      continue;
+    }
+
+    const rawMut = (entry.mutability || entry.stateMutability || "nonpayable").toLowerCase();
+    let mutability: AbiMethod["mutability"];
+    if (kind === "shielded_function" || rawMut === "shielded") {
+      mutability = "shielded";
+    } else if (rawMut === "view" || rawMut === "pure") {
+      mutability = "view";
+    } else if (rawMut === "payable") {
+      mutability = "payable";
+    } else {
+      mutability = "nonpayable";
+    }
+
+    const inputs = (entry.inputs || []).map((inp, idx) => ({
+      name: inp.name?.trim() || `arg${idx}`,
+      type: canonicalizeType(inp.type),
+      ...(inp.private ? { private: true } : {}),
+    }));
+
+    const outputs = (entry.outputs || []).map((o, idx) => ({
+      name: o.name?.trim() || `out${idx}`,
+      type: canonicalizeType(o.type),
+    }));
+
+    const sig =
+      entry.signature && entry.signature.includes("(")
+        ? entry.signature
+        : `${name}(${inputs.filter((i) => !i.private).map((i) => i.type).join(",")})`;
+
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+
+    out.push({
+      name,
+      mutability,
+      inputs,
+      outputs,
+      signature: sig,
+      selector: entry.selector,
+      l2CircuitId: entry.l2CircuitId || circuitMap.get(name),
+      description: entry.description,
+    });
+  }
+
+  return out;
+}
+
+export function buildStandardAbi(
+  interfaces: string[],
+  customAbi?: AbiMethod[] | RawForcAbiEntry[] | RawForcAbiDocument | null,
+  l2Circuits?: Array<{ name?: string; function_name?: string; verifier_id: string }> | null
+): AbiMethod[] {
+  const normalized = normalizeVerifiedAbi(customAbi, l2Circuits);
+  if (normalized.length > 0) return normalized;
   const byName = new Map<string, AbiMethod>();
   const addAll = (list: AbiMethod[]) => {
     for (const m of list) {

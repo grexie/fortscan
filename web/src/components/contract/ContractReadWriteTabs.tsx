@@ -43,7 +43,8 @@ const ReadMethodCard: React.FC<{
   const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
 
   const sig = methodCanonicalSignature(method);
-  const selHex = fip4SelectorHex(sig);
+  const selHex = method.selector || fip4SelectorHex(sig);
+  const returnSig = method.outputs.map((o) => o.type).join(", ");
 
   const buildCalldataHex = () => {
     const encoded = encodeMethodCall(method, inputs);
@@ -118,6 +119,7 @@ const ReadMethodCard: React.FC<{
           </span>
           <span className="font-mono text-[12px] text-[#71717A]">
             ({method.inputs.map((i) => `${i.type} ${i.name}`).join(", ")})
+            {returnSig ? ` → ${returnSig}` : ""}
           </span>
         </div>
         <span className="fs-pill-muted font-mono">{selHex}</span>
@@ -137,7 +139,7 @@ const ReadMethodCard: React.FC<{
                 <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
                   {inp.name} <span className="text-[#71717A]">({inp.type})</span>
                 </label>
-                {inp.type === "uint256" && (
+                {(inp.type === "uint256" || inp.type === "uint128") && (
                   <button
                     type="button"
                     onClick={() => {
@@ -252,10 +254,19 @@ export const ContractReadTab: React.FC<{
   address: string;
   abi: AbiMethod[];
   decimals: number;
-}> = ({ chainId, address, abi, decimals }) => {
+  verifiedAbi?: boolean;
+}> = ({ chainId, address, abi, decimals, verifiedAbi }) => {
   const viewMethods = abi.filter((m) => m.mutability === "view");
   return (
     <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[12px] text-[#71717A] dark:text-[#8B949E]">
+        <span>
+          {viewMethods.length} read {viewMethods.length === 1 ? "method" : "methods"}
+        </span>
+        <span className={verifiedAbi ? "fs-pill-certified" : "fs-pill-muted"}>
+          {verifiedAbi ? "Verified Contract ABI" : "Inferred Standard ABI"}
+        </span>
+      </div>
       {viewMethods.length === 0 ? (
         <div className="fs-card p-8 text-center text-[13px] text-[#71717A]">
           No read methods discovered in ABI. Verify Forlica source to unlock custom views.
@@ -293,7 +304,7 @@ const WriteMethodCard: React.FC<{
   const [receipt, setReceipt] = useState<{ txHash: string; status: string } | null>(null);
 
   const sig = methodCanonicalSignature(method);
-  const selHex = fip4SelectorHex(sig);
+  const selHex = method.selector || fip4SelectorHex(sig);
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,6 +369,9 @@ const WriteMethodCard: React.FC<{
           <span className="font-mono font-semibold text-[#111113] dark:text-white">
             {method.name}
           </span>
+          <span className="font-mono text-[12px] text-[#71717A]">
+            ({publicInputs.map((i) => `${i.type} ${i.name}`).join(", ")})
+          </span>
           {method.mutability === "shielded" && (
             <span className="fs-pill-shielded">FIP-114 L2 Shielded</span>
           )}
@@ -379,7 +393,7 @@ const WriteMethodCard: React.FC<{
                 <label className="font-mono text-[12px] font-medium text-[#374151] dark:text-[#C9D1D9]">
                   {inp.name} <span className="text-[#71717A]">({inp.type})</span>
                 </label>
-                {inp.type === "uint256" && (
+                {(inp.type === "uint256" || inp.type === "uint128") && (
                   <button
                     type="button"
                     onClick={() => {
@@ -453,7 +467,8 @@ export const ContractWriteTab: React.FC<{
   address: string;
   abi: AbiMethod[];
   decimals: number;
-}> = ({ chainId, address, abi, decimals }) => {
+  verifiedAbi?: boolean;
+}> = ({ chainId, address, abi, decimals, verifiedAbi }) => {
   const { writeSession, connectWriteSession, walletBusy } = useApp();
   const writeMethods = abi.filter((m) => m.mutability !== "view");
 
@@ -461,8 +476,11 @@ export const ContractWriteTab: React.FC<{
     <div className="space-y-3">
       <div className="fs-card flex flex-wrap items-center justify-between gap-3 p-4 text-[12.5px]">
         <div>
-          <div className="font-semibold text-[#111113] dark:text-white">
-            Honeypot Write Bridge (Origin-Isolated)
+          <div className="flex flex-wrap items-center gap-2 font-semibold text-[#111113] dark:text-white">
+            <span>Honeypot Write Bridge (Origin-Isolated)</span>
+            <span className={verifiedAbi ? "fs-pill-certified" : "fs-pill-muted"}>
+              {verifiedAbi ? "Verified Contract ABI" : "Inferred Standard ABI"}
+            </span>
           </div>
           <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             <code>spend_sk</code> stays inside <strong>honeypot.grexie.com</strong>. Every write

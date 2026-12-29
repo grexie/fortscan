@@ -336,6 +336,41 @@ export interface TagActivityRecord {
   event_kind: string;
 }
 
+export interface RawForcAbiEntry {
+  kind?: string;
+  type?: string;
+  name?: string;
+  signature?: string;
+  selector?: string;
+  inputs?: Array<{ name?: string; type: string; private?: boolean }>;
+  outputs?: Array<{ name?: string; type: string }>;
+  mutability?: string;
+  stateMutability?: string;
+  l2CircuitId?: string;
+  description?: string;
+}
+
+export interface RawForcAbiDocument {
+  compiler?: string;
+  contract?: string;
+  interface_ids?: Array<[string, string]>;
+  entries?: RawForcAbiEntry[];
+  circuits?: Array<{
+    function_name?: string;
+    name?: string;
+    verifier_id: string;
+  }>;
+}
+
+export interface VerifiedLayoutField {
+  name: string;
+  type?: string;
+  ty?: string;
+  slot: string | number;
+  offset?: number;
+  description?: string;
+}
+
 export interface VerifiedSourceBundle {
   address: string;
   verified: boolean;
@@ -346,18 +381,15 @@ export interface VerifiedSourceBundle {
   verified_at: string;
   vfs_path?: string;
   files?: Record<string, string>;
-  abi?: AbiMethod[];
+  abi?: AbiMethod[] | RawForcAbiEntry[] | RawForcAbiDocument;
   layout?: {
-    version: string;
-    fields: Array<{
-      name: string;
-      type: string;
-      slot: string;
-      offset?: number;
-      description?: string;
-    }>;
+    version?: string;
+    format?: string;
+    contract?: string;
+    fields?: VerifiedLayoutField[];
+    storage?: VerifiedLayoutField[];
   };
-  l2_circuits?: Array<{ name: string; verifier_id: string }>;
+  l2_circuits?: Array<{ name?: string; function_name?: string; verifier_id: string }>;
 }
 
 export interface UniversalSearchHit {

@@ -59,11 +59,35 @@ export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+/** Splits top-level comma-separated types inside a tuple `(T1,T2,...)`, respecting nested parens. */
+export function splitTupleTypes(inner: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      const piece = inner.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
 /** Canonicalize integer type aliases per FIP-4 (`uint64` -> `u64`, `uint8` -> `u8`, etc.). */
 export function canonicalizeType(t: string): string {
   const s = t.trim();
   if (s.endsWith("[]")) {
     return `${canonicalizeType(s.slice(0, -2))}[]`;
+  }
+  if (s.startsWith("(") && s.endsWith(")")) {
+    const elems = splitTupleTypes(s.slice(1, -1)).map(canonicalizeType);
+    return `(${elems.join(",")})`;
   }
   switch (s) {
     case "uint8":
@@ -82,8 +106,14 @@ export function canonicalizeType(t: string): string {
       return "u64";
     case "int64":
       return "i64";
+    case "u128":
+      return "uint128";
+    case "i128":
+      return "int128";
+    case "u256":
     case "uint":
       return "uint256";
+    case "i256":
     case "int":
       return "int256";
     default:
@@ -232,6 +262,26 @@ function parseBigIntInput(raw: string | number | bigint): bigint {
 export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof = false): Uint8Array {
   const type = canonicalizeType(rawType);
 
+  if (type.startsWith("(") && type.endsWith(")")) {
+    const elemTypes = splitTupleTypes(type.slice(1, -1));
+    const items = Array.isArray(value)
+      ? value
+      : typeof value === "string"
+        ? value.trim().startsWith("[")
+          ? JSON.parse(value)
+          : value
+              .trim()
+              .replace(/^\(/, "")
+              .replace(/\)$/, "")
+              .split(",")
+              .map((x) => x.trim())
+        : [];
+    if (items.length !== elemTypes.length) {
+      throw new Error(`Tuple ${type} expects ${elemTypes.length} values (got ${items.length})`);
+    }
+    return concatBytes(...elemTypes.map((et, idx) => encodeFip4Arg(et, items[idx])));
+  }
+
   if (type.endsWith("[]")) {
     const elemType = type.slice(0, -2);
     const items = Array.isArray(value)
@@ -315,8 +365,16 @@ export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof
       if (b.length > 0xffff) throw new Error("FIP-4 bytes exceeds u16 length");
       return concatBytes(encodeUnsignedLe(BigInt(b.length), 2), b);
     }
-    default:
+    default: {
+      const fixedBytes = /^bytes([1-9]|[12][0-9]|3[0-2])$/.exec(type);
+      if (fixedBytes) {
+        const expected = Number(fixedBytes[1]);
+        const b = value instanceof Uint8Array ? value : hexToBytes(String(value ?? ""));
+        if (b.length !== expected) throw new Error(`${type} requires ${expected} bytes (got ${b.length})`);
+        return b;
+      }
       throw new Error(`Unsupported FIP-4 type: ${rawType}`);
+    }
   }
 }
 
@@ -327,6 +385,20 @@ export function decodeFip4Value(
   isTrailingZkProof = false
 ): { value: unknown; formatted: string; nextOffset: number } {
   const type = canonicalizeType(rawType);
+
+  if (type.startsWith("(") && type.endsWith(")")) {
+    const elemTypes = splitTupleTypes(type.slice(1, -1));
+    let cur = offset;
+    const vals: unknown[] = [];
+    const fmts: string[] = [];
+    for (const et of elemTypes) {
+      const r = decodeFip4Value(et, bytes, cur);
+      vals.push(r.value);
+      fmts.push(r.formatted);
+      cur = r.nextOffset;
+    }
+    return { value: vals, formatted: `(${fmts.join(", ")})`, nextOffset: cur };
+  }
 
   if (type.endsWith("[]")) {
     const elemType = type.slice(0, -2);
@@ -402,8 +474,16 @@ export function decodeFip4Value(
       const hex = bytesToHex(bytes.slice(start, start + len), true);
       return { value: hex, formatted: hex, nextOffset: start + len };
     }
-    default:
+    default: {
+      const fixedBytes = /^bytes([1-9]|[12][0-9]|3[0-2])$/.exec(type);
+      if (fixedBytes) {
+        const expected = Number(fixedBytes[1]);
+        if (offset + expected > bytes.length) throw new Error(`Truncated ${type}`);
+        const hex = bytesToHex(bytes.slice(offset, offset + expected), true);
+        return { value: hex, formatted: hex, nextOffset: offset + expected };
+      }
       throw new Error(`Unsupported FIP-4 return type: ${rawType}`);
+    }
   }
 }
 
@@ -418,11 +498,16 @@ export interface AbiMethod {
   mutability: "view" | "nonpayable" | "payable" | "shielded";
   inputs: AbiParam[];
   outputs: AbiParam[];
+  signature?: string;
+  selector?: string;
   l2CircuitId?: string;
   description?: string;
 }
 
 export function methodCanonicalSignature(method: AbiMethod): string {
+  if (method.signature && method.signature.includes("(")) {
+    return canonicalizeSignature(method.signature);
+  }
   const publicInputs = method.inputs.filter((i) => !i.private);
   const types = publicInputs.map((i) => canonicalizeType(i.type));
   if (method.mutability === "shielded" && types[types.length - 1] !== "bytes") {
