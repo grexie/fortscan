@@ -160,6 +160,17 @@ pub fn extract_session_token(request: &IncomingRequest) -> Option<String> {
             return Some(tok);
         }
     }
+    if let Some(auth) = first_header(request, "authorization") {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let trimmed = tok.trim();
+            if trimmed.starts_with("fs_sess_") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
     if let Some(cookie) = first_header(request, "cookie") {
         if let Some(tok) = passkey::extract_cookie(&cookie, SESSION_COOKIE_NAME) {
             if tok.starts_with("fs_sess_") {
@@ -180,7 +191,7 @@ pub fn extract_api_key(request: &IncomingRequest) -> Option<String> {
             .or_else(|| auth.strip_prefix("bearer "))
         {
             let t = tok.trim();
-            if !t.is_empty() {
+            if !t.is_empty() && !t.starts_with("fs_sess_") {
                 return Some(t.to_string());
             }
         }

@@ -628,6 +628,7 @@ fn handle_dev_passkey_api(
                     "no-store",
                     &json!({
                         "ok": true,
+                        "session_token": ok.session_token,
                         "account": ok.account,
                         "credential_label": ok.credential.label,
                         "fresh_passkey_ceremony": true,
@@ -674,6 +675,7 @@ fn handle_dev_passkey_api(
                     "no-store",
                     &json!({
                         "ok": true,
+                        "session_token": ok.session_token,
                         "account": ok.account,
                         "credential_label": ok.credential.label,
                         "fresh_passkey_ceremony": true,

@@ -91,12 +91,48 @@ async function parseError(res: Response, fallback: string): Promise<string> {
   return `${fallback} (HTTP ${res.status})`;
 }
 
+const SESSION_STORAGE_KEY = "fortscan_dev_session_v1";
+
+function getStoredSessionToken(): string | null {
+  try {
+    const t = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    return t && t.startsWith("fs_sess_") ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+function setStoredSessionToken(token: string | null): void {
+  try {
+    if (token && token.startsWith("fs_sess_")) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { accept: "application/json", ...extra };
+  const tok = getStoredSessionToken();
+  if (tok) {
+    headers["x-fortscan-session"] = tok;
+    headers["authorization"] = `Bearer ${tok}`;
+  }
+  return headers;
+}
+
 export async function fetchDevMe(): Promise<DevMeResponse | null> {
   const res = await fetch("/api/v1/dev/me", {
     credentials: "same-origin",
-    headers: { accept: "application/json" },
+    headers: authHeaders(),
   });
-  if (res.status === 401) return null;
+  if (res.status === 401) {
+    setStoredSessionToken(null);
+    return null;
+  }
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load Passkey session"));
   }
@@ -157,9 +193,13 @@ export async function registerPasskey(handle?: string): Promise<DevMeResponse> {
   if (!verRes.ok) {
     throw new Error(await parseError(verRes, "Passkey registration verification failed"));
   }
+  const verData = await verRes.json().catch(() => null);
+  if (verData && typeof verData.session_token === "string") {
+    setStoredSessionToken(verData.session_token);
+  }
 
   const me = await fetchDevMe();
-  if (!me) throw new Error("Passkey created, but session cookie was not retained.");
+  if (!me) throw new Error("Passkey created, but session could not be established.");
   return me;
 }
 
@@ -208,17 +248,26 @@ export async function loginPasskey(): Promise<DevMeResponse> {
   if (!verRes.ok) {
     throw new Error(await parseError(verRes, "Passkey sign-in verification failed"));
   }
+  const verData = await verRes.json().catch(() => null);
+  if (verData && typeof verData.session_token === "string") {
+    setStoredSessionToken(verData.session_token);
+  }
 
   const me = await fetchDevMe();
-  if (!me) throw new Error("Passkey verified, but session cookie was not retained.");
+  if (!me) throw new Error("Passkey verified, but session could not be established.");
   return me;
 }
 
 export async function logoutPasskey(): Promise<void> {
-  await fetch("/api/v1/dev/logout", {
-    method: "POST",
-    credentials: "same-origin",
-  });
+  try {
+    await fetch("/api/v1/dev/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: authHeaders(),
+    });
+  } finally {
+    setStoredSessionToken(null);
+  }
 }
 
 export async function createApiKey(
@@ -228,7 +277,7 @@ export async function createApiKey(
   const res = await fetch("/api/v1/dev/keys", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "content-type": "application/json", accept: "application/json" },
+    headers: authHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ label: label.trim() || undefined, scopes }),
   });
   if (!res.ok) {
@@ -241,7 +290,7 @@ export async function revokeApiKey(keyId: string): Promise<void> {
   const res = await fetch(`/api/v1/dev/keys/${encodeURIComponent(keyId)}`, {
     method: "DELETE",
     credentials: "same-origin",
-    headers: { accept: "application/json" },
+    headers: authHeaders(),
   });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to revoke API key"));
@@ -252,7 +301,7 @@ export async function revokeMcpSession(tokenId: string): Promise<void> {
   const res = await fetch(`/api/v1/dev/mcp-tokens/${encodeURIComponent(tokenId)}`, {
     method: "DELETE",
     credentials: "same-origin",
-    headers: { accept: "application/json" },
+    headers: authHeaders(),
   });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to revoke MCP session"));
@@ -267,7 +316,7 @@ export async function fetchOAuthClient(clientId: string): Promise<{
 }> {
   const res = await fetch(`/api/v1/oauth/client/${encodeURIComponent(clientId)}`, {
     credentials: "same-origin",
-    headers: { accept: "application/json" },
+    headers: authHeaders(),
   });
   if (!res.ok) {
     return { found: false, client_id: clientId, client_name: "MCP Client", redirect_uris: [] };
@@ -285,7 +334,7 @@ export async function approveOAuth(params: {
   const res = await fetch("/oauth/approve", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "content-type": "application/json", accept: "application/json" },
+    headers: authHeaders({ "content-type": "application/json" }),
     body: JSON.stringify(params),
   });
   if (!res.ok) {
