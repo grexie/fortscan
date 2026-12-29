@@ -94,13 +94,23 @@ pub fn put_json_object(
     key: &str,
     body: &[u8],
 ) -> Result<(), String> {
+    put_bytes_object(cfg, bucket, key, body, "application/json; charset=utf-8")
+}
+
+pub fn put_bytes_object(
+    cfg: &DynamoConfig,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<(), String> {
     let (status, resp) = s3_sign_and_send(
         cfg,
         bucket,
         key,
         "PUT",
         Some(body),
-        Some("application/json; charset=utf-8"),
+        Some(content_type),
     )?;
     if (200..300).contains(&status) {
         Ok(())

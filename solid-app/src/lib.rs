@@ -1736,7 +1736,7 @@ fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Result<Vec
     };
     let mut out = Vec::new();
     loop {
-        match stream.blocking_read(16_384) {
+        match stream.blocking_read(65_536) {
             Ok(chunk) => {
                 if !chunk.is_empty() {
                     if out.len().saturating_add(chunk.len()) > max_bytes {

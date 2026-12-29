@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use wasi::http::types::IncomingRequest;
 
-pub const DEFAULT_ANON_RPM: u32 = 6;
+pub const DEFAULT_ANON_RPM: u32 = 30;
 pub const DEFAULT_KEY_RPM: u32 = 60;
 pub const DEFAULT_VERIFY_RPM: u32 = 120;
 pub const MAX_VERIFY_PER_MIN: u32 = 5;

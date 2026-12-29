@@ -221,6 +221,7 @@ pub fn tools_list() -> Value {
                     "code_hash": { "type": "string", "description": "Optional 64-hex SHA3-256 on-chain code_hash" },
                     "abi": { "description": "Optional FIP-4 JSON ABI" },
                     "layout": { "description": "Optional forlica-slots-v1 storage layout manifest" },
+                    "l2_circuits": { "type": "array", "description": "Optional array of compiled FIP-114 Level 2 ZK circuit descriptors exported by `forc build --circuits <file.circuits.json>` (each circuit's 32-byte verifier_id_hex is validated against the deployed WASM bytecode when compiled_wasm_base64 is provided)" },
                     "name": { "type": "string" },
                     "symbol": { "type": "string" },
                     "description": { "type": "string" },
@@ -1245,21 +1246,23 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
 }
 
 #[derive(Deserialize)]
+struct RpcParams<'a> {
+    #[serde(default)]
+    name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(default)]
+    uri: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
 struct JsonRpcEnvelope<'a> {
     #[serde(borrow)]
     id: Option<&'a RawValue>,
     #[serde(default)]
-    method: String,
+    method: std::borrow::Cow<'a, str>,
     #[serde(borrow)]
-    params: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-struct ToolCallParams<'a> {
-    #[serde(default)]
-    name: String,
-    #[serde(borrow)]
-    arguments: Option<&'a RawValue>,
+    params: Option<RpcParams<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1353,7 +1356,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
         return (202, None);
     }
 
-    match parsed.method.as_str() {
+    match parsed.method.as_ref() {
         "initialize" => (
             200,
             Some(serialize_jsonrpc_value_result(
@@ -1401,9 +1404,9 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
         "resources/read" => {
             let uri = parsed
                 .params
-                .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
-                .and_then(|v| v.get("uri").and_then(|u| u.as_str()).map(|s| s.to_string()))
-                .unwrap_or_default();
+                .as_ref()
+                .and_then(|p| p.uri.as_deref())
+                .unwrap_or("");
             if uri == SKILL_RESOURCE_URI {
                 (
                     200,
@@ -1437,17 +1440,15 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
             }
         }
         "tools/call" => {
-            let call: ToolCallParams<'_> = parsed
+            let call_name = parsed
                 .params
-                .and_then(|p| serde_json::from_str(p.get()).ok())
-                .unwrap_or(ToolCallParams {
-                    name: String::new(),
-                    arguments: None,
-                });
+                .as_ref()
+                .and_then(|p| p.name.as_deref())
+                .unwrap_or("");
+            let call_arguments = parsed.params.as_ref().and_then(|p| p.arguments);
 
-            if call.name == "fortscan_verify_contract" {
-                let raw_args = call
-                    .arguments
+            if call_name == "fortscan_verify_contract" {
+                let raw_args = call_arguments
                     .map(|a| a.get().as_bytes())
                     .unwrap_or(b"{}");
                 let (st, res) = verify::verify_and_publish_bytes(raw_args, auth);
@@ -1467,9 +1468,8 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
             }
 
-            if call.name == "fortscan_create_deploy_intent" {
-                let raw_args = call
-                    .arguments
+            if call_name == "fortscan_create_deploy_intent" {
+                let raw_args = call_arguments
                     .map(|a| a.get().as_bytes())
                     .unwrap_or(b"{}");
                 let (st, res) = deploy_intent::create_deploy_intent(raw_args, auth, public_origin);
@@ -1489,9 +1489,8 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
             }
 
-            if call.name == "fortscan_get_verified_source" {
-                let args: Value = call
-                    .arguments
+            if call_name == "fortscan_get_verified_source" {
+                let args: Value = call_arguments
                     .and_then(|a| serde_json::from_str(a.get()).ok())
                     .unwrap_or_else(|| json!({}));
                 let chain_id = match parse_chain_id(&args) {
@@ -1571,11 +1570,10 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 };
             }
 
-            let tool_args: Value = call
-                .arguments
+            let tool_args: Value = call_arguments
                 .and_then(|a| serde_json::from_str(a.get()).ok())
                 .unwrap_or_else(|| json!({}));
-            let result = execute_tool(&call.name, &tool_args, auth, public_origin);
+            let result = execute_tool(call_name, &tool_args, auth, public_origin);
             (200, Some(serialize_jsonrpc_value_result(req_id, &result)))
         }
         _ => {
@@ -1683,7 +1681,7 @@ Fortscan uses **WebAuthn Passkeys** (no emails, no passwords):
 
 | Tier | Limit | Scope |
 |---|---|---|
-| Anonymous | **6 req / min** (per IP) | Read-only REST & Archive RPC |
+| Anonymous | **30 req / min** (per IP) | Read-only REST & Archive RPC |
 | Account (`read` scope) | **60 req / min** (per account) | Shared across all API keys & MCP sessions |
 | Account (`verify` scope) | **120 req / min** (per account) | Shared across all API keys, temp keys & MCP sessions |
 | Contract Verification | **5 verifications / min** (per account) | Shared across `POST /api/v1/verify` & MCP `fortscan_verify_contract` |
@@ -1745,12 +1743,13 @@ Fortitude uses **FIPs** (protocol standards, analogous to Ethereum EIPs) and **F
 `forc` compiles both `.for` and `.sol` source files (including inline Yul `assembly { ... }` lowered to Solid IR and bidirectional `.for` ↔ `.sol` imports) deterministically to integer-only WASI Preview 2 `.wasm` components (no floating-point opcodes; canonical 32-byte LE `uint256`, `SHA3-256` 4-byte selectors):
 
 ```bash
-# 1. Compile `.for` or `.sol` -> `.wasm` + FIP-4 ABI JSON + V7 `forlica-slots-v1` layout manifest
+# 1. Compile `.for` or `.sol` -> `.wasm` + FIP-4 ABI JSON + V7 `forlica-slots-v1` layout + FIP-114 L2 circuits
 forc build Token.for \
   --storage slots \
   --out Token.wasm \
   --abi Token.abi.json \
-  --layout Token.layout.json
+  --layout Token.layout.json \
+  --circuits Token.circuits.json
 
 # Or compile a Solidity `.sol` contract directly (supports `-I` include dirs for mixed `.sol`/`.for` imports):
 forc build Token.sol --storage slots -I ./lib --out Token.wasm --abi Token.abi.json --layout Token.layout.json
@@ -1779,36 +1778,32 @@ When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zer
    - The tool returns an **`authorize_url`**: `https://honeypot.grexie.com/deploy?intent=dep_...` (valid 30 minutes).
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
-5. **Verify the contract source on Fortscan** (either via MCP `fortscan_verify_contract` OR on the CLI using a temporary key from `fortscan_create_temp_api_key` + `forc verify`).
+5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `compiled_wasm_base64`, `abi`, `layout`, and for contracts with `shielded external` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; every circuit's `verifier_id_hex` is validated against the deployed WASM bytecode) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
 
-### Alternative: Local CLI Deployment (`fort deploy --verify` & `forc verify`)
+### Alternative: Headless REST Verification (`POST /api/v1/verify`)
 
-When the user explicitly has a local `fort` CLI wallet file (e.g. devnet/CI):
+When verifying from CI or a local script (using a temporary `fs_tmp_...` key from `fortscan_create_temp_api_key`):
 
 ```bash
 # 1. Mint a short-lived temporary key via MCP `fortscan_create_temp_api_key` (<= 30 min, max 2 active)
 export FORTSCAN_API_KEY="fs_tmp_..."
 
-# 2. Deploy and auto-verify Forlica source, ABI & layout in one command
-fort deploy \
-  --wallet wallet.json \
-  --contract Token.wasm \
-  --leaf-index 0 \
-  --chain-id 4314 \
-  --rpc https://rpc.testnet-maranaia.fortitude.grexie.com \
-  --verify \
-  --source Token.for \
-  --abi Token.abi.json \
-  --layout Token.layout.json \
-  --name "My Token" \
-  --symbol MTK
-
-# Or verify an already-deployed contract directly with `forc verify`
-forc verify fort1... Token.for \
-  --chain 4314 \
-  --storage slots \
-  --name "My Token" \
-  --symbol MTK
+# 2. Verify contract source, ABI, layout & optional FIP-114 L2 circuits via REST
+curl -fsS -X POST "https://fortscan.grexie.com/api/v1/verify" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $FORTSCAN_API_KEY" \
+  -d '{
+    "chainId": 4314,
+    "address": "fort1...",
+    "entryFile": "Token.for",
+    "files": { "Token.for": "..." },
+    "compiledWasmBase64": "...",
+    "abi": [...],
+    "layout": {...},
+    "l2_circuits": [...],
+    "name": "My Token",
+    "symbol": "MTK"
+  }'
 
 # 3. Immediately revoke the temporary key via MCP `fortscan_revoke_temp_api_key`
 ```

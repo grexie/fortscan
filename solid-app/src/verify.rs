@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use sha3::{Digest as Sha3Digest, Sha3_256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use wasi::clocks::wall_clock;
@@ -308,11 +309,12 @@ struct VerifyRequest<'a> {
     #[serde(alias = "entryFile")]
     entry_file: Option<String>,
     #[serde(
+        borrow,
         alias = "compiledWasmBase64",
         alias = "compiledSolidBase64",
         alias = "compiled_solid_base64"
     )]
-    compiled_wasm_base64: Option<String>,
+    compiled_wasm_base64: Option<Cow<'a, str>>,
     #[serde(alias = "codeHash")]
     code_hash: Option<String>,
     #[serde(alias = "codeSha256")]
@@ -522,6 +524,7 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
     }
 
     let compiled_b64 = non_empty(req.compiled_wasm_base64.as_deref());
+    let mut compiled_raw_bytes: Option<Vec<u8>> = None;
     let mut computed_sha3_hash: Option<String> = None;
     let mut computed_code_size: Option<u64> = None;
 
@@ -546,6 +549,81 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         }
         computed_sha3_hash = Some(sha3_256_hex(&raw_bytes));
         computed_code_size = Some(raw_bytes.len() as u64);
+        compiled_raw_bytes = Some(raw_bytes);
+    }
+
+    // Validate optional FIP-114 `l2_circuits` descriptors (from `forc build --circuits <file>`).
+    // When `compiled_wasm_base64` is supplied, cryptographically verify that every circuit's
+    // 32-byte `verifier_id` is pinned directly inside the compiled WASM bytecode so attackers
+    // cannot publish spoofed L2 circuits against a verified contract.
+    if let Some(circs_raw) = req.l2_circuits {
+        if circs_raw.get().len() > 512 * 1024 {
+            return (
+                413,
+                json!({ "verified": false, "error": "`l2_circuits` exceeds 512 KiB limit" }),
+            );
+        }
+        let parsed_circs: Vec<Value> = match serde_json::from_str(circs_raw.get()) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "verified": false, "error": "`l2_circuits` must be a JSON array of compiled FIP-114 circuit descriptors from `forc build --circuits`" }),
+                );
+            }
+        };
+        if parsed_circs.len() > 32 {
+            return (
+                400,
+                json!({ "verified": false, "error": "`l2_circuits` supports at most 32 circuits per contract" }),
+            );
+        }
+        for (idx, c) in parsed_circs.iter().enumerate() {
+            let fn_name = c.get("function_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let sel = c
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let vid = c
+                .get("verifier_id_hex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if fn_name.is_empty()
+                || sel.len() != 8
+                || !sel.bytes().all(|b| b.is_ascii_hexdigit())
+                || vid.len() != 64
+                || !vid.bytes().all(|b| b.is_ascii_hexdigit())
+                || !c.get("program").map(|p| p.is_object()).unwrap_or(false)
+            {
+                return (
+                    400,
+                    json!({
+                        "verified": false,
+                        "error": format!("Invalid circuit descriptor at l2_circuits[{idx}]: requires `function_name`, 4-byte hex `selector`, 32-byte hex `verifier_id_hex`, and `program` object.")
+                    }),
+                );
+            }
+            if let Some(ref wasm_bytes) = compiled_raw_bytes {
+                if let Ok(vid_bytes) = hex::decode(vid) {
+                    let found = wasm_bytes.windows(vid_bytes.len()).any(|w| w == vid_bytes.as_slice());
+                    if !found {
+                        return (
+                            400,
+                            json!({
+                                "verified": false,
+                                "error": format!("l2_circuits[{idx}] (`{fn_name}`) verifier_id_hex 0x{vid} was not found pinned in the compiled WASM bytecode.")
+                            }),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // If no compiled artifact was provided and a sandboxed `forc` VERIFIER_URL is configured, delegate to it

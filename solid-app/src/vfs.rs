@@ -133,6 +133,57 @@ pub fn write_vfs_file(mount_name: &str, rel_path: &str, data: &[u8]) -> Result<(
     if !is_safe_rel_path(rel_path) {
         return Err("unsafe VFS relative path".to_string());
     }
+    // Fast single-shot WASI `Descriptor::write(data, 0)` directly on the preopened mount:
+    // flushes the entire payload in ONE host S3 `PutObject` call instead of `std::fs::write`
+    // chunking into multiple S3 PUT roundtrips.
+    let dirs = preopens::get_directories();
+    for (dir, mount_path) in dirs {
+        let norm = mount_path.trim_matches('/');
+        let target_rel = if norm == mount_name {
+            rel_path.to_string()
+        } else if norm.is_empty() || norm == "." {
+            format!("{mount_name}/{rel_path}")
+        } else {
+            continue;
+        };
+
+        if let Some((parent, _)) = target_rel.rsplit_once('/') {
+            let mut cur = String::new();
+            for seg in parent.split('/').filter(|s| !s.is_empty()) {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                let _ = dir.create_directory_at(&cur);
+            }
+        }
+        if let Ok(file) = dir.open_at(
+            PathFlags::empty(),
+            &target_rel,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            DescriptorFlags::WRITE,
+        ) {
+            let mut offset = 0u64;
+            let mut ok = true;
+            while (offset as usize) < data.len() {
+                match file.write(&data[offset as usize..], offset) {
+                    Ok(0) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => offset = offset.saturating_add(n),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(());
+            }
+        }
+    }
+
     let abs = format!("/{mount_name}/{rel_path}");
     if let Some((parent, _)) = abs.rsplit_once('/') {
         let _ = std::fs::create_dir_all(parent);

@@ -18,6 +18,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha3::{Digest as Sha3Digest, Sha3_256};
+use std::borrow::Cow;
 
 const DEPLOY_INTENT_TTL_SECS: u64 = 1800; // 30 minutes
 const MAX_DEPLOY_WASM_BYTES: usize = 256 * 1024;
@@ -51,16 +52,17 @@ pub struct DeployIntentMeta {
 }
 
 #[derive(Deserialize)]
-struct CreateDeployIntentReq {
+struct CreateDeployIntentReq<'a> {
     #[serde(alias = "chainId")]
     chain_id: Option<u64>,
     #[serde(
+        borrow,
         alias = "compiledWasmBase64",
         alias = "compiledSolidBase64",
         alias = "compiled_solid_base64",
         alias = "bytecode_base64"
     )]
-    compiled_wasm_base64: String,
+    compiled_wasm_base64: Cow<'a, str>,
     #[serde(alias = "contractName", alias = "contract_name")]
     name: Option<String>,
     symbol: Option<String>,
@@ -163,7 +165,7 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         );
     }
 
-    let req: CreateDeployIntentReq = match serde_json::from_slice(raw_body) {
+    let req: CreateDeployIntentReq<'_> = match serde_json::from_slice(raw_body) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -313,36 +315,17 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         completed_at_s: None,
     };
 
-    // Store large bytecode payload in `/sources` S3 VFS (keeps solid:db item < 512 bytes!)
-    let payload_doc = json!({
-        "intent_id": intent_id,
-        "chain_id": chain_id,
-        "name": name,
-        "symbol": symbol,
-        "description": description,
-        "code_hash": code_hash,
-        "code_size": code_size,
-        "estimated_fee_base_units": est_fee.to_string(),
-        "gas_limit": gas_limit,
-        "deploy_salt_hex": deploy_salt_hex,
-        "init_calldata_hex": init_calldata_hex,
-        "creator_only_init": creator_only_init,
-        "compiled_wasm_base64": req.compiled_wasm_base64.trim(),
-        "created_at_s": now_s,
-        "expires_at_s": expires_at_s,
-    });
-    let payload_bytes = match serde_json::to_vec(&payload_doc) {
-        Ok(b) => b,
-        Err(e) => return (500, json!({ "error": format!("failed to encode deploy payload: {e}") })),
-    };
-
-    let rel_path = format!("deploy-intents/{intent_id}.json");
-    if let Err(vfs_err) = vfs::write_vfs_file("sources", &rel_path, &payload_bytes) {
+    // Store raw `.wasm` / `.solid` binary directly in `/sources` S3 VFS (single-shot write,
+    // zero 78 KiB JSON re-serialization or escaping, 33% smaller, keeps solid:db item < 512 B!)
+    let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
+    if let Err(vfs_err) = vfs::write_vfs_file("sources", &wasm_rel_path, &raw_wasm) {
         if let Some(ddb) = dynamodb::DynamoConfig::from_env() {
             let bucket =
                 s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
-            let s3_key = format!("sources/{rel_path}");
-            if let Err(_s3_err) = s3::put_json_object(&ddb, &bucket, &s3_key, &payload_bytes) {
+            let s3_key = format!("sources/{wasm_rel_path}");
+            if let Err(_s3_err) =
+                s3::put_bytes_object(&ddb, &bucket, &s3_key, &raw_wasm, "application/wasm")
+            {
                 return (
                     502,
                     json!({
@@ -351,12 +334,12 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
                 );
             }
         } else {
-            // Local dev fallback: store bytecode directly in solid:db only when small & no S3 mounted
+            // Local dev fallback when no S3 mount is attached
             if let Err(db_err) = db::put_raw(
                 TABLE_AUTH,
                 &format!("DEPLOY_PAYLOAD#{intent_id}"),
                 None,
-                &String::from_utf8_lossy(&payload_bytes),
+                req.compiled_wasm_base64.trim(),
             ) {
                 return (
                     502,
@@ -466,27 +449,48 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
     }
 
     if include_payload {
-        let rel_path = format!("deploy-intents/{intent_id}.json");
-        let raw_opt = vfs::read_vfs_file("sources", &rel_path)
-            .or_else(|| {
-                let ddb = dynamodb::DynamoConfig::from_env()?;
-                let bucket = s3::sources_bucket_from_env()
-                    .unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
-                s3::get_object(&ddb, &bucket, &format!("sources/{rel_path}"))
-                    .ok()
-                    .flatten()
-            })
-            .or_else(|| {
-                db::get_raw(TABLE_AUTH, &format!("DEPLOY_PAYLOAD#{intent_id}"), None, true)
-                    .ok()
-                    .flatten()
-                    .map(|s| s.into_bytes())
-            });
+        let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
+        let wasm_bytes_opt = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
+            let ddb = dynamodb::DynamoConfig::from_env()?;
+            let bucket =
+                s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+            s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
+                .ok()
+                .flatten()
+        });
 
-        if let Some(raw) = raw_opt {
-            if let Ok(payload_val) = serde_json::from_slice::<Value>(&raw) {
-                if let Some(b64) = payload_val.get("compiled_wasm_base64") {
-                    out["compiled_wasm_base64"] = b64.clone();
+        if let Some(raw_wasm) = wasm_bytes_opt {
+            out["compiled_wasm_base64"] =
+                json!(base64::engine::general_purpose::STANDARD.encode(&raw_wasm));
+        } else {
+            // Legacy JSON payload fallback
+            let rel_path = format!("deploy-intents/{intent_id}.json");
+            let raw_opt = vfs::read_vfs_file("sources", &rel_path)
+                .or_else(|| {
+                    let ddb = dynamodb::DynamoConfig::from_env()?;
+                    let bucket = s3::sources_bucket_from_env()
+                        .unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+                    s3::get_object(&ddb, &bucket, &format!("sources/{rel_path}"))
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    db::get_raw(TABLE_AUTH, &format!("DEPLOY_PAYLOAD#{intent_id}"), None, true)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.into_bytes())
+                });
+
+            if let Some(raw) = raw_opt {
+                if let Ok(payload_val) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(b64) = payload_val.get("compiled_wasm_base64") {
+                        out["compiled_wasm_base64"] = b64.clone();
+                    }
+                } else if let Ok(raw_str) = std::str::from_utf8(&raw) {
+                    let trimmed = raw_str.trim();
+                    if !trimmed.is_empty() {
+                        out["compiled_wasm_base64"] = json!(trimmed);
+                    }
                 }
             }
         }
