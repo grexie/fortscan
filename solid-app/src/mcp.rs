@@ -14,7 +14,8 @@ use crate::passkey::{
     self, ApiKeyKind, DEFAULT_TEMP_API_KEY_TTL_SECS, MAX_TEMP_API_KEYS, MAX_TEMP_API_KEY_TTL_SECS,
     MIN_TEMP_API_KEY_TTL_SECS,
 };
-use crate::{db, deploy_intent, dynamodb, rpc_fetch_json, rpc_post_json, verify};
+use crate::{db, deploy_intent, dynamodb, rpc_fetch_bytes, rpc_fetch_json, rpc_post_json, verify};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -305,19 +306,437 @@ pub fn tools_list() -> Value {
     ])
 }
 
-fn chain_from_args(args: &Value) -> u64 {
-    match args
-        .get("chain_id")
-        .or_else(|| args.get("chainId"))
-        .and_then(|v| v.as_u64())
-    {
-        Some(4134) => 4134,
-        _ => 4314,
+fn net_slug_for_chain(chain_id: u64) -> &'static str {
+    if chain_id == 4134 {
+        "mainnet"
+    } else {
+        "testnet-maranaia"
     }
 }
 
+fn parse_chain_id(args: &Value) -> Result<u64, String> {
+    match args.get("chain_id").or_else(|| args.get("chainId")) {
+        None | Some(Value::Null) => Ok(4314),
+        Some(v) => match v.as_u64() {
+            Some(4314) => Ok(4314),
+            Some(4134) => Ok(4134),
+            _ => Err("`chain_id` must be 4314 (Maranaia Testnet) or 4134 (Mainnet)".to_string()),
+        },
+    }
+}
+
+fn parse_bounded_u64(
+    args: &Value,
+    field: &str,
+    min: u64,
+    max: u64,
+    default: u64,
+) -> Result<u64, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(format!("`{field}` must be an integer between {min} and {max}"));
+            };
+            if n < min || n > max {
+                return Err(format!("`{field}` must be between {min} and {max} (got {n})"));
+            }
+            Ok(n)
+        }
+    }
+}
+
+// ============================================================================
+// Zero-DOM Streaming Serde Views (Skip 110 KB STARK proofs, 52 KB BFT sigs, 119 KB bytecode)
+// ============================================================================
+
+#[derive(Deserialize, Serialize)]
+struct CompactEncryptedNote {
+    #[serde(default)]
+    ephemeral_tag: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default, skip_serializing)]
+    kem_ciphertext: Option<IgnoredAny>,
+    #[serde(default, skip_serializing)]
+    ciphertext: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawShieldedTx {
+    #[serde(default)]
+    anchor_root: Option<String>,
+    #[serde(default)]
+    attached_value_commitment: Option<String>,
+    #[serde(default)]
+    caller_tag: Option<String>,
+    #[serde(default)]
+    deploy_salt: Option<Value>,
+    #[serde(default)]
+    disclosed_value: Option<Value>,
+    #[serde(default)]
+    encrypted_notes: Vec<CompactEncryptedNote>,
+    #[serde(default)]
+    fee: Option<Value>,
+    #[serde(default)]
+    fee_sponsor: Option<Value>,
+    #[serde(default)]
+    has_mode_b_deposit: Option<bool>,
+    #[serde(default)]
+    nullifiers: Vec<Value>,
+    #[serde(default)]
+    output_commitments: Vec<Value>,
+    #[serde(default)]
+    payload: Option<String>,
+    #[serde(default)]
+    target_contract: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTxKind {
+    #[serde(rename = "Shielded", default)]
+    shielded: Option<RawShieldedTx>,
+    #[serde(rename = "System", default)]
+    system: Option<Value>,
+    #[serde(rename = "Public", default)]
+    public: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawTxBody {
+    #[serde(default)]
+    chain_id: Option<u64>,
+    #[serde(default)]
+    gas_limit: Option<u64>,
+    #[serde(default)]
+    gas_price: Option<u64>,
+    #[serde(default)]
+    kind: Option<RawTxKind>,
+    #[serde(default)]
+    read_set: Vec<Value>,
+    #[serde(default)]
+    write_set: Vec<Value>,
+}
+
+fn compact_tx_body(b: RawTxBody) -> Value {
+    let kind_json = match b.kind {
+        Some(RawTxKind {
+            shielded: Some(s), ..
+        }) => {
+            let (payload_preview, payload_bytes, payload_truncated) = match s.payload {
+                Some(ref p) => {
+                    let clean = p.trim_start_matches("0x");
+                    let byte_len = clean.len() / 2;
+                    if p.len() > 2050 {
+                        (Some(format!("{}...", &p[..2050])), byte_len, true)
+                    } else {
+                        (Some(p.clone()), byte_len, false)
+                    }
+                }
+                None => (None, 0, false),
+            };
+            let selector = payload_preview.as_deref().and_then(|p| {
+                let c = p.trim_start_matches("0x");
+                if c.len() >= 8 {
+                    Some(format!("0x{}", &c[..8]))
+                } else {
+                    None
+                }
+            });
+            json!({
+                "Shielded": {
+                    "anchor_root": s.anchor_root,
+                    "attached_value_commitment": s.attached_value_commitment,
+                    "caller_tag": s.caller_tag,
+                    "target_contract": s.target_contract,
+                    "deploy_salt": s.deploy_salt,
+                    "disclosed_value": s.disclosed_value,
+                    "fee": s.fee,
+                    "fee_sponsor": s.fee_sponsor,
+                    "has_mode_b_deposit": s.has_mode_b_deposit,
+                    "nullifiers": s.nullifiers,
+                    "output_commitments": s.output_commitments,
+                    "encrypted_notes_count": s.encrypted_notes.len(),
+                    "encrypted_notes": s.encrypted_notes,
+                    "selector_hex": selector,
+                    "payload_bytes": payload_bytes,
+                    "payload_truncated": payload_truncated,
+                    "payload": payload_preview
+                }
+            })
+        }
+        Some(RawTxKind {
+            system: Some(v), ..
+        }) => json!({ "System": v }),
+        Some(RawTxKind {
+            public: Some(v), ..
+        }) => json!({ "Public": v }),
+        _ => Value::Null,
+    };
+    json!({
+        "chain_id": b.chain_id,
+        "gas_limit": b.gas_limit,
+        "gas_price": b.gas_price,
+        "kind": kind_json,
+        "read_set": b.read_set,
+        "write_set": b.write_set
+    })
+}
+
+#[derive(Deserialize)]
+struct RawTxResponse {
+    #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
+    block_height: Option<u64>,
+    #[serde(default)]
+    body: Option<RawTxBody>,
+    #[serde(default)]
+    decoded_logs: Vec<Value>,
+    #[serde(default)]
+    finalized: Option<bool>,
+    #[serde(default)]
+    receipt: Option<Value>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    tx_hash: Option<String>,
+    #[serde(default)]
+    tx_index: Option<u64>,
+    #[serde(default)]
+    witness: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawBlockHeader {
+    #[serde(default)]
+    chain_id: Option<u64>,
+    #[serde(default)]
+    height: Option<u64>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    parent_hash: Option<String>,
+    #[serde(default)]
+    state_root: Option<String>,
+    #[serde(default)]
+    accounts_root: Option<String>,
+    #[serde(default)]
+    note_root: Option<String>,
+    #[serde(default)]
+    nullifier_root: Option<String>,
+    #[serde(default)]
+    tx_root: Option<String>,
+    #[serde(default)]
+    receipt_root: Option<String>,
+    #[serde(default)]
+    committee_root: Option<String>,
+    #[serde(default)]
+    beacon_root: Option<String>,
+    #[serde(default)]
+    base_fee_burned: Option<Value>,
+    #[serde(default)]
+    protocol_version: Option<u64>,
+    #[serde(default)]
+    proposer: Option<String>,
+    #[serde(default)]
+    proposer_pubkey: Option<IgnoredAny>,
+    #[serde(default)]
+    proposer_sig: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawBftSig {
+    #[serde(default)]
+    validator: Option<String>,
+    #[serde(default)]
+    sig_alg: Option<String>,
+    #[serde(default)]
+    pubkey: Option<IgnoredAny>,
+    #[serde(default)]
+    signature: Option<IgnoredAny>,
+    #[serde(default)]
+    checkpoint_sig: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawBftQc {
+    #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
+    chain_id: Option<u64>,
+    #[serde(default)]
+    genesis_hash: Option<String>,
+    #[serde(default)]
+    height: Option<u64>,
+    #[serde(default)]
+    manifest_hash: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u64>,
+    #[serde(default)]
+    roots: Option<Value>,
+    #[serde(default)]
+    round: Option<u64>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    vote_type: Option<String>,
+    #[serde(default)]
+    signatures: Vec<RawBftSig>,
+}
+
+#[derive(Deserialize)]
+struct RawBlockResponse {
+    #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
+    finalized: Option<bool>,
+    header: RawBlockHeader,
+    #[serde(default)]
+    bft_qc: Option<RawBftQc>,
+    #[serde(default)]
+    txs: Vec<RawTxBody>,
+    #[serde(default)]
+    receipts: Vec<Value>,
+    #[serde(default)]
+    witnesses: Option<IgnoredAny>,
+    #[serde(default)]
+    proposer_tip_note: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawFinalityAttestation {
+    #[serde(default)]
+    validator: Option<String>,
+    #[serde(default)]
+    sig_alg: Option<String>,
+    #[serde(default)]
+    pubkey: Option<IgnoredAny>,
+    #[serde(default)]
+    signature: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RawFinalityResponse {
+    #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
+    chain_id: Option<u64>,
+    #[serde(default)]
+    genesis_hash: Option<String>,
+    #[serde(default)]
+    height: Option<u64>,
+    #[serde(default)]
+    manifest_hash: Option<String>,
+    #[serde(default)]
+    roots: Option<Value>,
+    #[serde(default)]
+    attestations: Vec<RawFinalityAttestation>,
+}
+
+fn fetch_compact_tx(chain_id: u64, tx_hash: &str) -> Result<Value, String> {
+    let bytes = rpc_fetch_bytes(chain_id, &format!("/tx/{tx_hash}?include_witness=false"))?;
+    let raw: RawTxResponse =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid upstream tx JSON: {e}"))?;
+    let has_witness = raw.witness.is_some();
+    Ok(json!({
+        "tx_hash": raw.tx_hash.unwrap_or_else(|| tx_hash.to_string()),
+        "block_hash": raw.block_hash,
+        "block_height": raw.block_height,
+        "tx_index": raw.tx_index,
+        "timestamp_ms": raw.timestamp_ms,
+        "status": raw.status,
+        "finalized": raw.finalized,
+        "body": raw.body.map(compact_tx_body),
+        "receipt": raw.receipt,
+        "decoded_logs": raw.decoded_logs,
+        "witness_omitted": has_witness,
+        "note": "Large ZK-STARK proofs and ML-KEM ciphertexts are omitted to stay compact; fetch raw witness directly from archive RPC if needed."
+    }))
+}
+
+fn fetch_compact_block(chain_id: u64, path: &str) -> Result<(Option<u64>, Value), String> {
+    let bytes = rpc_fetch_bytes(chain_id, path)?;
+    let raw: RawBlockResponse =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid upstream block JSON: {e}"))?;
+    let height = raw.header.height;
+    let qc_json = raw.bft_qc.map(|qc| {
+        let signers: Vec<String> = qc
+            .signatures
+            .iter()
+            .filter_map(|s| s.validator.clone())
+            .collect();
+        json!({
+            "block_hash": qc.block_hash,
+            "chain_id": qc.chain_id,
+            "genesis_hash": qc.genesis_hash,
+            "height": qc.height,
+            "manifest_hash": qc.manifest_hash,
+            "protocol_version": qc.protocol_version,
+            "roots": qc.roots,
+            "round": qc.round,
+            "timestamp_ms": qc.timestamp_ms,
+            "vote_type": qc.vote_type,
+            "signature_count": qc.signatures.len(),
+            "validators_signed": signers,
+            "signatures_omitted": true
+        })
+    });
+    let txs_compact: Vec<Value> = raw.txs.into_iter().map(compact_tx_body).collect();
+    let blk_json = json!({
+        "block_hash": raw.block_hash,
+        "finalized": raw.finalized.unwrap_or(true),
+        "header": {
+            "chain_id": raw.header.chain_id,
+            "height": raw.header.height,
+            "timestamp_ms": raw.header.timestamp_ms,
+            "parent_hash": raw.header.parent_hash,
+            "state_root": raw.header.state_root,
+            "accounts_root": raw.header.accounts_root,
+            "note_root": raw.header.note_root,
+            "nullifier_root": raw.header.nullifier_root,
+            "tx_root": raw.header.tx_root,
+            "receipt_root": raw.header.receipt_root,
+            "committee_root": raw.header.committee_root,
+            "beacon_root": raw.header.beacon_root,
+            "base_fee_burned": raw.header.base_fee_burned,
+            "protocol_version": raw.header.protocol_version,
+            "proposer": raw.header.proposer
+        },
+        "bft_qc": qc_json,
+        "tx_count": txs_compact.len(),
+        "txs": txs_compact,
+        "receipts": raw.receipts,
+        "witnesses_and_signatures_omitted": true
+    });
+    Ok((height, blk_json))
+}
+
+fn fetch_compact_finality(chain_id: u64, height: u64) -> Option<Value> {
+    let bytes = rpc_fetch_bytes(chain_id, &format!("/finality/{height}")).ok()?;
+    let raw: RawFinalityResponse = serde_json::from_slice(&bytes).ok()?;
+    let validators: Vec<String> = raw
+        .attestations
+        .iter()
+        .filter_map(|a| a.validator.clone())
+        .collect();
+    Some(json!({
+        "block_hash": raw.block_hash,
+        "chain_id": raw.chain_id,
+        "genesis_hash": raw.genesis_hash,
+        "height": raw.height,
+        "manifest_hash": raw.manifest_hash,
+        "roots": raw.roots,
+        "attestation_count": raw.attestations.len(),
+        "validators": validators,
+        "signatures_omitted": true
+    }))
+}
+
 fn mcp_tool_ok(data: Value) -> Value {
-    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string());
+    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": data,
@@ -334,11 +753,25 @@ fn mcp_tool_err(msg: impl Into<String>) -> Value {
 }
 
 fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &str) -> Value {
-    let chain_id = chain_from_args(args);
+    let chain_id = match parse_chain_id(args) {
+        Ok(c) => c,
+        Err(e) => return mcp_tool_err(e),
+    };
+    let net_slug = net_slug_for_chain(chain_id);
     let ddb = dynamodb::DynamoConfig::from_env();
 
     match name {
         "fortscan_status" => {
+            if chain_id == 4134 {
+                return mcp_tool_ok(json!({
+                    "chain_id": 4134,
+                    "network": "Fortitude Mainnet",
+                    "live": false,
+                    "coming_soon": "Expected March–April 2027",
+                    "rpc_online": false,
+                    "explorer_url": format!("{public_origin}/mainnet")
+                }));
+            }
             let status = rpc_fetch_json(chain_id, "/status").ok();
             let supply = rpc_fetch_json(chain_id, "/supply").ok();
             let cursor = ddb.as_ref().and_then(|cfg| {
@@ -357,6 +790,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_get_block" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(id) = args.get("height_or_hash").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `height_or_hash`");
             };
@@ -364,21 +800,19 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let is_hash = clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
             let path = if is_hash {
                 format!("/block/hash/{clean}")
-            } else if clean.bytes().all(|b| b.is_ascii_digit()) {
+            } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
                 format!("/block/{clean}")
             } else {
                 return mcp_tool_err("height_or_hash must be a decimal height or 64-hex hash");
             };
-            match rpc_fetch_json(chain_id, &path) {
-                Ok(blk) => {
-                    let h = blk["header"]["height"].as_u64();
-                    let cert = h.and_then(|height| {
-                        rpc_fetch_json(chain_id, &format!("/finality/{height}")).ok()
-                    });
+            match fetch_compact_block(chain_id, &path) {
+                Ok((h, blk)) => {
+                    let cert = h.and_then(|height| fetch_compact_finality(chain_id, height));
                     mcp_tool_ok(json!({
+                        "chain_id": chain_id,
                         "block": blk,
                         "finality_certificate": cert,
-                        "explorer_url": h.map(|height| format!("{public_origin}/block/{height}"))
+                        "explorer_url": h.map(|height| format!("{public_origin}/{net_slug}/block/{height}"))
                     }))
                 }
                 Err(e) => mcp_tool_err(format!("failed to fetch block: {e}")),
@@ -386,6 +820,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_get_tx" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(raw) = args.get("tx_hash").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `tx_hash`");
             };
@@ -393,10 +830,11 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return mcp_tool_err("tx_hash must be a 64-character hex string");
             }
-            match rpc_fetch_json(chain_id, &format!("/tx/{clean}?include_witness=false")) {
+            match fetch_compact_tx(chain_id, &clean) {
                 Ok(tx) => mcp_tool_ok(json!({
+                    "chain_id": chain_id,
                     "tx_hash": clean,
-                    "tx_url": format!("{public_origin}/tx/{clean}"),
+                    "tx_url": format!("{public_origin}/{net_slug}/tx/{clean}"),
                     "transaction": tx
                 })),
                 Err(e) => mcp_tool_err(format!("failed to fetch transaction: {e}")),
@@ -404,18 +842,20 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_list_contracts" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let category = args
                 .get("category")
                 .and_then(|v| v.as_str())
                 .unwrap_or("ALL")
                 .to_ascii_uppercase();
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
+            let limit = match parse_bounded_u64(args, "limit", 1, 200, 50) {
+                Ok(n) => n as usize,
+                Err(e) => return mcp_tool_err(e),
+            };
             let Some(ref cfg) = ddb else {
-                return mcp_tool_err("DynamoDB index not configured");
+                return mcp_tool_err("Index storage is not configured");
             };
             match dynamodb::query_pk(cfg, chain_id, "directory", "category", &category, limit, true, None) {
                 Ok(items) => mcp_tool_ok(json!({
@@ -429,6 +869,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_get_contract" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `address`");
             };
@@ -436,26 +879,63 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             if !verify::is_valid_fort_address(&addr) {
                 return mcp_tool_err("invalid fort1... contract address");
             }
-            let meta = ddb.as_ref().and_then(|cfg| {
+            let mut meta = ddb.as_ref().and_then(|cfg| {
                 dynamodb::get_item_pk(cfg, chain_id, "contracts", "address", &addr)
                     .ok()
                     .flatten()
             });
-            let code = rpc_fetch_json(chain_id, &format!("/code/{addr}")).ok();
-            let custody = rpc_fetch_json(chain_id, &format!("/custody/{addr}")).ok();
-            let verified_meta = ddb.as_ref().and_then(|cfg| {
+            let code_meta = verify::fetch_onchain_code_meta(chain_id, &addr);
+            let has_code = code_meta.as_ref().map(|c| c.has_code).unwrap_or(false);
+            let onchain_hash = code_meta
+                .as_ref()
+                .and_then(|c| c.code_hash.as_deref())
+                .map(|s| s.trim_start_matches("0x").to_ascii_lowercase());
+            let custody = if has_code {
+                rpc_fetch_json(chain_id, &format!("/custody/{addr}")).ok()
+            } else {
+                None
+            };
+            let raw_verified_meta = ddb.as_ref().and_then(|cfg| {
                 dynamodb::get_item_pk(cfg, chain_id, "verified_sources", "address", &addr)
                     .ok()
                     .flatten()
             });
+
+            // Never report verified=true when the contract has no deployed bytecode on the live chain
+            let verified_matches_chain = if !has_code {
+                false
+            } else if let Some(ref vm) = raw_verified_meta {
+                let vhash = vm["code_hash"]
+                    .as_str()
+                    .or_else(|| vm["code_sha256"].as_str())
+                    .map(|s| s.trim_start_matches("0x").to_ascii_lowercase());
+                match (onchain_hash.as_deref(), vhash.as_deref()) {
+                    (Some(ch), Some(vh)) => ch == vh,
+                    _ => true,
+                }
+            } else {
+                false
+            };
+
+            if let Some(ref mut obj) = meta.as_mut().and_then(|v| v.as_object_mut()) {
+                obj.insert("verified".to_string(), Value::Bool(verified_matches_chain));
+            }
+            let verified_meta = if verified_matches_chain {
+                raw_verified_meta
+            } else {
+                None
+            };
+
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
                 "address": addr,
-                "contract_url": format!("{public_origin}/contract/{addr}"),
-                "explorer_url": format!("{public_origin}/contract/{addr}"),
+                "has_code": has_code,
+                "verified": verified_matches_chain,
+                "contract_url": format!("{public_origin}/{net_slug}/contract/{addr}"),
+                "explorer_url": format!("{public_origin}/{net_slug}/contract/{addr}"),
                 "contract": meta,
                 "verified_source_meta": verified_meta,
-                "onchain_code": code,
+                "onchain_code": code_meta,
                 "fip115_custody": custody
             }))
         }
@@ -463,19 +943,29 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         "fortscan_get_verified_source" => mcp_tool_err("handled via raw fast-path"),
 
         "fortscan_get_contract_txs" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `address`");
             };
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25).clamp(1, 200) as usize;
+            let addr = addr_raw.trim().to_ascii_lowercase();
+            if !verify::is_valid_fort_address(&addr) {
+                return mcp_tool_err("invalid fort1... contract address");
+            }
+            let limit = match parse_bounded_u64(args, "limit", 1, 200, 25) {
+                Ok(n) => n as usize,
+                Err(e) => return mcp_tool_err(e),
+            };
             let Some(ref cfg) = ddb else {
-                return mcp_tool_err("DynamoDB index not configured");
+                return mcp_tool_err("Index storage is not configured");
             };
             match dynamodb::query_pk(
                 cfg,
                 chain_id,
                 "contract_txs",
                 "contract_address",
-                &addr_raw.trim().to_ascii_lowercase(),
+                &addr,
                 limit,
                 true,
                 None,
@@ -486,32 +976,46 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_get_token_holders" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `address`");
             };
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
-            let Some(ref cfg) = ddb else {
-                return mcp_tool_err("DynamoDB index not configured");
+            let addr = addr_raw.trim().to_ascii_lowercase();
+            if !verify::is_valid_fort_address(&addr) {
+                return mcp_tool_err("invalid fort1... contract address");
+            }
+            let limit = match parse_bounded_u64(args, "limit", 1, 200, 50) {
+                Ok(n) => n as usize,
+                Err(e) => return mcp_tool_err(e),
             };
-            match dynamodb::query_token_holders(
-                cfg,
-                chain_id,
-                &addr_raw.trim().to_ascii_lowercase(),
-                limit,
-            ) {
+            let Some(ref cfg) = ddb else {
+                return mcp_tool_err("Index storage is not configured");
+            };
+            match dynamodb::query_token_holders(cfg, chain_id, &addr, limit) {
                 Ok(items) => mcp_tool_ok(json!({ "chain_id": chain_id, "items": items })),
                 Err(e) => mcp_tool_err(e),
             }
         }
 
         "fortscan_get_tag_activity" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(tag_raw) = args.get("tag32").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `tag32`");
             };
             let clean = tag_raw.trim().trim_start_matches("0x").to_ascii_lowercase();
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
+            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return mcp_tool_err("`tag32` must be a 64-character hex string");
+            }
+            let limit = match parse_bounded_u64(args, "limit", 1, 200, 50) {
+                Ok(n) => n as usize,
+                Err(e) => return mcp_tool_err(e),
+            };
             let Some(ref cfg) = ddb else {
-                return mcp_tool_err("DynamoDB index not configured");
+                return mcp_tool_err("Index storage is not configured");
             };
             match dynamodb::query_pk(cfg, chain_id, "tag_activity", "caller_tag", &clean, limit, true, None) {
                 Ok(items) => mcp_tool_ok(json!({ "chain_id": chain_id, "tag32": clean, "items": items })),
@@ -520,6 +1024,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_read_contract" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `address`");
             };
@@ -559,12 +1066,15 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
         }
 
         "fortscan_search" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
+            }
             let Some(q_raw) = args.get("query").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `query`");
             };
             let q = q_raw.trim();
             let Some(ref cfg) = ddb else {
-                return mcp_tool_err("DynamoDB index not configured");
+                return mcp_tool_err("Index storage is not configured");
             };
             let hits = crate::search_dynamodb(cfg, chain_id, q);
             mcp_tool_ok(json!({ "chain_id": chain_id, "query": q, "hits": hits }))
@@ -582,10 +1092,16 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect::<Vec<_>>()
             });
-            let ttl_seconds = args
-                .get("ttl_seconds")
-                .and_then(|v| v.as_u64())
-                .or(Some(DEFAULT_TEMP_API_KEY_TTL_SECS));
+            let ttl_seconds = match parse_bounded_u64(
+                args,
+                "ttl_seconds",
+                MIN_TEMP_API_KEY_TTL_SECS,
+                MAX_TEMP_API_KEY_TTL_SECS,
+                DEFAULT_TEMP_API_KEY_TTL_SECS,
+            ) {
+                Ok(n) => Some(n),
+                Err(e) => return mcp_tool_err(e),
+            };
 
             match passkey::create_temp_api_key(
                 &auth.account_id,
@@ -618,7 +1134,7 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
                         "max_temp_keys": MAX_TEMP_API_KEYS,
                         "shared_account_rate_limit_rpm": key_rpm,
                         "shared_account_verify_limit_per_min": auth::MAX_VERIFY_PER_MIN,
-                        "cli_usage": format!("export FORTSCAN_API_KEY=\"{raw_key}\""),
+                        "cli_usage": "export FORTSCAN_API_KEY=\"<api_key>\"",
                         "note": "Temporary key is bound to your Passkey account's shared rate limits and automatically expires. Revoke early with `fortscan_revoke_temp_api_key` when CLI verification finishes."
                     }))
                 }
@@ -867,7 +1383,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
                 .and_then(|v| v.get("uri").and_then(|u| u.as_str()).map(|s| s.to_string()))
                 .unwrap_or_default();
-            if uri == SKILL_RESOURCE_URI || uri.ends_with("/SKILL.md") || uri.ends_with("skill.md") {
+            if uri == SKILL_RESOURCE_URI {
                 (
                     200,
                     Some(serialize_jsonrpc_value_result(
@@ -957,7 +1473,24 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     .arguments
                     .and_then(|a| serde_json::from_str(a.get()).ok())
                     .unwrap_or_else(|| json!({}));
-                let chain_id = chain_from_args(&args);
+                let chain_id = match parse_chain_id(&args) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return (
+                            200,
+                            Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
+                        );
+                    }
+                };
+                if chain_id == 4134 {
+                    return (
+                        200,
+                        Some(serialize_jsonrpc_value_result(
+                            req_id,
+                            &mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet)."),
+                        )),
+                    );
+                }
                 let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
                     return (
                         200,
@@ -967,11 +1500,25 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                         )),
                     );
                 };
+                let addr_clean = addr_raw.trim().to_ascii_lowercase();
+                if let Some(code_meta) = verify::fetch_onchain_code_meta(chain_id, &addr_clean) {
+                    if !code_meta.has_code {
+                        return (
+                            200,
+                            Some(serialize_jsonrpc_value_result(
+                                req_id,
+                                &mcp_tool_err(format!(
+                                    "no deployed contract code found on-chain at {addr_clean} on chain {chain_id}"
+                                )),
+                            )),
+                        );
+                    }
+                }
                 let include_files = args
                     .get("include_files")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                return match verify::load_verified_source_raw(chain_id, addr_raw) {
+                return match verify::load_verified_source_raw(chain_id, &addr_clean) {
                     Ok(Some(raw_bundle)) => {
                         if include_files {
                             (200, Some(serialize_raw_tool_ok(req_id, &raw_bundle)))
@@ -992,7 +1539,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                         Some(serialize_jsonrpc_value_result(
                             req_id,
                             &mcp_tool_err(format!(
-                                "no verified source found for {addr_raw} on chain {chain_id}"
+                                "no verified source found for {addr_clean} on chain {chain_id}"
                             )),
                         )),
                     ),

@@ -468,7 +468,7 @@ export const HomePage: React.FC = () => {
             <div className="fs-card-header">
               <div className="flex items-center gap-2">
                 <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                  Verified Contracts and Token Standards
+                  Genesis Policy &amp; Featured Live Contracts
                 </h2>
                 <span className="font-mono text-[11.5px] text-[#71717A]">
                   ({MARANAIA_KNOWN_CONTRACTS.length})
@@ -534,14 +534,24 @@ export const HomePage: React.FC = () => {
                           <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
                         </td>
                         <td className="font-mono text-[12.5px] tabular-nums">
-                          <Link to={netPath(`/block/${c.deploy_height}`)} className="fs-link">
-                            {c.deploy_height.toLocaleString()}
-                          </Link>
+                          {c.deploy_height === 0 ? (
+                            <span className="text-[#71717A]">Genesis (#0)</span>
+                          ) : (
+                            <Link to={netPath(`/block/${c.deploy_height}`)} className="fs-link">
+                              {c.deploy_height.toLocaleString()}
+                            </Link>
+                          )}
                         </td>
                         <td>
-                          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#157347] dark:text-[#6EE7B7]">
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Verified
-                          </span>
+                          {c.verified ? (
+                            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#157347] dark:text-[#6EE7B7]">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Verified
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                              On-Chain
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );

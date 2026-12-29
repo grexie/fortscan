@@ -169,12 +169,12 @@ pub fn dynamodb_call(cfg: &DynamoConfig, target_op: &str, payload: &Value) -> Re
     if (200..300).contains(&status) {
         Ok(parsed)
     } else {
-        let msg = parsed["message"]
-            .as_str()
-            .or_else(|| parsed["Message"].as_str())
-            .or_else(|| parsed["__type"].as_str())
-            .unwrap_or("DynamoDB error");
-        Err(format!("DynamoDB {target_op} HTTP {status}: {msg}"))
+        // Never leak raw AWS/DynamoDB table names, ARNs, or internal exception strings to callers.
+        if (400..500).contains(&status) {
+            Err("index query rejected (invalid parameter or resource)".to_string())
+        } else {
+            Err("index storage temporarily unavailable".to_string())
+        }
     }
 }
 

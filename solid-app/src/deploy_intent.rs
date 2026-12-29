@@ -137,6 +137,20 @@ fn format_iso_utc(secs: u64) -> String {
     )
 }
 
+/// Validates that `bytes` is either a standard WebAssembly module/component (`\0asm` + v1 or component v0x0d000100)
+/// or a portable `.solid` envelope (`SOLID01\0`).
+pub fn is_valid_wasm_or_solid_artifact(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    if &bytes[0..4] == b"\0asm" {
+        let ver = &bytes[4..8];
+        // Core WebAssembly 1.0 module OR WebAssembly Component Model (WASI P2)
+        return ver == [0x01, 0x00, 0x00, 0x00] || ver == [0x0d, 0x00, 0x01, 0x00];
+    }
+    bytes.starts_with(b"SOLID01\0")
+}
+
 pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: &str) -> (u16, Value) {
     if !auth.authenticated {
         return (
@@ -156,10 +170,16 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
     };
 
     let chain_id = req.chain_id.unwrap_or(4314);
-    if chain_id != 4314 && chain_id != 4134 {
+    if chain_id == 4134 {
         return (
             400,
-            json!({ "error": "unsupported chain_id (must be 4314 for Maranaia Testnet or 4134 for Mainnet)" }),
+            json!({ "error": "Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027) and is not live yet. Use chain_id 4314 (Maranaia Testnet)." }),
+        );
+    }
+    if chain_id != 4314 {
+        return (
+            400,
+            json!({ "error": "unsupported chain_id (currently only 4314 Maranaia Testnet is live)" }),
         );
     }
 
@@ -176,6 +196,12 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         return (
             400,
             json!({ "error": format!("compiled contract bytecode must be 1..={MAX_DEPLOY_WASM_BYTES} bytes") }),
+        );
+    }
+    if !is_valid_wasm_or_solid_artifact(&raw_wasm) {
+        return (
+            400,
+            json!({ "error": "compiled_wasm_base64 must decode to a valid WebAssembly (.wasm component/module with \\0asm header) or .solid (SOLID01) artifact" }),
         );
     }
 
@@ -210,7 +236,16 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
     let code_hash = hex::encode(h.finalize());
     let code_size = raw_wasm.len() as u64;
     let est_fee = estimate_deploy_base_fee(code_size);
-    let gas_limit = req.gas_limit.unwrap_or(5_000_000).clamp(500_000, 50_000_000);
+    let gas_limit = match req.gas_limit {
+        None => 5_000_000,
+        Some(g) if (500_000..=50_000_000).contains(&g) => g,
+        Some(g) => {
+            return (
+                400,
+                json!({ "error": format!("gas_limit must be between 500000 and 50000000 (got {g})") }),
+            );
+        }
+    };
     let now_s = db::now_epoch_s();
     let expires_at_s = now_s.saturating_add(DEPLOY_INTENT_TTL_SECS);
     let intent_id = format!("dep_{}", db::random_hex(12));
@@ -281,11 +316,11 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
             let bucket =
                 s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
             let s3_key = format!("sources/{rel_path}");
-            if let Err(s3_err) = s3::put_json_object(&ddb, &bucket, &s3_key, &payload_bytes) {
+            if let Err(_s3_err) = s3::put_json_object(&ddb, &bucket, &s3_key, &payload_bytes) {
                 return (
                     502,
                     json!({
-                        "error": format!("failed to persist staged bytecode (VFS: {vfs_err}; S3: {s3_err})")
+                        "error": "failed to persist staged contract bytecode to storage"
                     }),
                 );
             }

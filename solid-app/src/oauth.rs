@@ -100,18 +100,56 @@ pub fn authorization_server_metadata(origin: &str) -> Value {
     })
 }
 
+fn is_loopback_boundary(rest: &str) -> bool {
+    match rest.as_bytes().first() {
+        None | Some(b'/') | Some(b'?') => true,
+        Some(b':') => {
+            let after_colon = &rest[1..];
+            let port_end = after_colon
+                .find(|c| c == '/' || c == '?')
+                .unwrap_or(after_colon.len());
+            let port = &after_colon[..port_end];
+            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 pub fn is_allowed_redirect_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+    {
         return false;
     }
-    trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("vscode://")
-        || trimmed.starts_with("antigravity://")
-        || trimmed.starts_with("cursor://")
+    if let Some(rest) = trimmed.strip_prefix("http://127.0.0.1") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://localhost") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://[::1]") {
+        return is_loopback_boundary(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host_end = rest.find(|c| c == '/' || c == '?' || c == ':').unwrap_or(rest.len());
+        let host = &rest[..host_end];
+        return !host.is_empty()
+            && !host.contains('@')
+            && host.contains('.')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    }
+    for scheme in ["vscode://", "antigravity://", "cursor://"] {
+        if let Some(rest) = trimmed.strip_prefix(scheme) {
+            return !rest.is_empty();
+        }
+    }
+    false
 }
 
 /// RFC 7591 Dynamic Client Registration (`POST /oauth/register`).

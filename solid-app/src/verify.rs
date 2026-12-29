@@ -8,7 +8,7 @@
 //! well within Solid Hosted's per-request Wasm fuel budget.
 
 use crate::auth::{self, AuthContext};
-use crate::{dynamodb, http_client, rpc_fetch_json, s3, vfs};
+use crate::{deploy_intent, dynamodb, http_client, rpc_fetch_bytes, s3, vfs};
 use base64::Engine;
 use serde::de::{self, IgnoredAny, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -121,6 +121,9 @@ pub fn load_verified_source_raw(chain_id: u64, addr_raw: &str) -> Result<Option<
         {
             if let Some(obj) = meta.as_object_mut() {
                 obj.insert("verified".to_string(), Value::Bool(true));
+                if !obj.contains_key("abi") {
+                    obj.insert("abi".to_string(), Value::Array(Vec::new()));
+                }
             }
             if let Ok(bytes) = serde_json::to_vec(&meta) {
                 return Ok(Some(bytes));
@@ -226,15 +229,63 @@ pub fn strip_files_from_raw_bundle(raw: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&out).map_err(|e| format!("failed to serialize summary bundle: {e}"))
 }
 
-fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<u64>)> {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OnchainCodeProxy {
+    pub admin_hex: Option<String>,
+    pub frozen: Option<bool>,
+    pub implementation: Option<String>,
+    pub is_fip1967_proxy: Option<bool>,
+    pub timelock_hex: Option<String>,
+}
+
+/// Zero-DOM streaming view of `/code/{addr}` that skips the 100 KB+ `bytecode_hex` blob.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OnchainCodeMeta {
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub address_hex: Option<String>,
+    #[serde(default)]
+    pub has_code: bool,
+    #[serde(default)]
+    pub code_hash: Option<String>,
+    #[serde(default)]
+    pub code_sha256: Option<String>,
+    #[serde(default)]
+    pub code_size: u64,
+    #[serde(default)]
+    pub height: u64,
+    #[serde(default)]
+    pub immutable_vesting: bool,
+    #[serde(default)]
+    pub pending_creator_init: Option<Value>,
+    #[serde(default)]
+    pub storage_mode: Option<String>,
+    #[serde(default)]
+    pub storage_root: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<OnchainCodeProxy>,
+    #[serde(default, skip_serializing)]
+    pub bytecode_hex: Option<IgnoredAny>,
+}
+
+pub fn fetch_onchain_code_meta(chain_id: u64, addr: &str) -> Option<OnchainCodeMeta> {
     let path = format!("/code/{addr}");
-    let val = rpc_fetch_json(chain_id, &path).ok()?;
-    let hash = val["code_hash"]
-        .as_str()
-        .or_else(|| val["code_sha256"].as_str())
+    let bytes = rpc_fetch_bytes(chain_id, &path).ok()?;
+    serde_json::from_slice::<OnchainCodeMeta>(&bytes).ok()
+}
+
+fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<u64>)> {
+    let meta = fetch_onchain_code_meta(chain_id, addr)?;
+    if !meta.has_code {
+        return None;
+    }
+    let hash = meta
+        .code_hash
+        .as_deref()
+        .or(meta.code_sha256.as_deref())
         .and_then(clean_hex_hash)?;
-    let size = val["code_size"].as_u64();
-    Some((hash, size))
+    Some((hash, Some(meta.code_size)))
 }
 
 fn invert_height_key(height: u64, addr: &str) -> String {
@@ -487,6 +538,12 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
                 json!({ "verified": false, "error": "Compiled artifact empty or exceeds 256 KiB cap" }),
             );
         }
+        if !deploy_intent::is_valid_wasm_or_solid_artifact(&raw_bytes) {
+            return (
+                400,
+                json!({ "verified": false, "error": "Compiled artifact must be a valid WebAssembly (.wasm) or .solid (SOLID01) binary" }),
+            );
+        }
         computed_sha3_hash = Some(sha3_256_hex(&raw_bytes));
         computed_code_size = Some(raw_bytes.len() as u64);
     }
@@ -552,15 +609,19 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         .flatten();
     let onchain_info = fetch_onchain_code_info(chain_id, &addr);
 
-    let expected_onchain_hash = onchain_info
-        .as_ref()
-        .map(|(h, _)| h.clone())
-        .or_else(|| {
-            existing_meta
-                .as_ref()
-                .and_then(|m| m["code_hash"].as_str())
-                .and_then(clean_hex_hash)
-        });
+    // Require live deployed on-chain code — never mark a non-existent address as verified.
+    let Some((chain_hash, onchain_size)) = onchain_info else {
+        return (
+            404,
+            json!({
+                "verified": false,
+                "has_code": false,
+                "error": format!("No deployed contract code found on-chain at {addr} on chain {chain_id}.")
+            }),
+        );
+    };
+    let expected_onchain_hash = Some(chain_hash);
+    let onchain_info = expected_onchain_hash.as_ref().map(|h| (h.clone(), onchain_size));
 
     let mut onchain_matched = false;
     if let Some(ref chain_hash) = expected_onchain_hash {
@@ -732,16 +793,16 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
     let bundle_rel = format!("{chain_id}/{addr}/bundle.json");
 
     // Prefer native writable `solid-storage` `/sources` VFS, falling back to direct SigV4 S3 PutObject.
-    if let Err(vfs_err) = vfs::write_vfs_file("sources", &bundle_rel, &bundle_bytes) {
-        if let Err(s3_err) = s3::put_json_object(&ddb, &bucket, &s3_key, &bundle_bytes) {
-            return (
-                502,
-                json!({
-                    "verified": false,
-                    "error": format!("Failed to persist verified source bundle (VFS: {vfs_err}; S3: {s3_err})")
-                }),
-            );
-        }
+    if vfs::write_vfs_file("sources", &bundle_rel, &bundle_bytes).is_err()
+        && s3::put_json_object(&ddb, &bucket, &s3_key, &bundle_bytes).is_err()
+    {
+        return (
+            502,
+            json!({
+                "verified": false,
+                "error": "Failed to persist verified source bundle to storage."
+            }),
+        );
     }
 
     // Upsert DynamoDB `verified_sources`
@@ -759,12 +820,12 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
     if let Some(ref ia) = init_args_hex {
         vs_item["init_args_hex"] = json!(ia);
     }
-    if let Err(e) = dynamodb::put_item(&ddb, chain_id, "verified_sources", &vs_item) {
+    if dynamodb::put_item(&ddb, chain_id, "verified_sources", &vs_item).is_err() {
         return (
             502,
             json!({
                 "verified": false,
-                "error": format!("S3 bundle uploaded, but DynamoDB verified_sources PutItem failed: {e}")
+                "error": "Source bundle persisted, but index metadata update failed."
             }),
         );
     }

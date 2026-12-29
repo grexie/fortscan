@@ -219,7 +219,8 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
         // Public Honeypot Deploy-Intent Read & Completion Callback (CORS-enabled for honeypot.grexie.com)
         if let Some(rest) = path.strip_prefix("/api/v1/deploy-intents/") {
             if matches!(method, Method::Get) && !rest.contains('/') {
-                let (st, res) = deploy_intent::get_deploy_intent(rest, true, &public_origin);
+                let include_payload = parse_query_param(query, "meta") != Some("1");
+                let (st, res) = deploy_intent::get_deploy_intent(rest, include_payload, &public_origin);
                 send_json_with_headers(
                     response_out,
                     st,
@@ -943,8 +944,8 @@ pub fn rpc_upstreams_for_chain(chain_id: u64) -> Vec<String> {
     urls
 }
 
-/// Internal GET helper against Fortitude Archive RPC used by MCP tools and verifier.
-pub fn rpc_fetch_json(chain_id: u64, subpath_with_query: &str) -> Result<Value, String> {
+/// Raw GET helper against Fortitude Archive RPC (avoids `serde_json::Value` DOM bloat on 100 KB+ responses).
+pub fn rpc_fetch_bytes(chain_id: u64, subpath_with_query: &str) -> Result<Vec<u8>, String> {
     let api_key = std::env::var("FORT_RPC_API_KEY").ok().filter(|s| !s.is_empty());
     let upstreams = rpc_upstreams_for_chain(chain_id);
     let mut last_err = "upstream Fortitude Archive RPC unavailable".to_string();
@@ -956,15 +957,19 @@ pub fn rpc_fetch_json(chain_id: u64, subpath_with_query: &str) -> Result<Value, 
             hdrs.push(("x-api-key", key.as_str()));
         }
         match http_client::send_request("GET", &full_url, &hdrs, None, http_client::MAX_HTTP_RESP_BYTES) {
-            Ok((st, bytes)) if (200..300).contains(&st) => {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("invalid upstream RPC JSON: {e}"));
-            }
+            Ok((st, bytes)) if (200..300).contains(&st) => return Ok(bytes),
+            Ok((404, _)) => return Err("not found on chain".to_string()),
             Ok((st, _)) => last_err = format!("upstream RPC HTTP {st}"),
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+/// Internal GET helper against Fortitude Archive RPC used by MCP tools and verifier.
+pub fn rpc_fetch_json(chain_id: u64, subpath_with_query: &str) -> Result<Value, String> {
+    let bytes = rpc_fetch_bytes(chain_id, subpath_with_query)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid upstream RPC JSON: {e}"))
 }
 
 /// Internal POST helper against Fortitude Archive RPC used by MCP `fortscan_read_contract`.
@@ -1381,10 +1386,22 @@ fn handle_api_v1(
         return;
     }
 
-    let limit = parse_query_param(query, "limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, 200);
+    let limit = match parse_query_param(query, "limit") {
+        None => 50usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=200).contains(&n) => n,
+            _ => {
+                send_json(
+                    out,
+                    400,
+                    "no-store",
+                    &json!({ "error": "query parameter `limit` must be an integer between 1 and 200" }),
+                    false,
+                );
+                return;
+            }
+        },
+    };
 
     if path == "/api/v1/txs" {
         match tx_index::get_recent_txs(chain_id, limit) {
