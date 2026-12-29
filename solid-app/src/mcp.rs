@@ -1,35 +1,66 @@
-//! Streamable HTTP Model Context Protocol (MCP) Server (`POST /mcp` & `GET /mcp`)
-//! plus OpenAPI 3.1 (`/api/v1/openapi.json`) and Agent Skill manifest (`/skill/SKILL.md`).
+//! Streamable HTTP Model Context Protocol (MCP) Server (`POST /mcp` & `GET /mcp`),
+//! MCP Resource (`fortscan://skill/SKILL.md`), OpenAPI 3.1 (`/api/v1/openapi.json`),
+//! and comprehensive Agent Skill manifest (`/skill/SKILL.md`).
 //!
-//! Enables AI agents, `forc`, and `fort deploy` workflows to query Fortscan blocks, shielded
-//! transactions, contracts, holders, `tag32` activity, and verified Forlica source code —
-//! and verify newly deployed contracts with a `verify`-scoped API key.
+//! Authentication: Passkey OAuth 2.1 + PKCE ceremony (`/.well-known/oauth-protected-resource`)
+//! or Passkey-minted API keys. All limits are enforced per account across all keys & MCP sessions:
+//! - Read account:   60 req/min
+//! - Verify account: 120 req/min
+//! - Verification:   5 verifications/min
+//! - Temp CLI keys:  up to 2 active per account, <= 30 min TTL, revocable
 
-use crate::auth::AuthContext;
-use crate::{dynamodb, rpc_fetch_json, rpc_post_json, verify};
+use crate::auth::{self, AuthContext};
+use crate::passkey::{
+    self, ApiKeyKind, DEFAULT_TEMP_API_KEY_TTL_SECS, MAX_TEMP_API_KEYS, MAX_TEMP_API_KEY_TTL_SECS,
+    MIN_TEMP_API_KEY_TTL_SECS,
+};
+use crate::{db, deploy_intent, dynamodb, rpc_fetch_json, rpc_post_json, verify};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SKILL_RESOURCE_URI: &str = "fortscan://skill/SKILL.md";
 
-pub fn mcp_info_json(auth: &AuthContext) -> Value {
+fn format_iso_utc(secs: u64) -> String {
+    let (date_stamp, amz) = dynamodb::format_amz_timestamps(secs);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &date_stamp[0..4],
+        &date_stamp[4..6],
+        &date_stamp[6..8],
+        &amz[9..11],
+        &amz[11..13],
+        &amz[13..15]
+    )
+}
+
+pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
     json!({
         "name": "fortscan",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
-        "endpoint": "https://fortscan.grexie.com/mcp",
-        "skill": "https://fortscan.grexie.com/skill/SKILL.md",
-        "openapi": "https://fortscan.grexie.com/api/v1/openapi.json",
+        "endpoint": format!("{origin}/mcp"),
+        "skill": format!("{origin}/skill/SKILL.md"),
+        "openapi": format!("{origin}/api/v1/openapi.json"),
+        "oauth": {
+            "protected_resource_metadata": format!("{origin}/.well-known/oauth-protected-resource"),
+            "authorization_server_metadata": format!("{origin}/.well-known/oauth-authorization-server"),
+            "ceremony": "WebAuthn Passkey OAuth 2.1 + PKCE S256"
+        },
         "auth": {
             "authenticated": auth.authenticated,
+            "kind": auth.kind.as_str(),
+            "account_id": auth.account_id,
             "label": auth.label,
             "scopes": auth.scopes,
             "rate_limit_rpm": auth.rate_limit_rpm,
-            "headers": ["X-API-Key: fs_live_...", "Authorization: Bearer fs_live_..."]
+            "verify_limit_per_min": auth.verify_limit_per_min,
+            "max_temp_api_keys": MAX_TEMP_API_KEYS,
+            "max_temp_api_key_ttl_seconds": MAX_TEMP_API_KEY_TTL_SECS
         },
-        "tools_count": 12
+        "tools_count": 17
     })
 }
 
@@ -175,7 +206,7 @@ pub fn tools_list() -> Value {
         },
         {
             "name": "fortscan_verify_contract",
-            "description": "Verify and publish Forlica (.for) source files, FIP-4 ABI, and forlica-slots-v1 layout for a deployed fort1... contract. Requires a `verify`-scoped API key.",
+            "description": "Verify and publish Forlica (.for) source files, FIP-4 ABI, and forlica-slots-v1 layout for a deployed fort1... contract. Limited to 5 verifications/min per account across REST & MCP.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -198,6 +229,77 @@ pub fn tools_list() -> Value {
                     "deploy_tx": { "type": "string" }
                 },
                 "required": ["address", "entry_file", "files"]
+            }
+        },
+        {
+            "name": "fortscan_create_temp_api_key",
+            "description": "Mint a temporary, revocable CLI API key (`fs_tmp_...`) lasting 60..=1800 seconds (max 30 minutes) so an agent can run `fort deploy --verify` or `forc verify` locally. At most 2 active temporary keys per account; strictly bound by the user's per-account API (60/120 req/min) and verification (5/min) limits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "Human-readable label (e.g. 'forc verify Token.for')", "default": "MCP CLI deploy/verify" },
+                    "scopes": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["read", "verify"] },
+                        "default": ["read", "verify"]
+                    },
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "minimum": 60,
+                        "maximum": 1800,
+                        "default": 900,
+                        "description": "Lifetime in seconds (min 60, max 1800 = 30 minutes)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "fortscan_list_temp_api_keys",
+            "description": "List active temporary MCP CLI API keys for the signed-in Passkey account (metadata & expiry only, never plaintext secrets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "fortscan_revoke_temp_api_key",
+            "description": "Immediately revoke an active temporary MCP CLI API key by `key_id` (`fst_...`), freeing one of the 2 temporary key slots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key_id": { "type": "string", "description": "Temporary key ID (e.g. 'fst_...')" }
+                },
+                "required": ["key_id"]
+            }
+        },
+        {
+            "name": "fortscan_create_deploy_intent",
+            "description": "Stage a compiled Forlica `.wasm`/`.solid` contract (<= 256 KiB) and generate a direct Honeypot deep link (`https://honeypot.grexie.com/deploy?intent=...`) so the user can review the SHA3-256 code hash, sign with their Passkey, and broadcast the shielded contract deployment without ever exposing wallet keys to the agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "compiled_wasm_base64": { "type": "string", "description": "Base64-encoded WASI P2 .wasm component or .solid artifact compiled by `forc build`" },
+                    "name": { "type": "string", "description": "Contract display name shown on Honeypot authorization screen" },
+                    "symbol": { "type": "string", "description": "Optional token symbol" },
+                    "description": { "type": "string", "description": "Optional short description of what the contract does" },
+                    "gas_limit": { "type": "integer", "default": 5000000 },
+                    "deploy_salt_hex": { "type": "string", "description": "Optional 32-byte (64-hex) deterministic deploy salt" },
+                    "init_calldata_hex": { "type": "string", "description": "Optional FIP-4 constructor `init` (0x00000000) calldata hex" },
+                    "creator_only_init": { "type": "boolean", "description": "Lock `0x00000000` init strictly to the deployer's scoped caller_tag via FORTDEP1 envelope (defaults true when init_calldata_hex is provided)" }
+                },
+                "required": ["compiled_wasm_base64", "name"]
+            }
+        },
+        {
+            "name": "fortscan_get_deploy_intent",
+            "description": "Check whether the user has authorized & broadcast a staged Honeypot deploy intent (`dep_...`), returning `status`, `tx_hash`, `contract_address`, and direct Fortscan `tx_url` & `contract_url` links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "intent_id": { "type": "string", "description": "Deploy intent ID (e.g. 'dep_...')" }
+                },
+                "required": ["intent_id"]
             }
         }
     ])
@@ -231,7 +333,7 @@ fn mcp_tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
-fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
+fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &str) -> Value {
     let chain_id = chain_from_args(args);
     let ddb = dynamodb::DynamoConfig::from_env();
 
@@ -273,7 +375,11 @@ fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
                     let cert = h.and_then(|height| {
                         rpc_fetch_json(chain_id, &format!("/finality/{height}")).ok()
                     });
-                    mcp_tool_ok(json!({ "block": blk, "finality_certificate": cert }))
+                    mcp_tool_ok(json!({
+                        "block": blk,
+                        "finality_certificate": cert,
+                        "explorer_url": h.map(|height| format!("{public_origin}/block/{height}"))
+                    }))
                 }
                 Err(e) => mcp_tool_err(format!("failed to fetch block: {e}")),
             }
@@ -288,7 +394,11 @@ fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
                 return mcp_tool_err("tx_hash must be a 64-character hex string");
             }
             match rpc_fetch_json(chain_id, &format!("/tx/{clean}?include_witness=false")) {
-                Ok(tx) => mcp_tool_ok(tx),
+                Ok(tx) => mcp_tool_ok(json!({
+                    "tx_hash": clean,
+                    "tx_url": format!("{public_origin}/tx/{clean}"),
+                    "transaction": tx
+                })),
                 Err(e) => mcp_tool_err(format!("failed to fetch transaction: {e}")),
             }
         }
@@ -341,7 +451,8 @@ fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
             mcp_tool_ok(json!({
                 "chain_id": chain_id,
                 "address": addr,
-                "explorer_url": format!("https://fortscan.grexie.com/contract/{addr}"),
+                "contract_url": format!("{public_origin}/contract/{addr}"),
+                "explorer_url": format!("{public_origin}/contract/{addr}"),
                 "contract": meta,
                 "verified_source_meta": verified_meta,
                 "onchain_code": code,
@@ -459,6 +570,137 @@ fn execute_tool(name: &str, args: &Value, _auth: &AuthContext) -> Value {
             mcp_tool_ok(json!({ "chain_id": chain_id, "query": q, "hits": hits }))
         }
 
+        "fortscan_create_temp_api_key" => {
+            if !auth.can_mint_temp_keys() {
+                return mcp_tool_err(
+                    "Temporary API keys can only be created from a Passkey-authorized MCP session (temporary keys cannot mint additional keys).",
+                );
+            }
+            let label = args.get("label").and_then(|v| v.as_str());
+            let scopes = args.get("scopes").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
+            let ttl_seconds = args
+                .get("ttl_seconds")
+                .and_then(|v| v.as_u64())
+                .or(Some(DEFAULT_TEMP_API_KEY_TTL_SECS));
+
+            match passkey::create_temp_api_key(
+                &auth.account_id,
+                label,
+                scopes,
+                ttl_seconds,
+                &auth.scopes,
+            ) {
+                Ok((raw_key, rec, active_count)) => {
+                    let exp_s = rec.expires_at_s.unwrap_or(0);
+                    let ttl_actual = exp_s.saturating_sub(rec.created_at_s);
+                    let key_rpm = if rec.scopes.iter().any(|s| s == "verify") {
+                        auth::DEFAULT_VERIFY_RPM
+                    } else {
+                        auth::DEFAULT_KEY_RPM
+                    };
+                    mcp_tool_ok(json!({
+                        "key_id": rec.key_id,
+                        "api_key": raw_key,
+                        "prefix": rec.prefix,
+                        "label": rec.label,
+                        "scopes": rec.scopes,
+                        "ttl_seconds": ttl_actual,
+                        "max_ttl_seconds": MAX_TEMP_API_KEY_TTL_SECS,
+                        "min_ttl_seconds": MIN_TEMP_API_KEY_TTL_SECS,
+                        "expires_at_epoch_s": exp_s,
+                        "expires_at": format_iso_utc(exp_s),
+                        "account_id": rec.account_id,
+                        "active_temp_keys": active_count,
+                        "max_temp_keys": MAX_TEMP_API_KEYS,
+                        "shared_account_rate_limit_rpm": key_rpm,
+                        "shared_account_verify_limit_per_min": auth::MAX_VERIFY_PER_MIN,
+                        "cli_usage": format!("export FORTSCAN_API_KEY=\"{raw_key}\""),
+                        "note": "Temporary key is bound to your Passkey account's shared rate limits and automatically expires. Revoke early with `fortscan_revoke_temp_api_key` when CLI verification finishes."
+                    }))
+                }
+                Err((status, msg)) => mcp_tool_err(format!("HTTP {status}: {msg}")),
+            }
+        }
+
+        "fortscan_list_temp_api_keys" => {
+            if !auth.can_mint_temp_keys() {
+                return mcp_tool_err("Listing temporary API keys requires a Passkey-authorized MCP session.");
+            }
+            let now_s = db::now_epoch_s();
+            match passkey::list_account_keys(&auth.account_id) {
+                Ok(keys) => {
+                    let temps: Vec<Value> = keys
+                        .into_iter()
+                        .filter(|k| k.kind == ApiKeyKind::Temporary)
+                        .map(|k| {
+                            let exp = k.expires_at_s.unwrap_or(0);
+                            json!({
+                                "key_id": k.key_id,
+                                "prefix": k.prefix,
+                                "label": k.label,
+                                "scopes": k.scopes,
+                                "created_at_epoch_s": k.created_at_s,
+                                "expires_at_epoch_s": exp,
+                                "expires_at": format_iso_utc(exp),
+                                "remaining_seconds": exp.saturating_sub(now_s)
+                            })
+                        })
+                        .collect();
+                    mcp_tool_ok(json!({
+                        "account_id": auth.account_id,
+                        "active_temp_keys": temps.len(),
+                        "max_temp_keys": MAX_TEMP_API_KEYS,
+                        "keys": temps
+                    }))
+                }
+                Err((status, msg)) => mcp_tool_err(format!("HTTP {status}: {msg}")),
+            }
+        }
+
+        "fortscan_revoke_temp_api_key" => {
+            if !auth.can_mint_temp_keys() {
+                return mcp_tool_err("Revoking temporary API keys requires a Passkey-authorized MCP session.");
+            }
+            let Some(key_id) = args.get("key_id").and_then(|v| v.as_str()).map(str::trim) else {
+                return mcp_tool_err("missing required argument `key_id`");
+            };
+            match passkey::revoke_api_key(&auth.account_id, key_id, true) {
+                Ok(revoked) => mcp_tool_ok(json!({
+                    "revoked": true,
+                    "key_id": revoked.key_id,
+                    "prefix": revoked.prefix,
+                    "label": revoked.label
+                })),
+                Err((status, msg)) => mcp_tool_err(format!("HTTP {status}: {msg}")),
+            }
+        }
+
+        "fortscan_create_deploy_intent" => mcp_tool_err("handled via raw fast-path"),
+
+        "fortscan_get_deploy_intent" => {
+            let Some(intent_id) = args.get("intent_id").and_then(|v| v.as_str()).map(str::trim) else {
+                return mcp_tool_err("missing required argument `intent_id`");
+            };
+            let (st, res) = deploy_intent::get_deploy_intent(intent_id, false, public_origin);
+            if (200..300).contains(&st) {
+                mcp_tool_ok(res)
+            } else {
+                let err = res["error"]
+                    .as_str()
+                    .unwrap_or("failed to fetch deploy intent")
+                    .to_string();
+                json!({
+                    "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                    "structuredContent": res,
+                    "isError": true
+                })
+            }
+        }
+
         "fortscan_verify_contract" => mcp_tool_err("handled via raw fast-path"),
 
         _ => mcp_tool_err(format!("unknown tool: {name}")),
@@ -549,9 +791,7 @@ fn serialize_jsonrpc_value_result(req_id: &RawValue, result: &Value) -> Vec<u8> 
 }
 
 /// Processes a JSON-RPC 2.0 Streamable HTTP MCP request and returns `(http_status, Option<raw_json_bytes>)`.
-/// Uses `RawValue` for large tool arguments/responses (`fortscan_verify_contract`,
-/// `fortscan_get_verified_source`) to stay well within Solid Hosted's Wasm fuel budget.
-pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<u8>>) {
+pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str) -> (u16, Option<Vec<u8>>) {
     let parsed: JsonRpcEnvelope<'_> = match serde_json::from_slice(req_bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -569,7 +809,6 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
         }
     };
 
-    // Notifications (no id) return 202 Accepted with empty body per MCP Streamable HTTP spec
     let Some(req_id) = parsed.id else {
         return (202, None);
     };
@@ -585,13 +824,16 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
                 &json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
                     },
                     "serverInfo": {
                         "name": "fortscan",
-                        "version": "1.1.0"
+                        "version": "1.2.0"
                     },
-                    "instructions": "Fortscan MCP Server for Fortitude (FORT). Query blocks, shielded transactions, contracts, holders, tag32 activity, and verified Forlica source code. Supply an API key with `verify` scope via X-API-Key or Authorization: Bearer to call `fortscan_verify_contract`."
+                    "instructions": format!(
+                        "Fortscan MCP Server for Fortitude (FORT). Read the bundled skill resource `{SKILL_RESOURCE_URI}` (also at {public_origin}/skill/SKILL.md) for `forc`/`fort` compilation, FIP/FRC standards, Honeypot contract-deploy deep links (`fortscan_create_deploy_intent` -> https://honeypot.grexie.com/deploy?intent=...), temporary CLI verification keys (`fortscan_create_temp_api_key`, max 2 active, <= 30m), and verification limits (5/min per account). After deploying or verifying any contract, ALWAYS give the user clickable links to {public_origin}/tx/<tx_hash> and {public_origin}/contract/<fort1_address>#code."
+                    )
                 }),
             )),
         ),
@@ -603,6 +845,60 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
                 &json!({ "tools": tools_list() }),
             )),
         ),
+        "resources/list" => (
+            200,
+            Some(serialize_jsonrpc_value_result(
+                req_id,
+                &json!({
+                    "resources": [
+                        {
+                            "uri": SKILL_RESOURCE_URI,
+                            "name": "Fortscan & Forlica Contract Development Skill (SKILL.md)",
+                            "description": "Complete guide for compiling Forlica (.for) with forc, reading Fortitude FIP/FRC specs, authorizing contract deployment via Honeypot deep links, minting <=30m temporary CLI verification keys, and linking users to Fortscan tx & contract pages.",
+                            "mimeType": "text/markdown"
+                        }
+                    ]
+                }),
+            )),
+        ),
+        "resources/read" => {
+            let uri = parsed
+                .params
+                .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
+                .and_then(|v| v.get("uri").and_then(|u| u.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            if uri == SKILL_RESOURCE_URI || uri.ends_with("/SKILL.md") || uri.ends_with("skill.md") {
+                (
+                    200,
+                    Some(serialize_jsonrpc_value_result(
+                        req_id,
+                        &json!({
+                            "contents": [
+                                {
+                                    "uri": SKILL_RESOURCE_URI,
+                                    "mimeType": "text/markdown",
+                                    "text": SKILL_MD
+                                }
+                            ]
+                        }),
+                    )),
+                )
+            } else {
+                #[derive(Serialize)]
+                struct ErrEnv<'a> {
+                    jsonrpc: &'static str,
+                    id: &'a RawValue,
+                    error: Value,
+                }
+                let bytes = serde_json::to_vec(&ErrEnv {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    error: json!({ "code": -32002, "message": format!("Resource not found: {uri}") }),
+                })
+                .unwrap_or_else(|_| b"{}".to_vec());
+                (200, Some(bytes))
+            }
+        }
         "tools/call" => {
             let call: ToolCallParams<'_> = parsed
                 .params
@@ -612,7 +908,6 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
                     arguments: None,
                 });
 
-            // Fast zero-Value-tree path for `fortscan_verify_contract`
             if call.name == "fortscan_verify_contract" {
                 let raw_args = call
                     .arguments
@@ -635,7 +930,28 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
                 return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
             }
 
-            // Fast zero-Value-tree path for `fortscan_get_verified_source`
+            if call.name == "fortscan_create_deploy_intent" {
+                let raw_args = call
+                    .arguments
+                    .map(|a| a.get().as_bytes())
+                    .unwrap_or(b"{}");
+                let (st, res) = deploy_intent::create_deploy_intent(raw_args, auth, public_origin);
+                let tool_val = if (200..300).contains(&st) {
+                    mcp_tool_ok(res)
+                } else {
+                    let err = res["error"]
+                        .as_str()
+                        .unwrap_or("failed to create deploy intent")
+                        .to_string();
+                    json!({
+                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "structuredContent": res,
+                        "isError": true
+                    })
+                };
+                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
+            }
+
             if call.name == "fortscan_get_verified_source" {
                 let args: Value = call
                     .arguments
@@ -691,7 +1007,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext) -> (u16, Option<Vec<
                 .arguments
                 .and_then(|a| serde_json::from_str(a.get()).ok())
                 .unwrap_or_else(|| json!({}));
-            let result = execute_tool(&call.name, &tool_args, auth);
+            let result = execute_tool(&call.name, &tool_args, auth, public_origin);
             (200, Some(serialize_jsonrpc_value_result(req_id, &result)))
         }
         _ => {
@@ -717,85 +1033,225 @@ pub fn openapi_json() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "Fortscan API & MCP",
-            "version": "1.1.0",
-            "description": "Rate-limited REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, holders, tag32 activity, and contract verification."
+            "version": "1.2.0",
+            "description": "Passkey-authenticated REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, Honeypot deploy deep links, temporary CLI verification keys, holders, and tag32 activity."
         },
         "servers": [{ "url": "https://fortscan.grexie.com" }],
         "components": {
             "securitySchemes": {
                 "ApiKeyHeader": { "type": "apiKey", "in": "header", "name": "X-API-Key" },
-                "BearerAuth": { "type": "http", "scheme": "bearer" }
+                "BearerAuth": { "type": "http", "scheme": "bearer" },
+                "OAuth2Passkey": {
+                    "type": "oauth2",
+                    "flows": {
+                        "authorizationCode": {
+                            "authorizationUrl": "https://fortscan.grexie.com/oauth/authorize",
+                            "tokenUrl": "https://fortscan.grexie.com/oauth/token",
+                            "scopes": {
+                                "read": "Read blocks, transactions, contracts, sources & RPC",
+                                "verify": "Verify & publish contract source bundles (max 5/min per account)",
+                                "temp_keys": "Mint up to 2 revocable temporary CLI API keys (<= 30 min)"
+                            }
+                        }
+                    }
+                }
             }
         },
         "paths": {
-            "/mcp": { "post": { "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint (12 tools)" } },
+            "/mcp": { "post": { "summary": "Passkey OAuth 2.1 protected Streamable HTTP MCP JSON-RPC 2.0 endpoint (17 tools + SKILL.md resource)" } },
+            "/.well-known/oauth-protected-resource": { "get": { "summary": "RFC 9728 MCP OAuth protected resource discovery" } },
+            "/.well-known/oauth-authorization-server": { "get": { "summary": "RFC 8414 OAuth 2.1 authorization server metadata" } },
+            "/oauth/register": { "post": { "summary": "RFC 7591 Dynamic Client Registration for MCP clients" } },
+            "/oauth/authorize": { "get": { "summary": "WebAuthn Passkey ceremony consent page for MCP clients" } },
+            "/oauth/token": { "post": { "summary": "PKCE S256 authorization code exchange for fs_mcp_... bearer token" } },
             "/api/v1/health": { "get": { "summary": "Runtime health, DynamoDB & /sources VFS status" } },
-            "/api/v1/auth/me": { "get": { "summary": "Inspect current API key identity, scopes & rate-limit tier" } },
+            "/api/v1/auth/me": { "get": { "summary": "Inspect API key / bearer identity, account scopes & rate-limit tier" } },
+            "/api/v1/dev/me": { "get": { "summary": "Signed-in Passkey developer account, <=5 API keys, <=2 temp MCP keys & live quota" } },
+            "/api/v1/dev/keys": { "post": { "summary": "Create persistent API key (max 5 active per Passkey account)" } },
+            "/api/v1/dev/keys/{key_id}": { "delete": { "summary": "Revoke persistent or temporary API key" } },
+            "/api/v1/deploy-intents": { "post": { "summary": "Stage compiled .wasm/.solid bytecode and return a Honeypot /deploy Passkey authorization link" } },
+            "/api/v1/deploy-intents/{intent_id}": { "get": { "summary": "Fetch staged deploy intent metadata/bytecode & deployment completion status" } },
             "/api/v1/contracts": { "get": { "summary": "List indexed contracts by FRC-165 standard (?chain=4314&category=ALL&limit=50)" } },
             "/api/v1/contracts/{address}": { "get": { "summary": "Fetch contract metadata & verification status" } },
             "/api/v1/contracts/{address}/txs": { "get": { "summary": "Paginated indexed contract transactions" } },
             "/api/v1/contracts/{address}/holders": { "get": { "summary": "Ranked public-holder tag32 balances (FRC-20/721/1155/4626)" } },
             "/api/v1/contracts/{address}/nfts": { "get": { "summary": "Public NFT inventory (FRC-721/1155)" } },
             "/api/v1/sources/{address}": { "get": { "summary": "Fetch verified Forlica (.for) source files, FIP-4 ABI JSON & forlica-slots-v1 layout" } },
-            "/api/v1/verify": { "post": { "summary": "Verify and publish Forlica source + ABI + layout (requires `verify`-scoped API key)" } },
+            "/api/v1/verify": { "post": { "summary": "Verify and publish Forlica source + ABI + layout (max 5 verifications/min per account)" } },
             "/api/v1/tags/{tag32}/activity": { "get": { "summary": "Cross-contract tag32 caller activity" } },
-            "/api/v1/search": { "get": { "summary": "Universal search across contracts, commitments, nullifiers, and tag32" } }
+            "/api/v1/search": { "get": { "summary": "Universal search across contracts, commitments, nullifiers, and tag32" } },
+            "/skill/SKILL.md": { "get": { "summary": "Fortscan, Forlica (`forc`), Fortitude CLI (`fort`), FIP/FRC specs & Honeypot deploy skill" } }
         }
     })
 }
 
 pub const SKILL_MD: &str = r#"---
 name: fortscan
-description: Query Fortitude (FORT) blocks, shielded transactions, contracts, holders, tag32 activity, and verified Forlica (.for) source code, or verify newly deployed contracts via Fortscan's rate-limited REST API and Streamable HTTP MCP server (https://fortscan.grexie.com/mcp).
+description: Build, compile, deploy (via Honeypot Passkey deep link or `fort` CLI), and verify Forlica (`.for`) and Solidity (`.sol`, including inline Yul assembly) smart contracts on Fortitude (FORT), read Fortitude FIP/FRC standards (Ethereum EIP/ERC equivalents), inspect blocks/txs/contracts/sources, and mint temporary revocable CLI verification API keys via Fortscan MCP (`https://fortscan.grexie.com/mcp`).
 ---
 
-# Fortscan — Block Explorer API, MCP & CLI Verification Skill
+# Fortscan & Fortitude Smart Contract Skill
 
 - **Explorer UI:** https://fortscan.grexie.com
-- **Streamable HTTP MCP Endpoint:** `POST https://fortscan.grexie.com/mcp`
-- **OpenAPI Spec:** `GET https://fortscan.grexie.com/api/v1/openapi.json`
+- **Developers Passkey Portal (API Keys & MCP):** https://fortscan.grexie.com/developers
+- **Streamable HTTP MCP Endpoint (Passkey OAuth 2.1):** `https://fortscan.grexie.com/mcp`
+- **Honeypot Companion MCP (Read-Only Account Lookup & Deep Links):** `https://honeypot.grexie.com/mcp`
+- **Overarching Fortitude Ecosystem Skill & Forlica Auditing Guide:** `https://fortitude.grexie.com/skill/SKILL.md`
+- **Solidity (`.sol`) & Inline Assembly Guide:** `https://fortitude.grexie.com/forlica/solidity-and-assembly.md`
+- **Grants DAO Skill (Drafting Grant Proposals):** `https://grants.fortitude.grexie.com/skill/SKILL.md`
+- **This Skill URL:** `https://fortscan.grexie.com/skill/SKILL.md` (also exposed as MCP resource `fortscan://skill/SKILL.md`)
+- **OpenAPI Spec:** `https://fortscan.grexie.com/api/v1/openapi.json`
 
-## Authentication & Rate Limits
+---
 
-Pass your API key via either `X-API-Key: fs_live_...` or `Authorization: Bearer fs_live_...`:
+## 1. Authentication & Per-Account Rate Limits
 
-| Tier | Rate Limit | Capabilities |
+Fortscan uses **WebAuthn Passkeys** (no emails, no passwords):
+
+1. **MCP Passkey Sign-In Ceremony:** Connect your MCP client to `https://fortscan.grexie.com/mcp` with zero static keys. Unauthenticated requests return `401` with `WWW-Authenticate` pointing to `/.well-known/oauth-protected-resource`, launching the browser **Passkey OAuth 2.1 + PKCE S256 ceremony** (`/oauth/authorize`).
+2. **Passkey Developer Portal (`/developers`):** Each Passkey account can create **at most 5 persistent API keys** (`fs_live_...`).
+3. **Temporary CLI API Keys from MCP:** Authenticated MCP sessions can call `fortscan_create_temp_api_key` to mint **up to 2 active revocable temporary keys** (`fs_tmp_...`) lasting **at most 30 minutes (`ttl_seconds <= 1800`)** so the agent can execute `forc verify` or `fort deploy --verify` on the command line. Always revoke with `fortscan_revoke_temp_api_key` once done.
+4. **Per-Account Shared Limits (enforced across ALL keys & MCP sessions of the same Passkey account):**
+
+| Tier | Limit | Scope |
 |---|---|---|
-| Anonymous | 60 req/min / IP | Read-only REST API, Archive RPC proxy & read-only MCP tools |
-| `read` API key | 600 req/min | High-throughput read queries across REST, RPC & MCP |
-| `verify` API key | 1,200 req/min | All reads + `POST /api/v1/verify` & MCP `fortscan_verify_contract` |
+| Anonymous | **6 req / min** (per IP) | Read-only REST & Archive RPC |
+| Account (`read` scope) | **60 req / min** (per account) | Shared across all API keys & MCP sessions |
+| Account (`verify` scope) | **120 req / min** (per account) | Shared across all API keys, temp keys & MCP sessions |
+| Contract Verification | **5 verifications / min** (per account) | Shared across `POST /api/v1/verify` & MCP `fortscan_verify_contract` |
 
-Every API and MCP response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`.
-
-## Connecting an AI Agent to Fortscan MCP
+### Connecting an AI Agent to Fortscan MCP (Passkey OAuth Ceremony)
 
 ```json
 {
   "mcpServers": {
     "fortscan": {
-      "url": "https://fortscan.grexie.com/mcp",
-      "headers": {
-        "X-API-Key": "fs_live_YOUR_API_KEY"
-      }
+      "url": "https://fortscan.grexie.com/mcp"
+    },
+    "honeypot": {
+      "url": "https://honeypot.grexie.com/mcp"
     }
   }
 }
 ```
 
-## CLI Integration (`forc` & `fort deploy`)
+*(Headless CI pipelines can also supply `X-API-Key: fs_live_...` or `Authorization: Bearer fs_live_...`.)*
+
+---
+
+## 2. Reading Fortitude EIP / ERC Standards (FIPs & FRCs)
+
+Fortitude uses **FIPs** (protocol standards, analogous to Ethereum EIPs) and **FRCs** (smart contract & token standards, analogous to Ethereum ERCs). Fetch any specification directly in Markdown from `https://fortitude.grexie.com/specs/<SPEC>.md`:
+
+- **Master Standards Index:** `https://fortitude.grexie.com/specs/README.md`
+- **Forlica Language & `forc` Compiler Spec:** `https://fortitude.grexie.com/specs/FORLICA.md`
+- **Deterministic Binary ABI (`uint256`, 4-byte `SHA3-256` selectors, `0x00000000` creator `init`, `FORTCLN1` cloning):** `https://fortitude.grexie.com/specs/FIP-4.md`
+
+### Ethereum EIP / ERC -> Fortitude FIP / FRC Lookup Table
+
+| Ethereum Standard | Fortitude Equivalent | Interface ID (`FRC-165`) | Spec URL |
+|---|---|---|---|
+| **Solidity / ABI** | **Forlica (`.for`) + FIP-4** | — | `https://fortitude.grexie.com/specs/FORLICA.md` & `FIP-4.md` |
+| **ERC-165** | **FRC-165** (`supportsInterface(bytes4)`) | `0x80ada41b` | `https://fortitude.grexie.com/specs/FRC-165.md` |
+| **ERC-20** (Public) | **FRC-20** (`uint256`, `tag32` balances, `iconUrl()`) | `0xb03c3088` | `https://fortitude.grexie.com/specs/FRC-20.md` |
+| **ERC-20** (Private ZK) | **FRC-34** (Shielded-map fungible token, hidden amounts/owners) | `0x8aca7b37` | `https://fortitude.grexie.com/specs/FRC-34.md` |
+| **ERC-721** (Public / ZK) | **FRC-721** / **FRC-734** (Private NFT) | `0x7e275a3a` / `0x08239655` | `https://fortitude.grexie.com/specs/FRC-721.md` & `FRC-734.md` |
+| **ERC-1155** (Public / ZK) | **FRC-1155** / **FRC-3455** (Private Multi-Token) | `0x08726523` / `0x3460c4e6` | `https://fortitude.grexie.com/specs/FRC-1155.md` & `FRC-3455.md` |
+| **ERC-2612** (Permit) | **FRC-2612** / **FRC-2634** (Private Permit) | `0x5e0c8e99` / `0xccd20671` | `https://fortitude.grexie.com/specs/FRC-2634.md` |
+| **ERC-4626** (Vault) | **FRC-4626** / **FRC-4634** (Private Vault) | `0x8f78cd9b` / `0x9d48c77a` | `https://fortitude.grexie.com/specs/FRC-4626.md` & `FRC-4634.md` |
+| **EIP-1967** (Proxy) | **FIP-1967** (Upgradeable storage slots & `delegate-call`) | — | `https://fortitude.grexie.com/specs/FIP-1967.md` |
+| **EIP-4337** (AA) | **FIP-4337** (PQ Account Abstraction & WebAuthn PRF) | — | `https://fortitude.grexie.com/specs/FIP-4337.md` |
+| **Gas Sponsorship** | **FIP-103** (Shielded Paymaster & Mode B0 zero-FORT calls) | — | `https://fortitude.grexie.com/specs/FIP-103.md` |
+| **Programmable ZK** | **FIP-114** (L1–L3 Forlica ZK circuits) & **FIP-115** (Custody) | — | `https://fortitude.grexie.com/specs/FIP-114.md` & `FIP-115.md` |
+| **Grants DAO** | **FIP-116** (4-Pool 30M FORT DAO & Sponsorship Registry) | — | `https://fortitude.grexie.com/specs/FIP-116.md` |
+| **Service Settlement** | **FRC-134** (Held Tickets) & **FRC-135** (`forta1` Aliases) | `0x235169ae` / `0xfcee43e3` | `https://fortitude.grexie.com/specs/FRC-134.md` & `FRC-135.md` |
+
+**Networks:**
+- **Maranaia Testnet (`chain_id = 4314`):** `https://rpc.testnet-maranaia.fortitude.grexie.com`
+- **Fortitude Mainnet (`chain_id = 4134`):** `https://rpc.mainnet.fortitude.grexie.com`
+
+---
+
+## 3. Compiling Forlica (`.for`) & Solidity (`.sol`) Contracts with `forc`
+
+`forc` compiles both `.for` and `.sol` source files (including inline Yul `assembly { ... }` lowered to Solid IR and bidirectional `.for` ↔ `.sol` imports) deterministically to integer-only WASI Preview 2 `.wasm` components (no floating-point opcodes; canonical 32-byte LE `uint256`, `SHA3-256` 4-byte selectors):
 
 ```bash
-export FORTSCAN_API_KEY="fs_live_..."
+# 1. Compile `.for` or `.sol` -> `.wasm` + FIP-4 ABI JSON + V7 `forlica-slots-v1` layout manifest
+forc build Token.for \
+  --storage slots \
+  --out Token.wasm \
+  --abi Token.abi.json \
+  --layout Token.layout.json
 
-# 1. Deploy and auto-verify in a single command
-fort deploy --wallet wallet.json --contract Token.wasm --leaf-index 0 \
-  --verify --source Token.for --name "My Token" --symbol MTK
+# Or compile a Solidity `.sol` contract directly (supports `-I` include dirs for mixed `.sol`/`.for` imports):
+forc build Token.sol --storage slots -I ./lib --out Token.wasm --abi Token.abi.json --layout Token.layout.json
 
-# 2. Verify an already-deployed contract directly with forc
-forc verify fort1... Token.for --chain 4314 --storage slots --name "My Token" --symbol MTK
+# Optional: inspect selectors & FRC-165 interface IDs
+forc selectors Token.for --storage slots
 
-# 3. Query verified source, ABI, or contract metadata from the CLI
-forc fortscan source fort1... --chain 4314
-forc fortscan contracts --chain 4314 --category FRC20
+# Optional: print FIP-4 ABI JSON
+forc abi Token.for --storage slots
+
+# Optional: verify FIP-1967 storage-layout compatibility before upgrading a proxy
+forc check-upgrade OldImpl.for NewImpl.for
 ```
+
+---
+
+## 4. Deploying Contracts Safely (Honeypot Deep Link — Recommended!)
+
+**NEVER ask the user for a private key, seed phrase, viewing key, or spend key.**
+
+When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zero-key flow:
+
+1. **Compile locally** with `forc build Contract.for --storage slots --out Contract.wasm --abi Contract.abi.json --layout Contract.layout.json`.
+2. **Stage a deploy intent via MCP `fortscan_create_deploy_intent`:**
+   - Pass `chain_id` (`4314` or `4134`), `compiled_wasm_base64` (base64 of `Contract.wasm`), `name`, optional `symbol`, `description`, `init_calldata_hex`, and `creator_only_init`.
+   - The tool returns an **`authorize_url`**: `https://honeypot.grexie.com/deploy?intent=dep_...` (valid 30 minutes).
+3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
+4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
+5. **Verify the contract source on Fortscan** (either via MCP `fortscan_verify_contract` OR on the CLI using a temporary key from `fortscan_create_temp_api_key` + `forc verify`).
+
+### Alternative: Local CLI Deployment (`fort deploy --verify` & `forc verify`)
+
+When the user explicitly has a local `fort` CLI wallet file (e.g. devnet/CI):
+
+```bash
+# 1. Mint a short-lived temporary key via MCP `fortscan_create_temp_api_key` (<= 30 min, max 2 active)
+export FORTSCAN_API_KEY="fs_tmp_..."
+
+# 2. Deploy and auto-verify Forlica source, ABI & layout in one command
+fort deploy \
+  --wallet wallet.json \
+  --contract Token.wasm \
+  --leaf-index 0 \
+  --chain-id 4314 \
+  --rpc https://rpc.testnet-maranaia.fortitude.grexie.com \
+  --verify \
+  --source Token.for \
+  --abi Token.abi.json \
+  --layout Token.layout.json \
+  --name "My Token" \
+  --symbol MTK
+
+# Or verify an already-deployed contract directly with `forc verify`
+forc verify fort1... Token.for \
+  --chain 4314 \
+  --storage slots \
+  --name "My Token" \
+  --symbol MTK
+
+# 3. Immediately revoke the temporary key via MCP `fortscan_revoke_temp_api_key`
+```
+
+---
+
+## 5. Mandatory Post-Deployment User Links
+
+After **every** contract deployment or verification, **ALWAYS** present the user with clickable Fortscan links to inspect the result:
+
+- **Transaction Page:** `https://fortscan.grexie.com/tx/<tx_hash>`
+- **Contract Page:** `https://fortscan.grexie.com/contract/<fort1_address>`
+- **Verified Source & ABI Tab:** `https://fortscan.grexie.com/contract/<fort1_address>#code`
 "#;

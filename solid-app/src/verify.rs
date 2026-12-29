@@ -7,7 +7,7 @@
 //! ABI / storage layout / L2 circuit payloads so 65 KB–250 KB verification bundles execute
 //! well within Solid Hosted's per-request Wasm fuel budget.
 
-use crate::auth::AuthContext;
+use crate::auth::{self, AuthContext};
 use crate::{dynamodb, http_client, rpc_fetch_json, s3, vfs};
 use base64::Engine;
 use serde::de::{self, IgnoredAny, Visitor};
@@ -322,7 +322,7 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             401,
             json!({
                 "verified": false,
-                "error": "Authentication required: supply a `verify`-scoped Fortscan API key via X-API-Key or Authorization: Bearer."
+                "error": "Authentication required: sign in via Passkey or supply a `verify`-scoped Fortscan API key via X-API-Key or Authorization: Bearer."
             }),
         );
     }
@@ -331,7 +331,27 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             403,
             json!({
                 "verified": false,
-                "error": "Insufficient scope: this API key does not have `verify` permission."
+                "error": "Insufficient scope: this credential does not have `verify` permission."
+            }),
+        );
+    }
+
+    // Strict per-account contract verification cap: at most 5 verifications per minute
+    // across REST `POST /api/v1/verify` and MCP `fortscan_verify_contract`.
+    let verify_rl = auth::check_verify_rate_limit(auth);
+    if !verify_rl.allowed {
+        return (
+            429,
+            json!({
+                "verified": false,
+                "error": format!(
+                    "Verification rate limit exceeded ({} verifications/min per account). Retry after {}s.",
+                    verify_rl.limit, verify_rl.retry_after_s
+                ),
+                "code": "verify_rate_limit_exceeded",
+                "verify_limit_per_min": verify_rl.limit,
+                "retry_after_seconds": verify_rl.retry_after_s,
+                "reset_epoch_s": verify_rl.reset_epoch_s
             }),
         );
     }
@@ -611,6 +631,7 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
                 .next()
                 .unwrap_or("Contract")
                 .trim_end_matches(".for")
+                .trim_end_matches(".sol")
                 .to_string()
         });
     let symbol = non_empty(req.symbol.as_deref())
@@ -816,7 +837,18 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             "vfs_path": vfs_path,
             "verified_at": verified_at,
             "verified_by": auth.label,
+            "contract_url": format!("https://fortscan.grexie.com/contract/{addr}"),
             "explorer_url": format!("https://fortscan.grexie.com/contract/{addr}#code"),
+            "tx_url": if !deploy_tx.is_empty() {
+                Some(format!("https://fortscan.grexie.com/tx/{}", deploy_tx.trim_start_matches("0x")))
+            } else {
+                None
+            },
+            "verify_rate_limit": {
+                "limit_per_min": verify_rl.limit,
+                "remaining": verify_rl.remaining,
+                "reset_epoch_s": verify_rl.reset_epoch_s
+            },
             "message": if onchain_matched {
                 "Contract bytecode hash matched on-chain and verified source was published to /sources S3 VFS."
             } else {

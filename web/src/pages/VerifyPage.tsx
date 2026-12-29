@@ -1,7 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, Plus, Trash2, Upload, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
+import { fetchDevMe, type DevMeResponse } from "../api/passkeyAuth";
 import { useApp } from "../context/AppContext";
 import { isValidFortAddress } from "../codec/fip4";
 
@@ -38,9 +39,16 @@ export const VerifyPage: React.FC = () => {
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [devSession, setDevSession] = useState<DevMeResponse | null>(null);
   const [files, setFiles] = useState<SourceFileEntry[]>([
     { path: "src/Main.for", content: SAMPLE_FORLICA },
   ]);
+
+  useEffect(() => {
+    fetchDevMe()
+      .then((me) => setDevSession(me))
+      .catch(() => setDevSession(null));
+  }, []);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{
     verified: boolean;
@@ -183,13 +191,22 @@ export const VerifyPage: React.FC = () => {
           <div className="sm:col-span-2">
             <label className="fs-label mb-1.5 block">
               Fortscan Verify API Key (<code>X-API-Key</code>)
+              {devSession && (
+                <span className="ml-2 font-normal normal-case text-[#157347] dark:text-[#6EE7B7]">
+                  (Optional — signed in via Passkey as {devSession.account.handle}, 5 verifications/min)
+                </span>
+              )}
             </label>
             <input
               type="password"
-              required
+              required={!devSession}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder="fs_live_... (or use `forc verify` / `fort deploy --verify` from CLI)"
+              placeholder={
+                devSession
+                  ? "Optional override key (leave blank to use signed-in Passkey session)"
+                  : "fs_live_... or fs_tmp_... (or sign in with a Passkey on /developers)"
+              }
               className="fs-input font-mono"
             />
           </div>

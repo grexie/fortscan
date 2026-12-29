@@ -14,6 +14,7 @@ import { ValidatorsPage } from "./pages/ValidatorsPage";
 import { SupplyPage } from "./pages/SupplyPage";
 import { VerifyPage } from "./pages/VerifyPage";
 import { DevelopersPage } from "./pages/DevelopersPage";
+import { OAuthAuthorizePage } from "./pages/OAuthAuthorizePage";
 
 export const App: React.FC = () => {
   return (
@@ -36,6 +37,7 @@ export const App: React.FC = () => {
             <Route path="/verify" element={<VerifyPage />} />
             <Route path="/developers" element={<DevelopersPage />} />
             <Route path="/api" element={<DevelopersPage />} />
+            <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Layout>

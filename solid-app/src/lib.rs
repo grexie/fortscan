@@ -2,24 +2,31 @@
 //!
 //! Single portable multi-VFS `.solid` Base App providing:
 //! 1. Embedded pre-gzipped Routescan-style React/Tailwind SPA (`/public`)
-//! 2. Allowlisted Fortitude Archive RPC Proxy (`/rpc/*`) with in-process LRU cache &
-//!    Cloudflare-for-SaaS immutable / SWR `Cache-Control` headers
-//! 3. Rate-limited, API-key authenticated REST API (`/api/v1/*`) across 10 clean DynamoDB tables
-//! 4. Verified Forlica `.for` source & ABI streaming/publishing on `solid-storage` S3 `/sources`
-//! 5. Streamable HTTP MCP Server (`POST /mcp`, `GET /mcp`, `GET /skill/SKILL.md`) for AI agents,
-//!    `forc verify`, and `fort deploy --verify`
-//! 6. Zero viewing_dk or spend_sk code paths anywhere (strictly wallet-isolated).
+//! 2. WebAuthn Passkey Developer Portal (`/api/v1/dev/*`) — max 5 API keys per Passkey account
+//! 3. MCP OAuth 2.1 + PKCE Passkey Ceremony (`/.well-known/*`, `/oauth/*`, `POST /mcp`)
+//!    with up to 2 revocable temporary CLI API keys (<= 30m) bound by per-account limits
+//! 4. Durable `solid:db` Per-Account Rate Limiter (10x reduced: 6/60/120 req/min + 5 verifies/min)
+//! 5. Staged Honeypot Contract Deployment Authorization Intents (`/api/v1/deploy-intents/*`)
+//! 6. Allowlisted Fortitude Archive RPC Proxy (`/rpc/*`) & 10-table DynamoDB REST API (`/api/v1/*`)
+//! 7. Verified Forlica `.for` source & ABI streaming/publishing on `/sources` S3 VFS
+//! 8. Zero viewing_dk or spend_sk code paths anywhere (strictly wallet-isolated).
 
 mod auth;
 mod cache;
+mod db;
+mod deploy_intent;
 mod dynamodb;
 mod http_client;
 mod mcp;
+mod oauth;
+mod p256_fast;
+mod passkey;
 mod s3;
 mod verify;
 mod vfs;
 
 use auth::{AuthContext, AuthResult, RateLimitStatus};
+use passkey::ApiKeyKind;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use wasi::clocks::wall_clock;
@@ -38,6 +45,60 @@ thread_local! {
     static CURRENT_META: RefCell<Option<(AuthContext, RateLimitStatus)>> = const { RefCell::new(None) };
 }
 
+fn resolve_request_host(request: &IncomingRequest) -> Option<String> {
+    let candidates = [
+        auth::first_header(request, "x-forwarded-host"),
+        auth::first_header(request, "host"),
+        request.authority().filter(|s| !s.trim().is_empty()),
+    ];
+    let env_rp = std::env::var("WEBAUTHN_RP_ID")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    for cand in candidates.iter().flatten() {
+        let lower = cand
+            .split(',')
+            .next()
+            .unwrap_or(cand)
+            .trim()
+            .to_ascii_lowercase();
+        let host_only = lower.split_once(':').map(|(h, _)| h).unwrap_or(&lower);
+        if matches!(host_only, "fortscan.grexie.com" | "fortscan.grexie.dev") {
+            return Some(host_only.to_string());
+        }
+        if let Some(ref rp) = env_rp {
+            if host_only == *rp || host_only.ends_with(&format!(".{rp}")) {
+                return Some(host_only.to_string());
+            }
+        }
+    }
+
+    let is_proxied_https = auth::first_header(request, "x-forwarded-proto")
+        .map(|p| p.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+        || auth::first_header(request, "cf-ray").is_some();
+    if !is_proxied_https {
+        for cand in candidates.iter().flatten() {
+            let lower = cand
+                .split(',')
+                .next()
+                .unwrap_or(cand)
+                .trim()
+                .to_ascii_lowercase();
+            if let Some((host_only, port)) = lower.split_once(':') {
+                if matches!(host_only, "localhost" | "127.0.0.1")
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Some(format!("{host_only}:{port}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 struct FortscanServer;
 
 wasi::http::proxy::export!(FortscanServer);
@@ -52,6 +113,14 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             Some((p, q)) => (p, q),
             None => (raw_path.as_str(), ""),
         };
+        let host_hdr = resolve_request_host(&request);
+        let public_origin = oauth::resolve_public_origin(host_hdr.as_deref());
+        let rp_id = passkey::resolve_rp_id(host_hdr.as_deref());
+
+        if matches!(method, Method::Options) {
+            send_cors_preflight(response_out);
+            return;
+        }
 
         if path == "/healthz" || path == "/api/v1/health" {
             let (entries, bytes, hits, misses) = cache::stats();
@@ -64,11 +133,13 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
                     "mcp_endpoint": "/mcp",
+                    "skill": "/skill/SKILL.md",
+                    "auth": "webauthn-passkey-oauth2.1",
                     "lru": {
                         "entries": entries,
                         "bytes": bytes,
@@ -81,8 +152,9 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             return;
         }
 
-        if path == "/skill/SKILL.md" {
-            send_bytes(
+        // Agent skill in obvious locations alongside MCP
+        if path == "/skill/SKILL.md" || path == "/SKILL.md" || path == "/.well-known/skill.md" {
+            send_bytes_with_headers(
                 response_out,
                 200,
                 "text/markdown; charset=utf-8",
@@ -90,37 +162,155 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 mcp::SKILL_MD.as_bytes(),
                 matches!(method, Method::Head),
                 None,
+                &[("access-control-allow-origin", "*")],
             );
             return;
         }
 
-        if matches!(method, Method::Options) {
-            send_cors_preflight(response_out);
+        // MCP OAuth 2.1 Discovery (RFC 9728 + RFC 8414)
+        if matches!(method, Method::Get | Method::Head)
+            && (path == "/.well-known/oauth-protected-resource"
+                || path == "/.well-known/oauth-protected-resource/mcp")
+        {
+            send_json_with_headers(
+                response_out,
+                200,
+                "public, max-age=300",
+                &oauth::protected_resource_metadata(&public_origin),
+                matches!(method, Method::Head),
+                &[("access-control-allow-origin", "*")],
+            );
             return;
         }
 
-        // Rate-limited + API-key aware surface: /mcp, /api/v1/*, /rpc/*
+        if matches!(method, Method::Get | Method::Head)
+            && (path == "/.well-known/oauth-authorization-server"
+                || path == "/.well-known/openid-configuration")
+        {
+            send_json_with_headers(
+                response_out,
+                200,
+                "public, max-age=300",
+                &oauth::authorization_server_metadata(&public_origin),
+                matches!(method, Method::Head),
+                &[("access-control-allow-origin", "*")],
+            );
+            return;
+        }
+
+        // MCP OAuth 2.1 Ceremony Endpoints (/oauth/* and /api/v1/oauth/*)
+        if path == "/oauth/register"
+            || path == "/oauth/authorize"
+            || path == "/oauth/approve"
+            || path == "/oauth/token"
+            || path.starts_with("/api/v1/oauth/")
+        {
+            handle_oauth_route(&method, path, query, &request, response_out);
+            return;
+        }
+
+        // Passkey Developer Portal Endpoints (/api/v1/dev/*) — separate anti-abuse auth bucket
+        if path.starts_with("/api/v1/dev/") {
+            handle_dev_passkey_api(&method, path, &request, &rp_id, response_out);
+            return;
+        }
+
+        // Public Honeypot Deploy-Intent Read & Completion Callback (CORS-enabled for honeypot.grexie.com)
+        if let Some(rest) = path.strip_prefix("/api/v1/deploy-intents/") {
+            if matches!(method, Method::Get) && !rest.contains('/') {
+                let (st, res) = deploy_intent::get_deploy_intent(rest, true, &public_origin);
+                send_json_with_headers(
+                    response_out,
+                    st,
+                    "no-store",
+                    &res,
+                    false,
+                    &[("access-control-allow-origin", "*")],
+                );
+                return;
+            }
+            if let Some(intent_id) = rest.strip_suffix("/complete") {
+                if matches!(method, Method::Post) && !intent_id.contains('/') {
+                    let ip = auth::extract_client_ip(&request);
+                    let rl = auth::check_auth_ip_rate_limit(&ip);
+                    if !rl.allowed {
+                        send_json_with_headers(
+                            response_out,
+                            429,
+                            "no-store",
+                            &json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
+                            false,
+                            &[("access-control-allow-origin", "*")],
+                        );
+                        return;
+                    }
+                    let body = match read_incoming_body(&request, 64 * 1024) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            send_json_with_headers(
+                                response_out,
+                                413,
+                                "no-store",
+                                &json!({ "error": e }),
+                                false,
+                                &[("access-control-allow-origin", "*")],
+                            );
+                            return;
+                        }
+                    };
+                    let (st, res) = deploy_intent::complete_deploy_intent(intent_id, &body, &public_origin);
+                    send_json_with_headers(
+                        response_out,
+                        st,
+                        "no-store",
+                        &res,
+                        false,
+                        &[("access-control-allow-origin", "*")],
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Rate-limited + Per-Account Authenticated Surface: /mcp, /api/v1/*, /rpc/*
         if path == "/mcp" || path.starts_with("/api/v1/") || path.starts_with("/rpc/") || path == "/rpc" {
-            let auth_ctx = match auth::authenticate(&request) {
+            // `/api/v1/auth/me` tests explicit X-API-Key/Bearer headers (unless `?use_session=1`)
+            let allow_cookie = if path == "/api/v1/auth/me" {
+                parse_query_param(query, "use_session") == Some("1")
+            } else {
+                path != "/mcp"
+            };
+
+            let auth_ctx = match auth::authenticate(&request, allow_cookie) {
                 AuthResult::Ok(ctx) => ctx,
                 AuthResult::InvalidKey(msg) => {
-                    send_json(
-                        response_out,
-                        401,
-                        "no-store",
-                        &json!({ "error": msg, "code": "invalid_api_key" }),
-                        false,
-                    );
+                    if path == "/mcp" {
+                        send_unauthorized_mcp(response_out, &public_origin, &msg);
+                    } else {
+                        send_json_with_headers(
+                            response_out,
+                            401,
+                            "no-store",
+                            &json!({ "error": msg, "code": "invalid_api_key" }),
+                            false,
+                            &[("access-control-allow-origin", "*")],
+                        );
+                    }
                     return;
                 }
             };
 
-            let cost = if matches!(method, Method::Post) && path == "/api/v1/verify" {
-                5
-            } else {
-                1
-            };
-            let rl = auth::check_rate_limit(&auth_ctx, cost);
+            // MCP strictly requires a Passkey OAuth 2.1 ceremony (or valid Passkey-minted API key)
+            if path == "/mcp" && !auth_ctx.authenticated {
+                send_unauthorized_mcp(
+                    response_out,
+                    &public_origin,
+                    "Unauthorized: complete the Fortscan Passkey OAuth 2.1 sign-in ceremony or supply a valid Bearer / X-API-Key credential.",
+                );
+                return;
+            }
+
+            let rl = auth::check_rate_limit(&auth_ctx, 1);
             CURRENT_META.with(|m| *m.borrow_mut() = Some((auth_ctx.clone(), rl.clone())));
 
             if !rl.allowed {
@@ -134,7 +324,10 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                             "id": null,
                             "error": {
                                 "code": -32029,
-                                "message": format!("Rate limit exceeded ({} req/min). Retry after {}s or authenticate with an X-API-Key.", rl.limit, rl.retry_after_s)
+                                "message": format!(
+                                    "Per-account rate limit exceeded ({} req/min across all keys & MCP sessions). Retry after {}s.",
+                                    rl.limit, rl.retry_after_s
+                                )
                             }
                         }),
                         false,
@@ -148,7 +341,12 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                             "error": "rate_limit_exceeded",
                             "limit_rpm": rl.limit,
                             "retry_after_seconds": rl.retry_after_s,
-                            "hint": "Provide a Fortscan API key via X-API-Key or Authorization: Bearer for higher throughput."
+                            "scope": if auth_ctx.authenticated { "account" } else { "ip" },
+                            "hint": if auth_ctx.authenticated {
+                                "Rate limits are shared across all API keys and MCP sessions for your Passkey account."
+                            } else {
+                                "Sign in with a Passkey on /developers and pass X-API-Key or Authorization: Bearer for 60–120 req/min."
+                            }
                         }),
                         false,
                     );
@@ -157,14 +355,14 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             }
 
             if path == "/mcp" {
-                handle_mcp(&method, &request, &auth_ctx, response_out);
+                handle_mcp(&method, &request, &auth_ctx, &public_origin, response_out);
                 return;
             }
             if path.starts_with("/rpc/") || path == "/rpc" {
                 handle_rpc_proxy(&method, path, query, &request, response_out);
                 return;
             }
-            handle_api_v1(&method, path, query, &request, &auth_ctx, response_out);
+            handle_api_v1(&method, path, query, &request, &auth_ctx, &public_origin, response_out);
             return;
         }
 
@@ -189,6 +387,499 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             .any(|v| std::str::from_utf8(v).map(|s| s.contains("gzip")).unwrap_or(false));
         serve_spa_static(path, is_head, accepts_gzip, response_out);
     }
+}
+
+fn send_unauthorized_mcp(out: ResponseOutparam, public_origin: &str, message: &str) {
+    let www = oauth::www_authenticate_header(public_origin);
+    send_json_with_headers(
+        out,
+        401,
+        "no-store",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32001,
+                "message": message
+            }
+        }),
+        false,
+        &[
+            ("www-authenticate", &www),
+            ("access-control-allow-origin", "*"),
+            ("access-control-expose-headers", "WWW-Authenticate"),
+        ],
+    );
+}
+
+fn handle_oauth_route(
+    method: &Method,
+    path: &str,
+    query: &str,
+    request: &IncomingRequest,
+    out: ResponseOutparam,
+) {
+    if path == "/oauth/authorize" && matches!(method, Method::Get | Method::Head) {
+        let params = oauth::parse_form_or_query(query);
+        let redirect_uri = params.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
+        if !redirect_uri.is_empty() && !oauth::is_allowed_redirect_uri(redirect_uri) {
+            send_json(
+                out,
+                400,
+                "no-store",
+                &json!({ "error": "invalid_request", "error_description": "disallowed redirect_uri" }),
+                false,
+            );
+            return;
+        }
+        // Serve Fortscan's React SPA (strict CSP `script-src 'self'`, zero inline scripts!)
+        send_bytes(
+            out,
+            200,
+            "text/html; charset=utf-8",
+            "no-store",
+            vfs::INDEX_HTML,
+            matches!(method, Method::Head),
+            None,
+        );
+        return;
+    }
+
+    if let Some(client_id) = path.strip_prefix("/api/v1/oauth/client/") {
+        if !matches!(method, Method::Get) {
+            send_json(out, 405, "no-store", &json!({ "error": "method not allowed" }), false);
+            return;
+        }
+        let client = oauth::get_client(client_id.trim());
+        send_json(
+            out,
+            200,
+            "no-store",
+            &json!({
+                "found": client.is_some(),
+                "client_id": client_id.trim(),
+                "client_name": client.as_ref().map(|c| c.client_name.as_str()).unwrap_or("MCP Client"),
+                "redirect_uris": client.map(|c| c.redirect_uris).unwrap_or_default()
+            }),
+            false,
+        );
+        return;
+    }
+
+    let ip = auth::extract_client_ip(request);
+    let rl = auth::check_auth_ip_rate_limit(&ip);
+    if !rl.allowed {
+        send_json_with_headers(
+            out,
+            429,
+            "no-store",
+            &json!({ "error": "too_many_requests", "retry_after_seconds": rl.retry_after_s }),
+            false,
+            &[("access-control-allow-origin", "*")],
+        );
+        return;
+    }
+
+    if path == "/oauth/register" && matches!(method, Method::Post) {
+        let body = match read_incoming_body(request, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json_with_headers(
+                    out,
+                    413,
+                    "no-store",
+                    &json!({ "error": e }),
+                    false,
+                    &[("access-control-allow-origin", "*")],
+                );
+                return;
+            }
+        };
+        let (st, res) = oauth::register_client(&body);
+        send_json_with_headers(
+            out,
+            st,
+            "no-store",
+            &res,
+            false,
+            &[("access-control-allow-origin", "*")],
+        );
+        return;
+    }
+
+    if path == "/oauth/approve" && matches!(method, Method::Post) {
+        let Some(sess_tok) = auth::extract_session_token(request) else {
+            send_json(
+                out,
+                401,
+                "no-store",
+                &json!({ "error": "sign in with your Passkey first" }),
+                false,
+            );
+            return;
+        };
+        let Some((acct, sess)) = passkey::resolve_session(&sess_tok) else {
+            send_json(
+                out,
+                401,
+                "no-store",
+                &json!({ "error": "session expired — sign in with your Passkey again" }),
+                false,
+            );
+            return;
+        };
+        let body = match read_incoming_body(request, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        let (st, res) = oauth::approve_authorization(&acct.account_id, sess.last_passkey_auth_at_s, &body);
+        send_json(out, st, "no-store", &res, false);
+        return;
+    }
+
+    if path == "/oauth/token" && matches!(method, Method::Post) {
+        let body = match read_incoming_body(request, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json_with_headers(
+                    out,
+                    413,
+                    "no-store",
+                    &json!({ "error": e }),
+                    false,
+                    &[("access-control-allow-origin", "*")],
+                );
+                return;
+            }
+        };
+        let (st, res) = oauth::exchange_token(&body);
+        send_json_with_headers(
+            out,
+            st,
+            "no-store",
+            &res,
+            false,
+            &[("access-control-allow-origin", "*")],
+        );
+        return;
+    }
+
+    send_json(out, 405, "no-store", &json!({ "error": "method not allowed" }), false);
+}
+
+fn handle_dev_passkey_api(
+    method: &Method,
+    path: &str,
+    request: &IncomingRequest,
+    rp_id: &str,
+    out: ResponseOutparam,
+) {
+    let ip = auth::extract_client_ip(request);
+    let rl = auth::check_auth_ip_rate_limit(&ip);
+    if !rl.allowed {
+        send_json(
+            out,
+            429,
+            "no-store",
+            &json!({
+                "error": "too_many_auth_requests",
+                "retry_after_seconds": rl.retry_after_s
+            }),
+            false,
+        );
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/register/options" {
+        let body = read_incoming_body(request, 16 * 1024).unwrap_or_default();
+        let req: passkey::RegisterOptionsReq =
+            serde_json::from_slice(&body).unwrap_or(passkey::RegisterOptionsReq { handle: None });
+        match passkey::begin_register(rp_id, req) {
+            Ok(opts) => send_json(out, 200, "no-store", &opts, false),
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+        }
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/register/verify" {
+        let body = match read_incoming_body(request, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        let req: passkey::RegisterVerifyReq = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                send_json(out, 400, "no-store", &json!({ "error": format!("invalid JSON: {e}") }), false);
+                return;
+            }
+        };
+        match passkey::finish_register(rp_id, req) {
+            Ok(ok) => {
+                let cookie = passkey::build_session_set_cookie(&ok.session_token, rp_id);
+                send_json_with_headers(
+                    out,
+                    200,
+                    "no-store",
+                    &json!({
+                        "ok": true,
+                        "account": ok.account,
+                        "credential_label": ok.credential.label,
+                        "fresh_passkey_ceremony": true,
+                        "expires_at_epoch_s": ok.session.expires_at_s
+                    }),
+                    false,
+                    &[("set-cookie", &cookie)],
+                );
+            }
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+        }
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/login/options" {
+        match passkey::begin_login(rp_id) {
+            Ok(opts) => send_json(out, 200, "no-store", &opts, false),
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+        }
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/login/verify" {
+        let body = match read_incoming_body(request, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        let req: passkey::LoginVerifyReq = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                send_json(out, 400, "no-store", &json!({ "error": format!("invalid JSON: {e}") }), false);
+                return;
+            }
+        };
+        match passkey::finish_login(rp_id, req) {
+            Ok(ok) => {
+                let cookie = passkey::build_session_set_cookie(&ok.session_token, rp_id);
+                send_json_with_headers(
+                    out,
+                    200,
+                    "no-store",
+                    &json!({
+                        "ok": true,
+                        "account": ok.account,
+                        "credential_label": ok.credential.label,
+                        "fresh_passkey_ceremony": true,
+                        "expires_at_epoch_s": ok.session.expires_at_s
+                    }),
+                    false,
+                    &[("set-cookie", &cookie)],
+                );
+            }
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+        }
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/logout" {
+        if let Some(tok) = auth::extract_session_token(request) {
+            passkey::revoke_session(&tok);
+        }
+        let clear = passkey::build_clear_session_cookie(rp_id);
+        send_json_with_headers(
+            out,
+            200,
+            "no-store",
+            &json!({ "ok": true }),
+            false,
+            &[("set-cookie", &clear)],
+        );
+        return;
+    }
+
+    // All routes below require an authenticated Passkey session
+    let Some(sess_tok) = auth::extract_session_token(request) else {
+        send_json(
+            out,
+            401,
+            "no-store",
+            &json!({ "authenticated": false, "error": "Passkey sign-in required" }),
+            false,
+        );
+        return;
+    };
+    let Some((acct, sess)) = passkey::resolve_session(&sess_tok) else {
+        let clear = passkey::build_clear_session_cookie(rp_id);
+        send_json_with_headers(
+            out,
+            401,
+            "no-store",
+            &json!({ "authenticated": false, "error": "Session expired — sign in with your Passkey" }),
+            false,
+            &[("set-cookie", &clear)],
+        );
+        return;
+    };
+
+    if matches!(method, Method::Get) && path == "/api/v1/dev/me" {
+        let now_s = db::now_epoch_s();
+        let all_keys = passkey::list_account_keys(&acct.account_id).unwrap_or_default();
+        let persistent_keys: Vec<Value> = all_keys
+            .iter()
+            .filter(|k| k.kind == ApiKeyKind::Persistent)
+            .map(|k| {
+                json!({
+                    "key_id": k.key_id,
+                    "prefix": k.prefix,
+                    "label": k.label,
+                    "scopes": k.scopes,
+                    "kind": "persistent",
+                    "created_at_epoch_s": k.created_at_s
+                })
+            })
+            .collect();
+        let temp_keys: Vec<Value> = all_keys
+            .iter()
+            .filter(|k| k.kind == ApiKeyKind::Temporary)
+            .map(|k| {
+                let exp = k.expires_at_s.unwrap_or(0);
+                json!({
+                    "key_id": k.key_id,
+                    "prefix": k.prefix,
+                    "label": k.label,
+                    "scopes": k.scopes,
+                    "kind": "temporary",
+                    "created_at_epoch_s": k.created_at_s,
+                    "expires_at_epoch_s": exp,
+                    "remaining_seconds": exp.saturating_sub(now_s)
+                })
+            })
+            .collect();
+        let mcp_tokens: Vec<Value> = passkey::list_account_mcp_tokens(&acct.account_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "token_id": t.token_id,
+                    "prefix": t.prefix,
+                    "client_name": t.client_name,
+                    "scopes": t.scopes,
+                    "created_at_epoch_s": t.created_at_s,
+                    "expires_at_epoch_s": t.expires_at_s
+                })
+            })
+            .collect();
+
+        let (api_used, verify_used, reset_epoch_s) = auth::peek_account_usage(&acct.account_id);
+        let fresh = now_s.saturating_sub(sess.last_passkey_auth_at_s) <= passkey::FRESH_PASSKEY_WINDOW_SECS;
+
+        send_json(
+            out,
+            200,
+            "no-store",
+            &json!({
+                "authenticated": true,
+                "account": acct,
+                "fresh_passkey_ceremony": fresh,
+                "limits": {
+                    "max_api_keys": passkey::MAX_PERSISTENT_API_KEYS,
+                    "max_temp_api_keys": passkey::MAX_TEMP_API_KEYS,
+                    "max_temp_api_key_ttl_seconds": passkey::MAX_TEMP_API_KEY_TTL_SECS,
+                    "anon_rpm": auth::DEFAULT_ANON_RPM,
+                    "read_rpm": auth::DEFAULT_KEY_RPM,
+                    "verify_rpm": auth::DEFAULT_VERIFY_RPM,
+                    "verify_per_min": auth::MAX_VERIFY_PER_MIN
+                },
+                "usage": {
+                    "api_used_this_minute": api_used,
+                    "verify_used_this_minute": verify_used,
+                    "reset_epoch_s": reset_epoch_s
+                },
+                "api_keys": persistent_keys,
+                "temp_api_keys": temp_keys,
+                "mcp_sessions": mcp_tokens
+            }),
+            false,
+        );
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/dev/keys" {
+        let body = match read_incoming_body(request, 16 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        #[derive(serde::Deserialize, Default)]
+        struct CreateKeyReq {
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            scopes: Option<Vec<String>>,
+        }
+        let req: CreateKeyReq = serde_json::from_slice(&body).unwrap_or_default();
+        match passkey::create_persistent_api_key(&acct.account_id, req.label.as_deref(), req.scopes) {
+            Ok((raw_key, rec)) => send_json(
+                out,
+                201,
+                "no-store",
+                &json!({
+                    "key_id": rec.key_id,
+                    "api_key": raw_key,
+                    "prefix": rec.prefix,
+                    "label": rec.label,
+                    "scopes": rec.scopes,
+                    "kind": "persistent",
+                    "created_at_epoch_s": rec.created_at_s,
+                    "rate_limit_rpm": if rec.scopes.iter().any(|s| s == "verify") { auth::DEFAULT_VERIFY_RPM } else { auth::DEFAULT_KEY_RPM },
+                    "verify_limit_per_min": auth::MAX_VERIFY_PER_MIN
+                }),
+                false,
+            ),
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+        }
+        return;
+    }
+
+    if matches!(method, Method::Delete) {
+        if let Some(key_id) = path.strip_prefix("/api/v1/dev/keys/") {
+            match passkey::revoke_api_key(&acct.account_id, key_id.trim(), false) {
+                Ok(rec) => send_json(
+                    out,
+                    200,
+                    "no-store",
+                    &json!({ "revoked": true, "key_id": rec.key_id }),
+                    false,
+                ),
+                Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+            }
+            return;
+        }
+        if let Some(token_id) = path.strip_prefix("/api/v1/dev/mcp-tokens/") {
+            match passkey::revoke_mcp_token(&acct.account_id, token_id.trim()) {
+                Ok(rec) => send_json(
+                    out,
+                    200,
+                    "no-store",
+                    &json!({ "revoked": true, "token_id": rec.token_id }),
+                    false,
+                ),
+                Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
+            }
+            return;
+        }
+    }
+
+    send_json(out, 404, "no-store", &json!({ "error": "unknown developer route" }), false);
 }
 
 fn now_ms() -> u64 {
@@ -312,9 +1003,15 @@ pub fn rpc_post_json(chain_id: u64, subpath: &str, payload: &Value) -> Result<Va
     Err(last_err)
 }
 
-fn handle_mcp(method: &Method, request: &IncomingRequest, auth: &AuthContext, out: ResponseOutparam) {
+fn handle_mcp(
+    method: &Method,
+    request: &IncomingRequest,
+    auth: &AuthContext,
+    public_origin: &str,
+    out: ResponseOutparam,
+) {
     if matches!(method, Method::Get) {
-        send_json(out, 200, "no-store", &mcp::mcp_info_json(auth), false);
+        send_json(out, 200, "no-store", &mcp::mcp_info_json(auth, public_origin), false);
         return;
     }
     if !matches!(method, Method::Post) {
@@ -336,7 +1033,7 @@ fn handle_mcp(method: &Method, request: &IncomingRequest, auth: &AuthContext, ou
         }
     };
 
-    let (status, resp_opt) = mcp::handle_jsonrpc(&body, auth);
+    let (status, resp_opt) = mcp::handle_jsonrpc(&body, auth, public_origin);
     match resp_opt {
         Some(bytes) => send_bytes(
             out,
@@ -618,6 +1315,7 @@ fn handle_api_v1(
     query: &str,
     request: &IncomingRequest,
     auth: &AuthContext,
+    public_origin: &str,
     out: ResponseOutparam,
 ) {
     let chain_id = resolve_chain_id(query);
@@ -631,6 +1329,19 @@ fn handle_api_v1(
             }
         };
         let (st, res) = verify::verify_and_publish_bytes(&body, auth);
+        send_json(out, st, "no-store", &res, false);
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/deploy-intents" {
+        let body = match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        let (st, res) = deploy_intent::create_deploy_intent(&body, auth, public_origin);
         send_json(out, st, "no-store", &res, false);
         return;
     }
@@ -652,10 +1363,15 @@ fn handle_api_v1(
             "no-store",
             &json!({
                 "authenticated": auth.authenticated,
+                "kind": auth.kind.as_str(),
+                "account_id": if auth.authenticated { Some(auth.account_id.as_str()) } else { None },
                 "label": auth.label,
                 "scopes": auth.scopes,
                 "rate_limit_rpm": auth.rate_limit_rpm,
+                "rate_limit_scope": if auth.authenticated { "account" } else { "ip" },
+                "verify_limit_per_min": auth.verify_limit_per_min,
                 "can_verify": auth.authenticated && auth.has_scope("verify"),
+                "expires_at_epoch_s": auth.expires_at_s,
             }),
             false,
         );
@@ -667,7 +1383,6 @@ fn handle_api_v1(
         .unwrap_or(50)
         .clamp(1, 200);
 
-    // Verified source bundle from `/sources` S3 VFS -> S3 GetObject -> DynamoDB fallback (zero-parse passthrough)
     if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
         match verify::load_verified_source_raw(chain_id, addr) {
             Ok(Some(raw_bytes)) => send_bytes(
@@ -965,7 +1680,7 @@ fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, b
             let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
             let _ = headers.set(
                 &"access-control-expose-headers".to_string(),
-                &[b"X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Fortscan-Auth".to_vec()],
+                &[b"X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Fortscan-Auth, WWW-Authenticate".to_vec()],
             );
             let _ = headers.set(&"x-ratelimit-limit".to_string(), &[rl.limit.to_string().into_bytes()]);
             let _ = headers.set(&"x-ratelimit-remaining".to_string(), &[rl.remaining.to_string().into_bytes()]);
@@ -974,7 +1689,7 @@ fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, b
                 let _ = headers.set(&"retry-after".to_string(), &[rl.retry_after_s.to_string().into_bytes()]);
             }
             let auth_tag = if ctx.authenticated {
-                format!("key:{}", ctx.label)
+                format!("{}:{}", ctx.kind.as_str(), ctx.label)
             } else {
                 "anonymous".to_string()
             };
@@ -989,19 +1704,30 @@ fn send_cors_preflight(out: ResponseOutparam) {
     let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
     let _ = headers.set(
         &"access-control-allow-methods".to_string(),
-        &[b"GET, POST, OPTIONS".to_vec()],
+        &[b"GET, POST, DELETE, OPTIONS".to_vec()],
     );
     let _ = headers.set(
         &"access-control-allow-headers".to_string(),
-        &[b"Content-Type, X-API-Key, Authorization, Mcp-Session-Id".to_vec()],
+        &[b"Content-Type, X-API-Key, Authorization, Mcp-Session-Id, X-Fortscan-Session".to_vec()],
     );
     let _ = headers.set(&"access-control-max-age".to_string(), &[b"86400".to_vec()]);
     write_response(out, 204, headers, b"", false);
 }
 
 fn send_json(out: ResponseOutparam, status: u16, cache_control: &str, value: &Value, is_head: bool) {
+    send_json_with_headers(out, status, cache_control, value, is_head, &[]);
+}
+
+fn send_json_with_headers(
+    out: ResponseOutparam,
+    status: u16,
+    cache_control: &str,
+    value: &Value,
+    is_head: bool,
+    extra: &[(&str, &str)],
+) {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    send_bytes(
+    send_bytes_with_headers(
         out,
         status,
         "application/json; charset=utf-8",
@@ -1009,6 +1735,7 @@ fn send_json(out: ResponseOutparam, status: u16, cache_control: &str, value: &Va
         &bytes,
         is_head,
         None,
+        extra,
     );
 }
 
@@ -1021,10 +1748,26 @@ fn send_bytes(
     is_head: bool,
     cache_status: Option<&str>,
 ) {
+    send_bytes_with_headers(out, status, content_type, cache_control, body, is_head, cache_status, &[]);
+}
+
+fn send_bytes_with_headers(
+    out: ResponseOutparam,
+    status: u16,
+    content_type: &str,
+    cache_control: &str,
+    body: &[u8],
+    is_head: bool,
+    cache_status: Option<&str>,
+    extra: &[(&str, &str)],
+) {
     let headers = Fields::new();
     security_headers(&headers, content_type, cache_control, body.len());
     if let Some(cs) = cache_status {
         let _ = headers.set(&"x-fortscan-cache".to_string(), &[cs.as_bytes().to_vec()]);
+    }
+    for (k, v) in extra {
+        let _ = headers.set(&k.to_string(), &[v.as_bytes().to_vec()]);
     }
     write_response(out, status, headers, body, is_head);
 }
@@ -1068,7 +1811,7 @@ fn write_response(
     let _ = OutgoingBody::finish(out_body, None);
 }
 
-fn url_decode(s: &str) -> String {
+pub fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
