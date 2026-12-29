@@ -45,6 +45,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const location = useLocation();
   const isHome = location.pathname === "/";
+  const showMainnetComingSoon =
+    !network.live &&
+    !location.pathname.startsWith("/developers") &&
+    !location.pathname.startsWith("/api") &&
+    !location.pathname.startsWith("/oauth") &&
+    !location.pathname.startsWith("/verify");
   const [netOpen, setNetOpen] = useState(false);
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -107,7 +113,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </div>
 
           <div className="flex items-center gap-2">
-            {!isHome && (
+            {!isHome && network.live && (
               <div className="hidden w-56 xl:block">
                 <UniversalSearch variant="header" />
               </div>
@@ -153,7 +159,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                           </div>
                         </div>
                         <span className="text-[11px] font-medium text-[#71717A]">
-                          {n.live ? "Live" : "Pre-genesis"}
+                          {n.live ? "Live" : "Coming Soon"}
                         </span>
                       </button>
                     );
@@ -224,14 +230,58 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         )}
       </header>
 
-      {rpcError && (
+      {rpcError && network.live && (
         <div className="border-b border-[#E5E5E0] bg-[#F7F7F5] py-2 text-[12.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#15171C] dark:text-[#A1A1AA]">
           <div className="fs-container">{rpcError}</div>
         </div>
       )}
 
       {/* Main Content */}
-      <main className={isHome ? "flex-1" : "fs-container flex-1 py-6"}>{children}</main>
+      <main className={isHome && !showMainnetComingSoon ? "flex-1" : "fs-container flex-1 py-6"}>
+        {showMainnetComingSoon ? (
+          <section className="mx-auto my-8 max-w-2xl">
+            <div className="fs-card px-8 py-12 text-center sm:px-12">
+              <div className="inline-flex items-center gap-2 rounded-full border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:border-[#2E323D] dark:bg-[#1B1E26] dark:text-[#A1A1AA]">
+                Chain 4134 &middot; Fortitude Mainnet
+              </div>
+              <h1 className="mt-4 text-[26px] font-bold tracking-[-0.03em] text-[#111113] sm:text-[32px] dark:text-white">
+                Coming Soon
+              </h1>
+              <p className="mt-3 text-[15px] font-semibold text-[#111113] dark:text-[#F4F4F5]">
+                Expected March &ndash; April 2027
+              </p>
+              <p className="mx-auto mt-2.5 max-w-lg text-[14px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
+                Fortitude Mainnet (Chain 4134) is currently in pre-launch audit and hardening.
+                Email{" "}
+                <a
+                  href="mailto:hello@grexie.com"
+                  className="font-medium text-[#111113] underline underline-offset-4 hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
+                >
+                  hello@grexie.com
+                </a>{" "}
+                for more information.
+              </p>
+              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setChainId(4314)}
+                  className="fs-btn-primary h-[38px] px-4 text-[13px]"
+                >
+                  Switch to Maranaia Testnet (Chain 4314)
+                </button>
+                <a
+                  href="https://fortitude.grexie.com/specs/"
+                  className="fs-btn-secondary h-[38px] px-4 text-[13px]"
+                >
+                  Protocol Specs
+                </a>
+              </div>
+            </div>
+          </section>
+        ) : (
+          children
+        )}
+      </main>
 
       {/* Unified Fortitude Ecosystem Footer */}
       <footer className="mt-16 border-t border-[#E5E5E0] bg-[#F7F7F5] dark:border-[#262932] dark:bg-[#111317]">

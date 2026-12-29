@@ -76,8 +76,9 @@ export const TxsPage: React.FC = () => {
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-10 text-center text-[#71717A] dark:text-[#8B949E]">
-                    No transactions in the latest block window. Use search above to inspect any
-                    historical transaction hash, note commitment, or nullifier.
+                    {loadingTip
+                      ? "Loading recent transactions..."
+                      : "No transactions match this filter. Use search above to inspect any transaction hash, note commitment, or nullifier."}
                   </td>
                 </tr>
               ) : (

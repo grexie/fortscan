@@ -365,8 +365,8 @@ export const HomePage: React.FC = () => {
               {latestTxs.length === 0 ? (
                 <div className="px-4 py-12 text-center text-[13px] text-[#71717A]">
                   {loadingTip
-                    ? "Scanning recent blocks for transactions..."
-                    : "No transactions in the current block window. Search any transaction hash, commitment, or nullifier above."}
+                    ? "Loading recent transactions..."
+                    : "No transactions recorded yet. Search any transaction hash, commitment, or nullifier above."}
                 </div>
               ) : (
                 latestTxs.slice(0, 6).map((tx) => {

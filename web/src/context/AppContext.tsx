@@ -147,6 +147,34 @@ export function extractRecentTxsFromBlocks(blocks: BlockRpc[]): RecentTxSummary[
   return out;
 }
 
+function mergeRecentTxs(
+  incoming: RecentTxSummary[],
+  existing: RecentTxSummary[]
+): RecentTxSummary[] {
+  const byHash = new Map<string, RecentTxSummary>();
+  for (const tx of existing) {
+    byHash.set(tx.tx_hash, tx);
+  }
+  for (const tx of incoming) {
+    const prev = byHash.get(tx.tx_hash);
+    if (prev) {
+      byHash.set(tx.tx_hash, {
+        ...tx,
+        encryptedNotes: tx.encryptedNotes.length > 0 ? tx.encryptedNotes : prev.encryptedNotes,
+      });
+    } else {
+      byHash.set(tx.tx_hash, tx);
+    }
+  }
+  return Array.from(byHash.values())
+    .sort((a, b) => {
+      if (b.block_height !== a.block_height) return b.block_height - a.block_height;
+      if (b.timestamp_ms !== a.timestamp_ms) return b.timestamp_ms - a.timestamp_ms;
+      return a.tx_hash.localeCompare(b.tx_hash);
+    })
+    .slice(0, 100);
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [chainId, setChainIdState] = useState<ChainId>(() => {
     const saved = typeof window !== "undefined" ? localStorage.getItem("fortscan_chain") : null;
@@ -220,16 +248,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (fetchingRef.current) return;
     if (!NETWORKS[chainId].live) {
       setLoadingTip(false);
-      setRpcError("Mainnet (Chain 4134) is pre-genesis: switch to Maranaia Testnet (4314) for live chain data.");
+      setRpcError(null);
       return;
     }
     fetchingRef.current = true;
     try {
-      const [stRes, supRes, mpRes] = await Promise.allSettled([
+      const [stRes, supRes, mpRes, txsRes] = await Promise.allSettled([
         fortscanApi.getStatus(chainId),
         fortscanApi.getSupply(chainId),
         fortscanApi.getMempool(chainId),
+        fortscanApi.getRecentTxs(chainId, 100),
       ]);
+
+      if (txsRes.status === "fulfilled" && Array.isArray(txsRes.value.items)) {
+        const mapped: RecentTxSummary[] = txsRes.value.items.map((it) => ({
+          tx_hash: normalizeHex(it.tx_hash, false),
+          block_height: it.block_height,
+          timestamp_ms: it.timestamp_ms,
+          kindLabel: it.kind_label,
+          targetContract: it.target_contract,
+          selectorHex: it.selector_hex,
+          nullifierCount: it.nullifier_count,
+          outputCount: it.output_count,
+          fee: it.fee,
+          success: it.success,
+          finalized: it.finalized,
+          encryptedNotes: [],
+        }));
+        setLatestTxs((prev) => mergeRecentTxs(mapped, prev));
+      }
 
       if (stRes.status === "fulfilled") {
         const st = stRes.value;
@@ -259,7 +306,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const merged = Array.from(byHeight.values())
                 .sort((a, b) => b.header.height - a.header.height)
                 .slice(0, 25);
-              setLatestTxs(extractRecentTxsFromBlocks(merged).slice(0, 50));
+              const blockTxs = extractRecentTxsFromBlocks(merged);
+              if (blockTxs.length > 0) {
+                setLatestTxs((prevTxs) => mergeRecentTxs(blockTxs, prevTxs));
+              }
               return merged;
             });
           } catch {
@@ -289,23 +339,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [chainId]);
 
   const refreshTip = useCallback(async () => {
+    if (!NETWORKS[chainId].live) return;
     if (wsRef.current?.isOpen) {
-      await wsRef.current.refreshStatusAndSupply();
+      await Promise.allSettled([
+        wsRef.current.refreshStatusAndSupply(),
+        fortscanApi.getRecentTxs(chainId, 100).then((res) => {
+          if (Array.isArray(res.items)) {
+            const mapped: RecentTxSummary[] = res.items.map((it) => ({
+              tx_hash: normalizeHex(it.tx_hash, false),
+              block_height: it.block_height,
+              timestamp_ms: it.timestamp_ms,
+              kindLabel: it.kind_label,
+              targetContract: it.target_contract,
+              selectorHex: it.selector_hex,
+              nullifierCount: it.nullifier_count,
+              outputCount: it.output_count,
+              fee: it.fee,
+              success: it.success,
+              finalized: it.finalized,
+              encryptedNotes: [],
+            }));
+            setLatestTxs((prev) => mergeRecentTxs(mapped, prev));
+          }
+        }),
+      ]);
       return;
     }
     await refreshTipHttp();
-  }, [refreshTipHttp]);
+  }, [chainId, refreshTipHttp]);
 
-  // 1. Fetch initial view ONCE over REST (cached status, supply, mempool, and latest 25 blocks).
+  // 1. Fetch initial view ONCE over REST (cached status, supply, mempool, latest 25 blocks, and recent txs index).
   // 2. Stream all subsequent live updates strictly over WebSocket (`newBlocks` + `newPendingTransactions`)
   //    with zero ongoing REST polling.
   useEffect(() => {
     if (!NETWORKS[chainId].live) {
       setWsState("offline");
       setLoadingTip(false);
-      setRpcError(
-        "Mainnet (Chain 4134) is pre-genesis: switch to Maranaia Testnet (4314) for live chain data."
-      );
+      setRpcError(null);
       return;
     }
 
@@ -392,17 +462,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const blockTxs = extractRecentTxsFromBlocks([blk]);
         if (blockTxs.length > 0) {
-          setLatestTxs((prev) => {
-            const seen = new Set<string>();
-            const merged: RecentTxSummary[] = [];
-            for (const tx of [...blockTxs, ...prev]) {
-              if (!seen.has(tx.tx_hash)) {
-                seen.add(tx.tx_hash);
-                merged.push(tx);
-              }
-            }
-            return merged.slice(0, 50);
-          });
+          setLatestTxs((prev) => mergeRecentTxs(blockTxs, prev));
         }
 
         // Refresh supply snapshot over the SAME WebSocket when txs execute or every ~30 blocks

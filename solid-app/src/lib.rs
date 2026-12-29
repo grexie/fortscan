@@ -22,6 +22,7 @@ mod oauth;
 mod p256_fast;
 mod passkey;
 mod s3;
+mod tx_index;
 mod verify;
 mod vfs;
 
@@ -884,7 +885,7 @@ fn handle_dev_passkey_api(
     send_json(out, 404, "no-store", &json!({ "error": "unknown developer route" }), false);
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     let dt = wall_clock::now();
     dt.seconds
         .saturating_mul(1000)
@@ -1384,6 +1385,20 @@ fn handle_api_v1(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
+
+    if path == "/api/v1/txs" {
+        match tx_index::get_recent_txs(chain_id, limit) {
+            Ok(body) => send_json(
+                out,
+                200,
+                "public, max-age=2, stale-while-revalidate=5",
+                &body,
+                false,
+            ),
+            Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
+        }
+        return;
+    }
 
     if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
         match verify::load_verified_source_raw(chain_id, addr) {

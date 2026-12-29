@@ -236,6 +236,34 @@ export const fortscanApi = {
 
   // ---- Secondary Indexes via Fortscan `/api/v1/*` (10-Table AWS DynamoDB + `/sources` VFS) ----
 
+  getRecentTxs(
+    chainId: ChainId,
+    limit = 100
+  ): Promise<{
+    chain_id: number;
+    tip_height: number;
+    highest_scanned: number;
+    lowest_scanned: number;
+    complete: boolean;
+    total_cached: number;
+    items: Array<{
+      tx_hash: string;
+      block_height: number;
+      tx_index: number;
+      timestamp_ms: number;
+      kind_label: string;
+      target_contract?: string;
+      selector_hex?: string;
+      nullifier_count: number;
+      output_count: number;
+      fee: string;
+      success: boolean;
+      finalized: boolean;
+    }>;
+  }> {
+    return fetchJson(withChain(`/api/v1/txs?limit=${limit}`, chainId));
+  },
+
   async getContractsDirectory(
     chainId: ChainId,
     category = "ALL",
