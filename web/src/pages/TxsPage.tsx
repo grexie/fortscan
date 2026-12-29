@@ -3,7 +3,8 @@ import { Link } from "react-router-dom";
 import { RefreshCw } from "lucide-react";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
-import { formatRelativeTime, formatUnits } from "../codec/fip4";
+import { RelativeTime } from "../components/RelativeTime";
+import { formatUnits } from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
 
 export const TxsPage: React.FC = () => {
@@ -98,8 +99,8 @@ export const TxsPage: React.FC = () => {
                           {tx.block_height.toLocaleString()}
                         </Link>
                       </td>
-                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
-                        {formatRelativeTime(tx.timestamp_ms)}
+                      <td className="whitespace-nowrap tabular-nums text-[#71717A] dark:text-[#8B949E]">
+                        <RelativeTime timestampMs={tx.timestamp_ms} />
                       </td>
                       <td>
                         {tx.targetContract ? (

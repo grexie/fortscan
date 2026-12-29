@@ -14,11 +14,11 @@ import { useApp } from "../context/AppContext";
 import { UniversalSearch } from "../components/UniversalSearch";
 import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
 import { HashText } from "../components/CopyButton";
+import { RelativeTime } from "../components/RelativeTime";
 import { MARANAIA_KNOWN_CONTRACTS } from "../api/networks";
 import { computeVestedSupplyBreakdown } from "../crypto/verify";
 import {
   formatCompactFort,
-  formatRelativeTime,
   formatUnits,
   shortenHash,
 } from "../codec/fip4";
@@ -309,9 +309,10 @@ export const HomePage: React.FC = () => {
                           >
                             {h.toLocaleString()}
                           </Link>
-                          <span className="block text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
-                            {formatRelativeTime(blk.header.timestamp_ms)}
-                          </span>
+                          <RelativeTime
+                            timestampMs={blk.header.timestamp_ms}
+                            className="block text-[11.5px] tabular-nums text-[#71717A] dark:text-[#9CA3AF]"
+                          />
                         </div>
                       </div>
 
@@ -388,9 +389,10 @@ export const HomePage: React.FC = () => {
                           >
                             0x{shortenHash(tx.tx_hash, 8, 5)}
                           </Link>
-                          <span className="block text-[11.5px] text-[#71717A] dark:text-[#9CA3AF]">
-                            {formatRelativeTime(tx.timestamp_ms)}
-                          </span>
+                          <RelativeTime
+                            timestampMs={tx.timestamp_ms}
+                            className="block text-[11.5px] tabular-nums text-[#71717A] dark:text-[#9CA3AF]"
+                          />
                         </div>
                       </div>
 

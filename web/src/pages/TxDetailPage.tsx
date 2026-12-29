@@ -6,7 +6,8 @@ import type { TxLookupRpc } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { PrivacyBadge } from "../components/PrivacyBadge";
-import { formatRelativeTime, formatUnits, normalizeHex } from "../codec/fip4";
+import { RelativeTime } from "../components/RelativeTime";
+import { formatUnits, normalizeHex } from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
 import { honeypotClient, type EncryptedNoteWire } from "../wallet/client";
 
@@ -335,9 +336,11 @@ export const TxDetailPage: React.FC = () => {
             },
             {
               label: "Timestamp",
-              val: tx.timestamp_ms
-                ? `${formatRelativeTime(tx.timestamp_ms)} (${new Date(tx.timestamp_ms).toUTCString()})`
-                : "—",
+              val: tx.timestamp_ms ? (
+                <RelativeTime timestampMs={tx.timestamp_ms} withUtc className="tabular-nums" />
+              ) : (
+                "—"
+              ),
             },
             {
               label: "Privacy Model",

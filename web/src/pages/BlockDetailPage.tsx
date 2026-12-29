@@ -6,7 +6,8 @@ import type { BlockRpc } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { PrivacyBadge } from "../components/PrivacyBadge";
-import { formatRelativeTime, formatUnits, normalizeHex } from "../codec/fip4";
+import { RelativeTime } from "../components/RelativeTime";
+import { formatUnits, normalizeHex } from "../codec/fip4";
 import {
   computeBlockHeaderHash,
   verifyFinalityCertificateClientSide,
@@ -187,7 +188,7 @@ export const BlockDetailPage: React.FC = () => {
             { label: "Status", val: <PrivacyBadge kind="certified" label={cert ? "Finalized (BFT QC)" : "Included"} /> },
             {
               label: "Timestamp",
-              val: `${formatRelativeTime(h.timestamp_ms)} (${new Date(h.timestamp_ms).toUTCString()})`,
+              val: <RelativeTime timestampMs={h.timestamp_ms} withUtc className="tabular-nums" />,
             },
             {
               label: "Transactions",

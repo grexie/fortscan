@@ -5,7 +5,7 @@ import type { TagActivityRecord } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { PrivacyBadge } from "../components/PrivacyBadge";
-import { formatRelativeTime } from "../codec/fip4";
+import { RelativeTime } from "../components/RelativeTime";
 import { lookupSelectorName } from "../codec/standards";
 
 export const TagActivityPage: React.FC = () => {
@@ -110,8 +110,8 @@ export const TagActivityPage: React.FC = () => {
                             : item.event_kind || item.selector || "call"}
                         </span>
                       </td>
-                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
-                        {formatRelativeTime(item.timestamp_ms)}
+                      <td className="whitespace-nowrap tabular-nums text-[#71717A] dark:text-[#8B949E]">
+                        <RelativeTime timestampMs={item.timestamp_ms} />
                       </td>
                       <td>
                         {item.success ? (

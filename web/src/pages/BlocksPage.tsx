@@ -5,7 +5,8 @@ import { fortscanApi } from "../api/client";
 import type { BlockRpc } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
-import { formatRelativeTime, formatUnits } from "../codec/fip4";
+import { RelativeTime } from "../components/RelativeTime";
+import { formatUnits } from "../codec/fip4";
 
 const PAGE_SIZE = 25;
 
@@ -153,8 +154,8 @@ export const BlocksPage: React.FC = () => {
                           {h.toLocaleString()}
                         </Link>
                       </td>
-                      <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
-                        {formatRelativeTime(blk.header.timestamp_ms)}
+                      <td className="whitespace-nowrap tabular-nums text-[#71717A] dark:text-[#8B949E]">
+                        <RelativeTime timestampMs={blk.header.timestamp_ms} />
                       </td>
                       <td className="font-mono tabular-nums">
                         <Link to={`/block/${h}`} className="fs-link">

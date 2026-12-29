@@ -565,9 +565,9 @@ export function shortenHash(hash: string | null | undefined, start = 8, end = 6)
   return `${hash.slice(0, start)}…${hash.slice(-end)}`;
 }
 
-export function formatRelativeTime(timestampMs: number): string {
+export function formatRelativeTime(timestampMs: number, nowMs: number = Date.now()): string {
   if (!timestampMs) return "—";
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ${diffSec % 60}s ago`;

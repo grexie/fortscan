@@ -14,6 +14,7 @@ import type {
 } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
+import { RelativeTime } from "../components/RelativeTime";
 import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
 import { ContractStorageTab } from "../components/contract/ContractStorageTab";
 import { ContractReadTab, ContractWriteTab } from "../components/contract/ContractReadWriteTabs";
@@ -22,7 +23,6 @@ import {
   decodeFip4Value,
   encodeFip4Arg,
   fip4Selector,
-  formatRelativeTime,
   formatUnits,
   hexToBytes,
 } from "../codec/fip4";
@@ -459,8 +459,8 @@ export const ContractDetailPage: React.FC = () => {
                             <span className="text-[#9CA3AF]">—</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap text-[#71717A] dark:text-[#8B949E]">
-                          {formatRelativeTime(t.timestamp_ms)}
+                        <td className="whitespace-nowrap tabular-nums text-[#71717A] dark:text-[#8B949E]">
+                          <RelativeTime timestampMs={t.timestamp_ms} />
                         </td>
                         <td className="font-mono tabular-nums">{t.fuel.toLocaleString()}</td>
                         <td>
