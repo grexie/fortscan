@@ -61,7 +61,7 @@ pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
             "max_temp_api_keys": MAX_TEMP_API_KEYS,
             "max_temp_api_key_ttl_seconds": MAX_TEMP_API_KEY_TTL_SECS
         },
-        "tools_count": 17
+        "tools_count": 20
     })
 }
 
@@ -304,6 +304,120 @@ pub fn tools_list() -> Value {
                     "intent_id": { "type": "string", "description": "Deploy intent ID (e.g. 'dep_...')" }
                 },
                 "required": ["intent_id"]
+            }
+        },
+        {
+            "name": "fortscan_create_deploy_bundle",
+            "description": "Stage a multi-step dependent contract deployment + follow-up calls bundle (`bun_...`, TTL up to 24h) reviewed once and resumable in a single Honeypot session (`https://honeypot.grexie.com/deploy?bundle=bun_...`). Each step references a pre-staged `intent_id` (recommended for 4+ contracts) or inline `compiled_wasm_base64`, and may declare `init_refs: [{ byte_offset, ref: '<earlier step id>' }]` so Honeypot patches newly deployed contract addresses into constructor calldata automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "name": { "type": "string", "description": "Bundle display name shown in Honeypot" },
+                    "description": { "type": "string" },
+                    "ttl_seconds": { "type": "integer", "minimum": 300, "maximum": 86400, "default": 86400 },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "intent_id": { "type": "string" },
+                                "compiled_wasm_base64": { "type": "string" },
+                                "name": { "type": "string" },
+                                "symbol": { "type": "string" },
+                                "description": { "type": "string" },
+                                "gas_limit": { "type": "integer" },
+                                "init_gas_limit": { "type": "integer" },
+                                "deploy_salt_hex": { "type": "string" },
+                                "init_calldata_hex": { "type": "string" },
+                                "creator_only_init": { "type": "boolean" },
+                                "init_refs": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "byte_offset": { "type": "integer", "minimum": 4 },
+                                            "ref": { "type": "string" }
+                                        },
+                                        "required": ["byte_offset", "ref"]
+                                    }
+                                }
+                            },
+                            "required": ["id"]
+                        }
+                    },
+                    "calls": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "label": { "type": "string" },
+                                "description": { "type": "string" },
+                                "target_ref": { "type": "string" },
+                                "target_address": { "type": "string" },
+                                "calldata_hex": { "type": "string" },
+                                "call_refs": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "byte_offset": { "type": "integer", "minimum": 4 },
+                                            "ref": { "type": "string" }
+                                        },
+                                        "required": ["byte_offset", "ref"]
+                                    }
+                                },
+                                "scoped_tag_slots": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "byte_offset": { "type": "integer", "minimum": 4 },
+                                            "ref": { "type": "string" },
+                                            "contract_address": { "type": "string" }
+                                        },
+                                        "required": ["byte_offset"]
+                                    }
+                                },
+                                "attached_value_base_units": { "type": "string" },
+                                "gas_limit": { "type": "integer", "default": 5000000 }
+                            },
+                            "required": ["id", "calldata_hex"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        },
+        {
+            "name": "fortscan_get_deploy_bundle",
+            "description": "Inspect live progress, deployed contract addresses, init tx hashes, and follow-up call tx hashes for a staged Honeypot deploy bundle (`bun_...`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle_id": { "type": "string", "description": "Deploy bundle ID (e.g. 'bun_...')" }
+                },
+                "required": ["bundle_id"]
+            }
+        },
+        {
+            "name": "fortscan_get_contract_logs",
+            "description": "Fetch raw contract event logs (including shielded note commitments & encryptedNotes for rebuilding FRC-34 or ShieldedAssetVault Merkle trees) for a fort1... contract over a <=1,000-block window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
+                    "address": { "type": "string", "description": "Bech32m fort1... contract address" },
+                    "from_block": { "type": "integer", "minimum": 1, "default": 1 },
+                    "to_block": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 500 }
+                },
+                "required": ["address"]
             }
         }
     ])
@@ -1240,6 +1354,80 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             }
         }
 
+        "fortscan_create_deploy_bundle" => {
+            let bytes = serde_json::to_vec(args).unwrap_or_else(|_| b"{}".to_vec());
+            let (st, res) = deploy_intent::create_deploy_bundle(&bytes, auth, public_origin);
+            if (200..300).contains(&st) {
+                mcp_tool_ok(res)
+            } else {
+                let err = res["error"]
+                    .as_str()
+                    .unwrap_or("failed to create deploy bundle")
+                    .to_string();
+                json!({
+                    "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                    "structuredContent": res,
+                    "isError": true
+                })
+            }
+        }
+
+        "fortscan_get_deploy_bundle" => {
+            let Some(bundle_id) = args.get("bundle_id").and_then(|v| v.as_str()).map(str::trim) else {
+                return mcp_tool_err("missing required argument `bundle_id`");
+            };
+            let (st, res) = deploy_intent::get_deploy_bundle(bundle_id, public_origin);
+            if (200..300).contains(&st) {
+                mcp_tool_ok(res)
+            } else {
+                let err = res["error"]
+                    .as_str()
+                    .unwrap_or("failed to fetch deploy bundle")
+                    .to_string();
+                json!({
+                    "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                    "structuredContent": res,
+                    "isError": true
+                })
+            }
+        }
+
+        "fortscan_get_contract_logs" => {
+            if chain_id == 4134 {
+                return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon. Use chain_id 4314 (Maranaia Testnet).");
+            }
+            let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
+                return mcp_tool_err("missing required argument `address`");
+            };
+            let addr = addr_raw.trim().to_ascii_lowercase();
+            if !verify::is_valid_fort_address(&addr) {
+                return mcp_tool_err("invalid fort1... contract address");
+            }
+            let from_block = args.get("from_block").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+            let to_block = args
+                .get("to_block")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| from_block.saturating_add(999));
+            let limit = match parse_bounded_u64(args, "limit", 1, 500, 500) {
+                Ok(n) => n,
+                Err(e) => return mcp_tool_err(e),
+            };
+            if to_block < from_block || to_block.saturating_sub(from_block) >= 1000 {
+                return mcp_tool_err("`to_block` must be >= `from_block` and within a 1,000-block window");
+            }
+            let path = format!("/logs?address={addr}&from_block={from_block}&to_block={to_block}&limit={limit}");
+            match rpc_fetch_json(chain_id, &path) {
+                Ok(val) => mcp_tool_ok(json!({
+                    "chain_id": chain_id,
+                    "address": addr,
+                    "from_block": from_block,
+                    "to_block": to_block,
+                    "logs": val
+                })),
+                Err(e) => mcp_tool_err(format!("failed to fetch contract logs: {e}")),
+            }
+        }
+
         "fortscan_verify_contract" => mcp_tool_err("handled via raw fast-path"),
 
         _ => mcp_tool_err(format!("unknown tool: {name}")),
@@ -1736,7 +1924,7 @@ pub fn openapi_json() -> Value {
             }
         },
         "paths": {
-            "/mcp": { "post": { "summary": "Passkey OAuth 2.1 protected Streamable HTTP MCP JSON-RPC 2.0 endpoint (17 tools + SKILL.md resource)" } },
+            "/mcp": { "post": { "summary": "Passkey OAuth 2.1 protected Streamable HTTP MCP JSON-RPC 2.0 endpoint (20 tools + SKILL.md resource)" } },
             "/.well-known/oauth-protected-resource": { "get": { "summary": "RFC 9728 MCP OAuth protected resource discovery" } },
             "/.well-known/oauth-authorization-server": { "get": { "summary": "RFC 8414 OAuth 2.1 authorization server metadata" } },
             "/oauth/register": { "post": { "summary": "RFC 7591 Dynamic Client Registration for MCP clients" } },
@@ -1747,11 +1935,15 @@ pub fn openapi_json() -> Value {
             "/api/v1/dev/me": { "get": { "summary": "Signed-in Passkey developer account, <=5 API keys, <=2 temp MCP keys & live quota" } },
             "/api/v1/dev/keys": { "post": { "summary": "Create persistent API key (max 5 active per Passkey account)" } },
             "/api/v1/dev/keys/{key_id}": { "delete": { "summary": "Revoke persistent or temporary API key" } },
-            "/api/v1/deploy-intents": { "post": { "summary": "Stage compiled .wasm/.solid bytecode and return a Honeypot /deploy Passkey authorization link" } },
+            "/api/v1/deploy-intents": { "post": { "summary": "Stage compiled .wasm/.solid bytecode and return a Honeypot /deploy Passkey authorization link (TTL up to 24h)" } },
             "/api/v1/deploy-intents/{intent_id}": { "get": { "summary": "Fetch staged deploy intent metadata/bytecode & deployment completion status" } },
+            "/api/v1/deploy-bundles": { "post": { "summary": "Stage a multi-step resumable deploy bundle (up to 20 contracts + 20 follow-up calls with init_refs/call_refs/scoped_tag_slots, 24h TTL)" } },
+            "/api/v1/deploy-bundles/{bundle_id}": { "get": { "summary": "Fetch multi-step deploy bundle status, deployed addresses, and progress" } },
+            "/api/v1/deploy-bundles/{bundle_id}/progress": { "post": { "summary": "Record per-step/per-call completion progress from Honeypot" } },
             "/api/v1/contracts": { "get": { "summary": "List indexed contracts by FRC-165 standard (?chain=4314&category=ALL&limit=50)" } },
             "/api/v1/contracts/{address}": { "get": { "summary": "Fetch contract metadata & verification status" } },
             "/api/v1/contracts/{address}/txs": { "get": { "summary": "Paginated indexed contract transactions" } },
+            "/api/v1/contracts/{address}/logs": { "get": { "summary": "Paginated contract event logs (?from_block=&to_block=&limit=500) for FRC-34 / Vault Merkle tree reconstruction" } },
             "/api/v1/contracts/{address}/holders": { "get": { "summary": "Ranked public-holder tag32 balances (FRC-20/721/1155/4626)" } },
             "/api/v1/contracts/{address}/nfts": { "get": { "summary": "Public NFT inventory (FRC-721/1155)" } },
             "/api/v1/sources/{address}": { "get": { "summary": "Fetch verified Forlica (.for) source files, FIP-4 ABI JSON & forlica-slots-v1 layout" } },
@@ -1885,9 +2077,10 @@ forc check-upgrade OldImpl.for NewImpl.for
 When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zero-key flow:
 
 1. **Compile locally** with `forc build Contract.for --storage slots --out Contract.wasm --abi Contract.abi.json --layout Contract.layout.json`.
-2. **Stage a deploy intent via MCP `fortscan_create_deploy_intent`:**
-   - Pass `chain_id` (`4314` or `4134`), `compiled_wasm_base64` (base64 of `Contract.wasm`), `name`, optional `symbol`, `description`, `init_calldata_hex` (**MUST start with the 4-byte `0x00000000` init selector**, e.g. `0x00000000` + FIP-4 encoded constructor args), optional `init_gas_limit` (default `5000000`), and `creator_only_init`.
-   - The tool returns an **`authorize_url`**: `https://honeypot.grexie.com/deploy?intent=dep_...` (valid 30 minutes).
+2. **Stage a single deploy intent OR a multi-step deploy bundle:**
+   - **Single contract (`fortscan_create_deploy_intent`):** Pass `chain_id` (`4314`), `compiled_wasm_base64`, `name`, optional `symbol`, `description`, `init_calldata_hex` (**MUST start with the 4-byte `0x00000000` init selector**), `init_gas_limit` (default `5000000`), `ttl_seconds` (default 1800, max 86400), and `creator_only_init`. Returns `authorize_url`: `https://honeypot.grexie.com/deploy?intent=dep_...`.
+   - **Multi-step dependent deployment (`fortscan_create_deploy_bundle`):** Stage up to **20 contracts** (`steps`, referencing pre-staged `intent_id` or inline `compiled_wasm_base64`, with `init_refs: [{ byte_offset, ref: "<earlier step id>" }]`) plus up to **20 follow-up calls** (`calls`, with `target_ref`, `call_refs`, and `scoped_tag_slots`) with a **24-hour default TTL**. Returns ONE resumable link `https://honeypot.grexie.com/deploy?bundle=bun_...` so the user authorizes the entire multi-contract rollout in a single Honeypot session.
+   - **Contract Event Logs (`fortscan_get_contract_logs` / `GET /api/v1/contracts/{address}/logs`):** Paginates RPC `/logs` (within the 1,000-block window) so wallets and indexers can rebuild FRC-34 and `ShieldedAssetVault` Merkle trees.
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
 5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `shielded external` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 64 KiB contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.

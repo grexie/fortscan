@@ -20,7 +20,10 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 
 const DEPLOY_INTENT_TTL_SECS: u64 = 1800; // 30 minutes
+const MAX_DEPLOY_INTENT_TTL_SECS: u64 = 86_400; // 24 hours (for deploy bundles & long sessions)
 const MAX_DEPLOY_WASM_BYTES: usize = 256 * 1024;
+const MAX_BUNDLE_STEPS: usize = 20;
+const MAX_BUNDLE_CALLS: usize = 20;
 const DEFAULT_SOURCES_BUCKET: &str = "grexie-fortscan-sources-013969385921-eu-west-1";
 const HONEYPOT_BASE_URL: &str = "https://honeypot.grexie.com";
 
@@ -709,6 +712,8 @@ pub(crate) struct CreateDeployIntentReq<'a> {
     init_calldata_hex: Option<String>,
     #[serde(alias = "creatorOnlyInit")]
     creator_only_init: Option<bool>,
+    #[serde(alias = "ttlSeconds")]
+    ttl_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -942,8 +947,18 @@ pub(crate) fn create_deploy_intent_parsed(
             );
         }
     };
+    let ttl_secs = match req.ttl_seconds {
+        None => DEPLOY_INTENT_TTL_SECS,
+        Some(t) if (60..=MAX_DEPLOY_INTENT_TTL_SECS).contains(&t) => t,
+        Some(t) => {
+            return (
+                400,
+                json!({ "error": format!("ttl_seconds must be between 60 and {MAX_DEPLOY_INTENT_TTL_SECS} (got {t})") }),
+            );
+        }
+    };
     let now_s = db::now_epoch_s();
-    let expires_at_s = now_s.saturating_add(DEPLOY_INTENT_TTL_SECS);
+    let expires_at_s = now_s.saturating_add(ttl_secs);
     let intent_id = format!("dep_{}", db::random_hex(12));
     let name = passkey::sanitize_label(req.name.as_deref(), "Forlica Contract");
     let symbol = req
@@ -1312,4 +1327,810 @@ pub fn complete_deploy_intent(intent_id: &str, raw_body: &[u8], public_origin: &
             "contract_url": contract_url,
         }),
     )
+}
+
+// ============================================================================
+// B7: Multi-Step Dependent Deploy Bundles (24h TTL, single resumable Honeypot session)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployBundleRef {
+    pub byte_offset: u32,
+    #[serde(rename = "ref", alias = "step_ref")]
+    pub step_ref: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployBundleScopedTagSlot {
+    pub byte_offset: u32,
+    #[serde(rename = "ref", alias = "step_ref", default)]
+    pub step_ref: Option<String>,
+    #[serde(default)]
+    pub contract_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployBundleStepMeta {
+    pub id: String,
+    pub intent_id: String,
+    pub name: String,
+    pub symbol: Option<String>,
+    pub description: Option<String>,
+    pub code_hash: String,
+    pub code_size: u64,
+    pub estimated_fee_base_units: String,
+    pub gas_limit: u64,
+    #[serde(default)]
+    pub init_gas_limit: Option<u64>,
+    pub deploy_salt_hex: Option<String>,
+    pub init_calldata_hex: Option<String>,
+    pub creator_only_init: bool,
+    #[serde(default)]
+    pub init_refs: Vec<DeployBundleRef>,
+    pub status: String, // "pending" | "deployed" | "initialized"
+    pub tx_hash: Option<String>,
+    pub contract_address: Option<String>,
+    pub init_tx_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployBundleCallMeta {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub target_ref: Option<String>,
+    pub target_address: Option<String>,
+    pub calldata_hex: String,
+    #[serde(default)]
+    pub call_refs: Vec<DeployBundleRef>,
+    #[serde(default)]
+    pub scoped_tag_slots: Vec<DeployBundleScopedTagSlot>,
+    pub attached_value_base_units: Option<String>,
+    pub gas_limit: u64,
+    pub status: String, // "pending" | "completed"
+    pub tx_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployBundleMeta {
+    pub bundle_id: String,
+    pub account_id: String,
+    pub chain_id: u64,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String, // "pending" | "in_progress" | "completed"
+    pub created_at_s: u64,
+    pub expires_at_s: u64,
+    pub steps: Vec<DeployBundleStepMeta>,
+    #[serde(default)]
+    pub calls: Vec<DeployBundleCallMeta>,
+}
+
+#[derive(Deserialize)]
+struct CreateBundleStepReq {
+    id: String,
+    #[serde(alias = "intentId")]
+    intent_id: Option<String>,
+    #[serde(
+        alias = "compiledWasmBase64",
+        alias = "compiledSolidBase64",
+        alias = "compiled_solid_base64",
+        alias = "bytecode_base64"
+    )]
+    compiled_wasm_base64: Option<String>,
+    #[serde(alias = "contractName", alias = "contract_name")]
+    name: Option<String>,
+    symbol: Option<String>,
+    description: Option<String>,
+    #[serde(alias = "gasLimit")]
+    gas_limit: Option<u64>,
+    #[serde(alias = "initGasLimit")]
+    init_gas_limit: Option<u64>,
+    #[serde(alias = "deploySaltHex")]
+    deploy_salt_hex: Option<String>,
+    #[serde(alias = "initCalldataHex", alias = "init_args_hex", alias = "initArgsHex")]
+    init_calldata_hex: Option<String>,
+    #[serde(alias = "creatorOnlyInit")]
+    creator_only_init: Option<bool>,
+    #[serde(default, alias = "initRefs")]
+    init_refs: Vec<DeployBundleRef>,
+}
+
+#[derive(Deserialize)]
+struct CreateBundleCallReq {
+    id: String,
+    label: Option<String>,
+    description: Option<String>,
+    #[serde(alias = "targetRef")]
+    target_ref: Option<String>,
+    #[serde(alias = "targetAddress", alias = "contract_address")]
+    target_address: Option<String>,
+    #[serde(alias = "calldataHex")]
+    calldata_hex: String,
+    #[serde(default, alias = "callRefs")]
+    call_refs: Vec<DeployBundleRef>,
+    #[serde(default, alias = "scopedTagSlots")]
+    scoped_tag_slots: Vec<DeployBundleScopedTagSlot>,
+    #[serde(alias = "attachedValueBaseUnits")]
+    attached_value_base_units: Option<String>,
+    #[serde(alias = "gasLimit")]
+    gas_limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CreateDeployBundleReq {
+    #[serde(alias = "chainId")]
+    chain_id: Option<u64>,
+    name: Option<String>,
+    description: Option<String>,
+    #[serde(alias = "ttlSeconds")]
+    ttl_seconds: Option<u64>,
+    steps: Vec<CreateBundleStepReq>,
+    #[serde(default)]
+    calls: Vec<CreateBundleCallReq>,
+}
+
+#[derive(Deserialize)]
+struct BundleProgressReq {
+    step_id: Option<String>,
+    call_id: Option<String>,
+    tx_hash: Option<String>,
+    contract_address: Option<String>,
+    init_tx_hash: Option<String>,
+}
+
+fn is_valid_bundle_id(id: &str) -> bool {
+    id.starts_with("bun_")
+        && id.len() >= 20
+        && id.len() <= 52
+        && id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_step_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn bundle_json(meta: &DeployBundleMeta, public_origin: &str, expired: bool) -> Value {
+    let net_slug = if meta.chain_id == 4134 {
+        "mainnet"
+    } else {
+        "testnet-maranaia"
+    };
+    let honeypot_base = std::env::var("HONEYPOT_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| HONEYPOT_BASE_URL.to_string());
+    let authorize_url = if public_origin == "https://fortscan.grexie.com" {
+        format!("{honeypot_base}/deploy?bundle={}", meta.bundle_id)
+    } else {
+        format!(
+            "{honeypot_base}/deploy?bundle={}&source={}",
+            meta.bundle_id,
+            crate::oauth::url_encode(public_origin)
+        )
+    };
+    let steps_val: Vec<Value> = meta
+        .steps
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "intent_id": s.intent_id,
+                "name": s.name,
+                "symbol": s.symbol,
+                "description": s.description,
+                "code_hash": s.code_hash,
+                "code_size": s.code_size,
+                "estimated_fee_base_units": s.estimated_fee_base_units,
+                "gas_limit": s.gas_limit,
+                "init_gas_limit": s.init_gas_limit.unwrap_or(5_000_000),
+                "deploy_salt_hex": s.deploy_salt_hex,
+                "init_calldata_hex": s.init_calldata_hex,
+                "creator_only_init": s.creator_only_init,
+                "init_refs": s.init_refs,
+                "status": s.status,
+                "tx_hash": s.tx_hash,
+                "contract_address": s.contract_address,
+                "init_tx_hash": s.init_tx_hash,
+                "tx_url": s.tx_hash.as_ref().map(|h| format!("{public_origin}/{net_slug}/tx/{h}")),
+                "contract_url": s.contract_address.as_ref().map(|a| format!("{public_origin}/{net_slug}/contract/{a}")),
+                "init_tx_url": s.init_tx_hash.as_ref().map(|h| format!("{public_origin}/{net_slug}/tx/{h}")),
+            })
+        })
+        .collect();
+    let calls_val: Vec<Value> = meta
+        .calls
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "label": c.label,
+                "description": c.description,
+                "target_ref": c.target_ref,
+                "target_address": c.target_address,
+                "calldata_hex": c.calldata_hex,
+                "call_refs": c.call_refs,
+                "scoped_tag_slots": c.scoped_tag_slots,
+                "attached_value_base_units": c.attached_value_base_units,
+                "gas_limit": c.gas_limit,
+                "status": c.status,
+                "tx_hash": c.tx_hash,
+                "tx_url": c.tx_hash.as_ref().map(|h| format!("{public_origin}/{net_slug}/tx/{h}")),
+            })
+        })
+        .collect();
+
+    json!({
+        "bundle_id": meta.bundle_id,
+        "status": if expired { "expired" } else { meta.status.as_str() },
+        "chain_id": meta.chain_id,
+        "name": meta.name,
+        "description": meta.description,
+        "created_at_s": meta.created_at_s,
+        "expires_at_s": meta.expires_at_s,
+        "expires_at": format_iso_utc(meta.expires_at_s),
+        "authorize_url": authorize_url,
+        "status_url": format!("{public_origin}/api/v1/deploy-bundles/{}", meta.bundle_id),
+        "steps": steps_val,
+        "calls": calls_val,
+    })
+}
+
+pub fn create_deploy_bundle(
+    raw_body: &[u8],
+    auth: &AuthContext,
+    public_origin: &str,
+) -> (u16, Value) {
+    if !auth.authenticated {
+        return (
+            401,
+            json!({ "error": "Authentication required to create a Honeypot deploy bundle." }),
+        );
+    }
+    let req: CreateDeployBundleReq = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({ "error": format!("invalid deploy bundle JSON: {e}") })),
+    };
+
+    let chain_id = req.chain_id.unwrap_or(4314);
+    if chain_id == 4134 {
+        return (
+            400,
+            json!({ "error": "Fortitude Mainnet (chain_id 4134) is Coming Soon. Use chain_id 4314 (Maranaia Testnet)." }),
+        );
+    }
+    if chain_id != 4314 {
+        return (
+            400,
+            json!({ "error": "unsupported chain_id (only 4314 Maranaia Testnet is live)" }),
+        );
+    }
+    if req.steps.is_empty() || req.steps.len() > MAX_BUNDLE_STEPS {
+        return (
+            400,
+            json!({ "error": format!("bundle `steps` must contain 1..={MAX_BUNDLE_STEPS} steps") }),
+        );
+    }
+    if req.calls.len() > MAX_BUNDLE_CALLS {
+        return (
+            400,
+            json!({ "error": format!("bundle `calls` supports at most {MAX_BUNDLE_CALLS} follow-up calls") }),
+        );
+    }
+    let ttl_secs = match req.ttl_seconds {
+        None => MAX_DEPLOY_INTENT_TTL_SECS, // Default 24 hours for multi-step bundles
+        Some(t) if (300..=MAX_DEPLOY_INTENT_TTL_SECS).contains(&t) => t,
+        Some(t) => {
+            return (
+                400,
+                json!({ "error": format!("ttl_seconds must be between 300 and {MAX_DEPLOY_INTENT_TTL_SECS} (got {t})") }),
+            );
+        }
+    };
+    let now_s = db::now_epoch_s();
+    let expires_at_s = now_s.saturating_add(ttl_secs);
+
+    let mut seen_step_ids: Vec<String> = Vec::with_capacity(req.steps.len());
+    let mut steps_out: Vec<DeployBundleStepMeta> = Vec::with_capacity(req.steps.len());
+
+    for sreq in req.steps {
+        let sid = sreq.id.trim().to_string();
+        if !is_valid_step_id(&sid) {
+            return (
+                400,
+                json!({ "error": format!("invalid step id `{sid}` (1..=48 ASCII alphanumeric, _, -)") }),
+            );
+        }
+        if seen_step_ids.iter().any(|x| x == &sid) {
+            return (
+                400,
+                json!({ "error": format!("duplicate step id `{sid}`") }),
+            );
+        }
+
+        // Resolve step bytecode/intent: either pre-staged `intent_id` OR inline `compiled_wasm_base64`
+        let mut sub_meta: DeployIntentMeta = if let Some(ref existing_id) = sreq.intent_id {
+            let clean_id = existing_id.trim();
+            if !is_valid_intent_id(clean_id) {
+                return (
+                    400,
+                    json!({ "error": format!("step `{sid}` has invalid intent_id `{clean_id}`") }),
+                );
+            }
+            let pk = format!("DEPLOY_INTENT#{clean_id}");
+            let mut m: DeployIntentMeta = match db::get_json(TABLE_AUTH, &pk, None, true) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return (
+                        404,
+                        json!({ "error": format!("step `{sid}` intent_id `{clean_id}` not found") }),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        500,
+                        json!({ "error": format!("step `{sid}` lookup failed: {e}") }),
+                    );
+                }
+            };
+            if m.account_id != auth.account_id {
+                return (
+                    403,
+                    json!({ "error": format!("step `{sid}` intent_id `{clean_id}` belongs to a different account") }),
+                );
+            }
+            if m.chain_id != chain_id {
+                return (
+                    400,
+                    json!({ "error": format!("step `{sid}` intent chain_id ({}) != bundle chain_id ({chain_id})", m.chain_id) }),
+                );
+            }
+            // Extend sub-intent expiry to cover the full bundle TTL
+            if m.expires_at_s < expires_at_s {
+                m.expires_at_s = expires_at_s;
+                let _ = db::put_json(TABLE_AUTH, &pk, None, &m);
+            }
+            m
+        } else if let Some(b64) = sreq.compiled_wasm_base64 {
+            let sub_req = CreateDeployIntentReq {
+                chain_id: Some(chain_id),
+                compiled_wasm_base64: Cow::Owned(b64),
+                name: sreq.name.clone().or_else(|| Some(sid.clone())),
+                symbol: sreq.symbol.clone(),
+                description: sreq.description.clone(),
+                gas_limit: sreq.gas_limit,
+                init_gas_limit: sreq.init_gas_limit,
+                deploy_salt_hex: sreq.deploy_salt_hex.clone(),
+                init_calldata_hex: sreq.init_calldata_hex.clone(),
+                creator_only_init: sreq.creator_only_init,
+                ttl_seconds: Some(ttl_secs),
+            };
+            let (st, val) = create_deploy_intent_parsed(sub_req, None, auth, public_origin);
+            if !(200..300).contains(&st) {
+                return (
+                    st,
+                    json!({ "error": format!("step `{sid}` failed: {}", val["error"].as_str().unwrap_or("invalid deploy intent")) }),
+                );
+            }
+            let iid = val["intent_id"].as_str().unwrap_or_default();
+            match db::get_json::<DeployIntentMeta>(
+                TABLE_AUTH,
+                &format!("DEPLOY_INTENT#{iid}"),
+                None,
+                true,
+            ) {
+                Ok(Some(m)) => m,
+                _ => {
+                    return (
+                        500,
+                        json!({ "error": format!("step `{sid}` failed to reload staged intent") }),
+                    );
+                }
+            }
+        } else {
+            return (
+                400,
+                json!({ "error": format!("step `{sid}` requires either `intent_id` or `compiled_wasm_base64`") }),
+            );
+        };
+
+        // Allow bundle-level override of init_calldata_hex / gas_limit / init_gas_limit / name when referencing pre-staged intent_id
+        if let Some(ref ic) = sreq.init_calldata_hex {
+            let t = ic.trim();
+            if !t.is_empty() {
+                match clean_hex_var(t, 65_536) {
+                    Some(c) if c.starts_with("00000000") => sub_meta.init_calldata_hex = Some(c),
+                    _ => {
+                        return (
+                            400,
+                            json!({ "error": format!("step `{sid}` init_calldata_hex must start with 0x00000000") }),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(g) = sreq.gas_limit {
+            if !(500_000..=50_000_000).contains(&g) {
+                return (400, json!({ "error": format!("step `{sid}` gas_limit out of range") }));
+            }
+            sub_meta.gas_limit = g;
+        }
+        if let Some(ig) = sreq.init_gas_limit {
+            if !(100_000..=10_000_000).contains(&ig) {
+                return (400, json!({ "error": format!("step `{sid}` init_gas_limit out of range") }));
+            }
+            sub_meta.init_gas_limit = Some(ig);
+        }
+        if let Some(ref nm) = sreq.name {
+            if !nm.trim().is_empty() {
+                sub_meta.name = passkey::sanitize_label(Some(nm), &sub_meta.name);
+            }
+        }
+
+        // Validate init_refs against strictly earlier steps and init_calldata_hex bounds
+        if !sreq.init_refs.is_empty() {
+            let Some(ref ic) = sub_meta.init_calldata_hex else {
+                return (
+                    400,
+                    json!({ "error": format!("step `{sid}` defines `init_refs` without `init_calldata_hex`") }),
+                );
+            };
+            let init_len = (ic.len() / 2) as u32;
+            for r in &sreq.init_refs {
+                if !seen_step_ids.iter().any(|prev| prev == &r.step_ref) {
+                    return (
+                        400,
+                        json!({ "error": format!("step `{sid}` init_ref `{}` must reference an earlier step id", r.step_ref) }),
+                    );
+                }
+                if r.byte_offset < 4 || r.byte_offset.saturating_add(32) > init_len {
+                    return (
+                        400,
+                        json!({ "error": format!("step `{sid}` init_ref byte_offset {} out of bounds for init_calldata ({init_len}B)", r.byte_offset) }),
+                    );
+                }
+            }
+        }
+
+        let step_status = if sub_meta.status == "deployed" {
+            if sub_meta.init_calldata_hex.is_some() && sub_meta.init_tx_hash.is_none() {
+                "deployed"
+            } else {
+                "initialized"
+            }
+        } else {
+            "pending"
+        };
+
+        seen_step_ids.push(sid.clone());
+        steps_out.push(DeployBundleStepMeta {
+            id: sid,
+            intent_id: sub_meta.intent_id,
+            name: sub_meta.name,
+            symbol: sub_meta.symbol,
+            description: sub_meta.description,
+            code_hash: sub_meta.code_hash,
+            code_size: sub_meta.code_size,
+            estimated_fee_base_units: sub_meta.estimated_fee_base_units,
+            gas_limit: sub_meta.gas_limit,
+            init_gas_limit: sub_meta.init_gas_limit,
+            deploy_salt_hex: sub_meta.deploy_salt_hex,
+            init_calldata_hex: sub_meta.init_calldata_hex,
+            creator_only_init: sub_meta.creator_only_init,
+            init_refs: sreq.init_refs,
+            status: step_status.to_string(),
+            tx_hash: sub_meta.tx_hash,
+            contract_address: sub_meta.contract_address,
+            init_tx_hash: sub_meta.init_tx_hash,
+        });
+    }
+
+    // Validate optional follow-up calls
+    let mut seen_call_ids: Vec<String> = Vec::with_capacity(req.calls.len());
+    let mut calls_out: Vec<DeployBundleCallMeta> = Vec::with_capacity(req.calls.len());
+    for creq in req.calls {
+        let cid = creq.id.trim().to_string();
+        if !is_valid_step_id(&cid) || seen_call_ids.iter().any(|x| x == &cid) {
+            return (
+                400,
+                json!({ "error": format!("invalid or duplicate call id `{cid}`") }),
+            );
+        }
+        let target_ref = creq
+            .target_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let target_address = creq
+            .target_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        match (&target_ref, &target_address) {
+            (Some(r), None) => {
+                if !seen_step_ids.iter().any(|x| x == r) {
+                    return (
+                        400,
+                        json!({ "error": format!("call `{cid}` target_ref `{r}` does not match any step id") }),
+                    );
+                }
+            }
+            (None, Some(a)) => {
+                if !verify::is_valid_fort_address(a) {
+                    return (
+                        400,
+                        json!({ "error": format!("call `{cid}` has invalid fort1... target_address") }),
+                    );
+                }
+            }
+            _ => {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` must specify exactly one of `target_ref` or `target_address`") }),
+                );
+            }
+        }
+        let Some(clean_cd) = clean_hex_var(&creq.calldata_hex, 32_768) else {
+            return (
+                400,
+                json!({ "error": format!("call `{cid}` has invalid calldata_hex") }),
+            );
+        };
+        let cd_len = (clean_cd.len() / 2) as u32;
+        if cd_len < 4 {
+            return (
+                400,
+                json!({ "error": format!("call `{cid}` calldata_hex must be >= 4 bytes") }),
+            );
+        }
+        for r in &creq.call_refs {
+            if !seen_step_ids.iter().any(|x| x == &r.step_ref) {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` call_ref `{}` does not match any step id", r.step_ref) }),
+                );
+            }
+            if r.byte_offset < 4 || r.byte_offset.saturating_add(32) > cd_len {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` call_ref byte_offset {} out of bounds", r.byte_offset) }),
+                );
+            }
+        }
+        for slot in &creq.scoped_tag_slots {
+            if slot.byte_offset < 4 || slot.byte_offset.saturating_add(32) > cd_len {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` scoped_tag_slot byte_offset {} out of bounds", slot.byte_offset) }),
+                );
+            }
+            match (&slot.step_ref, &slot.contract_address) {
+                (Some(r), None) => {
+                    if !seen_step_ids.iter().any(|x| x == r) {
+                        return (
+                            400,
+                            json!({ "error": format!("call `{cid}` scoped_tag_slot ref `{r}` not found") }),
+                        );
+                    }
+                }
+                (None, Some(a)) => {
+                    if !verify::is_valid_fort_address(&a.trim().to_ascii_lowercase()) {
+                        return (
+                            400,
+                            json!({ "error": format!("call `{cid}` scoped_tag_slot invalid fort1... contract_address") }),
+                        );
+                    }
+                }
+                _ => {
+                    return (
+                        400,
+                        json!({ "error": format!("call `{cid}` scoped_tag_slot requires `ref` or `contract_address`") }),
+                    );
+                }
+            }
+        }
+        let gas_limit = match creq.gas_limit {
+            None => 5_000_000,
+            Some(g) if (100_000..=10_000_000).contains(&g) => g,
+            Some(g) => {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` gas_limit must be 100000..=10000000 (got {g})") }),
+                );
+            }
+        };
+        let attached = match creq.attached_value_base_units.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(s) if s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().is_ok() => {
+                Some(s.to_string())
+            }
+            Some(_) => {
+                return (
+                    400,
+                    json!({ "error": format!("call `{cid}` attached_value_base_units must be a u128 decimal integer string") }),
+                );
+            }
+        };
+        seen_call_ids.push(cid.clone());
+        calls_out.push(DeployBundleCallMeta {
+            id: cid.clone(),
+            label: passkey::sanitize_label(creq.label.as_deref(), &cid),
+            description: creq
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect()),
+            target_ref,
+            target_address,
+            calldata_hex: clean_cd,
+            call_refs: creq.call_refs,
+            scoped_tag_slots: creq.scoped_tag_slots,
+            attached_value_base_units: attached,
+            gas_limit,
+            status: "pending".to_string(),
+            tx_hash: None,
+        });
+    }
+
+    let bundle_id = format!("bun_{}", db::random_hex(12));
+    let meta = DeployBundleMeta {
+        bundle_id: bundle_id.clone(),
+        account_id: auth.account_id.clone(),
+        chain_id,
+        name: passkey::sanitize_label(req.name.as_deref(), "Fortitude Deploy Bundle"),
+        description: req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect()),
+        status: "pending".to_string(),
+        created_at_s: now_s,
+        expires_at_s,
+        steps: steps_out,
+        calls: calls_out,
+    };
+
+    if let Err(e) = db::put_json(
+        TABLE_AUTH,
+        &format!("DEPLOY_BUNDLE#{bundle_id}"),
+        None,
+        &meta,
+    ) {
+        return (
+            500,
+            json!({ "error": format!("failed to persist deploy bundle: {e}") }),
+        );
+    }
+
+    (201, bundle_json(&meta, public_origin, false))
+}
+
+pub fn get_deploy_bundle(bundle_id: &str, public_origin: &str) -> (u16, Value) {
+    if !is_valid_bundle_id(bundle_id) {
+        return (400, json!({ "error": "invalid deploy bundle ID (expected bun_...)" }));
+    }
+    let meta: DeployBundleMeta = match db::get_json(
+        TABLE_AUTH,
+        &format!("DEPLOY_BUNDLE#{bundle_id}"),
+        None,
+        true,
+    ) {
+        Ok(Some(m)) => m,
+        Ok(None) => return (404, json!({ "error": "deploy bundle not found" })),
+        Err(e) => return (500, json!({ "error": format!("deploy bundle lookup failed: {e}") })),
+    };
+    let expired = meta.status != "completed" && db::now_epoch_s() > meta.expires_at_s;
+    if expired {
+        (410, bundle_json(&meta, public_origin, true))
+    } else {
+        (200, bundle_json(&meta, public_origin, false))
+    }
+}
+
+pub fn record_deploy_bundle_progress(
+    bundle_id: &str,
+    raw_body: &[u8],
+    public_origin: &str,
+) -> (u16, Value) {
+    if !is_valid_bundle_id(bundle_id) {
+        return (400, json!({ "error": "invalid deploy bundle ID" }));
+    }
+    let req: BundleProgressReq = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({ "error": format!("invalid progress payload: {e}") })),
+    };
+    let pk = format!("DEPLOY_BUNDLE#{bundle_id}");
+    let mut meta: DeployBundleMeta = match db::get_json(TABLE_AUTH, &pk, None, true) {
+        Ok(Some(m)) => m,
+        Ok(None) => return (404, json!({ "error": "deploy bundle not found" })),
+        Err(e) => return (500, json!({ "error": format!("deploy bundle lookup failed: {e}") })),
+    };
+    if meta.status != "completed" && db::now_epoch_s() > meta.expires_at_s {
+        return (410, json!({ "error": "deploy bundle expired" }));
+    }
+
+    if let Some(ref sid) = req.step_id {
+        let Some(step) = meta.steps.iter_mut().find(|s| s.id == *sid) else {
+            return (404, json!({ "error": format!("bundle step `{sid}` not found") }));
+        };
+        if let Some(ref raw_tx) = req.tx_hash {
+            let Some(clean_tx) = clean_hex_exact(raw_tx, 32) else {
+                return (400, json!({ "error": "tx_hash must be 64-character hex" }));
+            };
+            step.tx_hash = Some(clean_tx);
+        }
+        if let Some(ref raw_addr) = req.contract_address {
+            let addr = raw_addr.trim().to_ascii_lowercase();
+            if !verify::is_valid_fort_address(&addr) {
+                return (400, json!({ "error": "contract_address must be valid fort1..." }));
+            }
+            step.contract_address = Some(addr);
+        }
+        if let Some(ref raw_init) = req.init_tx_hash {
+            let Some(clean_init) = clean_hex_exact(raw_init, 32) else {
+                return (400, json!({ "error": "init_tx_hash must be 64-character hex" }));
+            };
+            step.init_tx_hash = Some(clean_init);
+        }
+        if step.contract_address.is_some() && step.tx_hash.is_some() {
+            if step.init_calldata_hex.is_some() && step.init_tx_hash.is_none() {
+                step.status = "deployed".to_string();
+            } else {
+                step.status = "initialized".to_string();
+            }
+            // Mirror progress to underlying DEPLOY_INTENT so single-intent queries stay consistent
+            if let (Some(txh), Some(ca)) = (&step.tx_hash, &step.contract_address) {
+                let comp = json!({
+                    "tx_hash": txh,
+                    "contract_address": ca,
+                    "init_tx_hash": step.init_tx_hash,
+                });
+                let _ = complete_deploy_intent(
+                    &step.intent_id,
+                    &serde_json::to_vec(&comp).unwrap_or_default(),
+                    public_origin,
+                );
+            }
+        }
+    } else if let Some(ref cid) = req.call_id {
+        let Some(call) = meta.calls.iter_mut().find(|c| c.id == *cid) else {
+            return (404, json!({ "error": format!("bundle call `{cid}` not found") }));
+        };
+        let Some(raw_tx) = req.tx_hash.as_deref() else {
+            return (400, json!({ "error": "call progress requires tx_hash" }));
+        };
+        let Some(clean_tx) = clean_hex_exact(raw_tx, 32) else {
+            return (400, json!({ "error": "tx_hash must be 64-character hex" }));
+        };
+        call.tx_hash = Some(clean_tx);
+        call.status = "completed".to_string();
+    } else {
+        return (400, json!({ "error": "provide either `step_id` or `call_id`" }));
+    }
+
+    let all_steps_done = meta.steps.iter().all(|s| s.status == "initialized");
+    let all_calls_done = meta.calls.iter().all(|c| c.status == "completed");
+    let any_started = meta.steps.iter().any(|s| s.status != "pending")
+        || meta.calls.iter().any(|c| c.status != "pending");
+    meta.status = if all_steps_done && all_calls_done {
+        "completed".to_string()
+    } else if any_started {
+        "in_progress".to_string()
+    } else {
+        "pending".to_string()
+    };
+
+    if let Err(e) = db::put_json(TABLE_AUTH, &pk, None, &meta) {
+        return (500, json!({ "error": format!("failed to update deploy bundle: {e}") }));
+    }
+    (200, bundle_json(&meta, public_origin, false))
 }

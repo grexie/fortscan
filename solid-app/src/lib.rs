@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Fortscan (`fortscan.grexie.com`) — Solid Hosted WASI Preview 2 HTTP Server.
 //!
 //! Single portable multi-VFS `.solid` Base App providing:
@@ -214,6 +215,67 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
         if path.starts_with("/api/v1/dev/") {
             handle_dev_passkey_api(&method, path, &request, &rp_id, response_out);
             return;
+        }
+
+        // Public Honeypot Deploy-Bundle Read & Step-Progress Callback (CORS-enabled for honeypot.grexie.com)
+        if let Some(rest) = path.strip_prefix("/api/v1/deploy-bundles/") {
+            if matches!(method, Method::Get) && !rest.contains('/') {
+                let (st, res) = deploy_intent::get_deploy_bundle(rest, &public_origin);
+                send_json_with_headers(
+                    response_out,
+                    st,
+                    "no-store",
+                    &res,
+                    false,
+                    &[("access-control-allow-origin", "*")],
+                );
+                return;
+            }
+            if let Some(bundle_id) = rest
+                .strip_suffix("/progress")
+                .or_else(|| rest.strip_suffix("/step"))
+            {
+                if matches!(method, Method::Post) && !bundle_id.contains('/') {
+                    let ip = auth::extract_client_ip(&request);
+                    let rl = auth::check_auth_ip_rate_limit(&ip);
+                    if !rl.allowed {
+                        send_json_with_headers(
+                            response_out,
+                            429,
+                            "no-store",
+                            &json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
+                            false,
+                            &[("access-control-allow-origin", "*")],
+                        );
+                        return;
+                    }
+                    let body = match read_incoming_body(&request, 64 * 1024) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            send_json_with_headers(
+                                response_out,
+                                413,
+                                "no-store",
+                                &json!({ "error": e }),
+                                false,
+                                &[("access-control-allow-origin", "*")],
+                            );
+                            return;
+                        }
+                    };
+                    let (st, res) =
+                        deploy_intent::record_deploy_bundle_progress(bundle_id, &body, &public_origin);
+                    send_json_with_headers(
+                        response_out,
+                        st,
+                        "no-store",
+                        &res,
+                        false,
+                        &[("access-control-allow-origin", "*")],
+                    );
+                    return;
+                }
+            }
         }
 
         // Public Honeypot Deploy-Intent Read & Completion Callback (CORS-enabled for honeypot.grexie.com)
@@ -1417,6 +1479,19 @@ fn handle_api_v1(
         return;
     }
 
+    if matches!(method, Method::Post) && path == "/api/v1/deploy-bundles" {
+        let body = match read_incoming_body(request, 2 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                send_json(out, 413, "no-store", &json!({ "error": e }), false);
+                return;
+            }
+        };
+        let (st, res) = deploy_intent::create_deploy_bundle(&body, auth, public_origin);
+        send_json(out, st, "no-store", &res, false);
+        return;
+    }
+
     if !matches!(method, Method::Get) {
         send_json(out, 405, "no-store", &json!({ "error": "method not allowed" }), false);
         return;
@@ -1474,6 +1549,54 @@ fn handle_api_v1(
                 "public, max-age=2, stale-while-revalidate=5",
                 &body,
                 false,
+            ),
+            Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
+        }
+        return;
+    }
+
+    if let Some(addr) = path
+        .strip_prefix("/api/v1/contracts/")
+        .and_then(|r| r.strip_suffix("/logs"))
+    {
+        let clean_addr = addr.trim().to_ascii_lowercase();
+        if !verify::is_valid_fort_address(&clean_addr) {
+            send_json(out, 400, "no-store", &json!({ "error": "invalid fort1... contract address" }), false);
+            return;
+        }
+        let from_block: u64 = parse_query_param(query, "from_block")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let to_block: u64 = parse_query_param(query, "to_block")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(from_block.saturating_add(999));
+        let log_limit: u64 = parse_query_param(query, "limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500)
+            .clamp(1, 500);
+        if to_block < from_block || to_block.saturating_sub(from_block) >= 1000 {
+            send_json(
+                out,
+                400,
+                "no-store",
+                &json!({ "error": "to_block must be >= from_block and within a 1,000-block window" }),
+                false,
+            );
+            return;
+        }
+        let rpc_path = format!(
+            "/logs?address={clean_addr}&from_block={from_block}&to_block={to_block}&limit={log_limit}"
+        );
+        match rpc_fetch_bytes(chain_id, &rpc_path) {
+            Ok(bytes) => send_bytes_with_headers(
+                out,
+                200,
+                "application/json; charset=utf-8",
+                "public, max-age=2, stale-while-revalidate=5",
+                &bytes,
+                false,
+                None,
+                &[("access-control-allow-origin", "*")],
             ),
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
         }
