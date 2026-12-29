@@ -261,21 +261,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ]);
 
       if (txsRes.status === "fulfilled" && Array.isArray(txsRes.value.items)) {
-        const mapped: RecentTxSummary[] = txsRes.value.items.map((it) => ({
-          tx_hash: normalizeHex(it.tx_hash, false),
-          block_height: it.block_height,
-          timestamp_ms: it.timestamp_ms,
-          kindLabel: it.kind_label,
-          targetContract: it.target_contract,
-          selectorHex: it.selector_hex,
-          nullifierCount: it.nullifier_count,
-          outputCount: it.output_count,
-          fee: it.fee,
-          success: it.success,
-          finalized: it.finalized,
-          encryptedNotes: [],
-        }));
-        setLatestTxs((prev) => mergeRecentTxs(mapped, prev));
+        const applyIndexed = (items: typeof txsRes.value.items) => {
+          const mapped: RecentTxSummary[] = items.map((it) => ({
+            tx_hash: normalizeHex(it.tx_hash, false),
+            block_height: it.block_height,
+            timestamp_ms: it.timestamp_ms,
+            kindLabel: it.kind_label,
+            targetContract: it.target_contract,
+            selectorHex: it.selector_hex,
+            nullifierCount: it.nullifier_count,
+            outputCount: it.output_count,
+            fee: it.fee,
+            success: it.success,
+            finalized: it.finalized,
+            encryptedNotes: [],
+          }));
+          setLatestTxs((prev) => mergeRecentTxs(mapped, prev));
+        };
+        applyIndexed(txsRes.value.items);
+        // Progressively backfill older blocks if the recent stretch was mostly empty
+        if (!txsRes.value.complete && txsRes.value.items.length < 25) {
+          void (async () => {
+            let cur = txsRes.value;
+            for (let step = 0; step < 6 && !cur.complete && cur.items.length < 25; step++) {
+              try {
+                cur = await fortscanApi.getRecentTxs(chainId, 100);
+                if (Array.isArray(cur.items) && cur.items.length > 0) {
+                  applyIndexed(cur.items);
+                }
+              } catch {
+                break;
+              }
+            }
+          })();
+        }
       }
 
       if (stRes.status === "fulfilled") {

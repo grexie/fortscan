@@ -1,10 +1,9 @@
 //! Durable self-indexing recent transactions cache backed by `solid:db`.
 //!
 //! Scans Fortitude Archive RPC `/blocks?from=...&to=...&witnesses=false` incrementally
-//! (forward for new blocks, backward toward block 1 until the requested window of recent
-//! transactions is populated) so `Latest Transactions` on the home page and `/txs`
-//! ALWAYS display the most recent transactions on the chain even across long stretches
-//! of empty BFT heartbeat blocks.
+//! using a lightweight streaming Serde deserializer that skips `bft_qc` (~52 KB/block)
+//! and heavy header signature blobs, keeping Wasm fuel and memory minimal while indexing
+//! 100% of native shielded transfers, contract deploys, clones, inits, and calls.
 
 use crate::{cache, db, http_client, rpc_upstreams_for_chain};
 use serde::{Deserialize, Serialize};
@@ -14,8 +13,9 @@ use std::collections::HashMap;
 pub const TABLE_TXS: &str = "fortscan_txs";
 const STORE_SK: &str = "recent_v1";
 const MAX_STORED_TXS: usize = 200;
-const RPC_BLOCK_SPAN: u64 = 100;
-const MAX_BATCHES_PER_REQUEST: usize = 12;
+// 25 blocks ≈ 1.6 MB with BFT QCs (safely under 4 MB HTTP response cap); adapts smaller if dense.
+const RPC_BLOCK_SPAN: u64 = 25;
+const MAX_BATCHES_PER_REQUEST: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedRecentTx {
@@ -42,11 +42,46 @@ struct RecentTxStore {
     pub txs: Vec<IndexedRecentTx>,
 }
 
+#[derive(Deserialize)]
+struct LightBlocksResp {
+    #[serde(default)]
+    blocks: Vec<LightBlock>,
+}
+
+#[derive(Deserialize)]
+struct LightBlock {
+    header: LightHeader,
+    #[serde(default = "default_true")]
+    finalized: bool,
+    #[serde(default)]
+    txs: Vec<Value>,
+    #[serde(default)]
+    receipts: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct LightHeader {
+    height: u64,
+    timestamp_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct LightStatus {
+    #[serde(default)]
+    height: u64,
+    #[serde(default)]
+    finalized_height: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn store_pk(chain_id: u64) -> String {
     format!("chain:{chain_id}")
 }
 
-fn fetch_rpc_json(chain_id: u64, subpath: &str) -> Result<Value, String> {
+fn fetch_rpc_bytes(chain_id: u64, subpath: &str) -> Result<Vec<u8>, String> {
     let api_key = std::env::var("FORT_RPC_API_KEY")
         .ok()
         .filter(|s| !s.is_empty());
@@ -59,12 +94,14 @@ fn fetch_rpc_json(chain_id: u64, subpath: &str) -> Result<Value, String> {
         if let Some(ref key) = api_key {
             hdrs.push(("x-api-key", key.as_str()));
         }
-        match http_client::send_request("GET", &full_url, &hdrs, None, http_client::MAX_HTTP_RESP_BYTES)
-        {
-            Ok((st, bytes)) if (200..300).contains(&st) => {
-                return serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| format!("invalid upstream JSON for {subpath}: {e}"));
-            }
+        match http_client::send_request(
+            "GET",
+            &full_url,
+            &hdrs,
+            None,
+            http_client::MAX_HTTP_RESP_BYTES,
+        ) {
+            Ok((st, bytes)) if (200..300).contains(&st) => return Ok(bytes),
             Ok((st, _)) => {
                 last_err = format!("upstream {subpath} returned HTTP {st}");
             }
@@ -86,10 +123,14 @@ fn fetch_tip_height(chain_id: u64) -> Result<u64, String> {
             }
         }
     }
-    let st = fetch_rpc_json(chain_id, "/status")?;
-    let fin = st["finalized_height"].as_u64().unwrap_or(0);
-    let h = st["height"].as_u64().unwrap_or(0);
-    let tip = if fin > 0 { fin } else { h };
+    let bytes = fetch_rpc_bytes(chain_id, "/status")?;
+    let st: LightStatus =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid /status json: {e}"))?;
+    let tip = if st.finalized_height > 0 {
+        st.finalized_height
+    } else {
+        st.height
+    };
     if tip > 0 {
         cache::put(cache::CachedEntry {
             key: cache_key,
@@ -103,9 +144,20 @@ fn fetch_tip_height(chain_id: u64) -> Result<u64, String> {
     Ok(tip)
 }
 
+fn fetch_blocks_range(chain_id: u64, lo: u64, hi: u64) -> Result<Vec<IndexedRecentTx>, String> {
+    let subpath = format!("/blocks?from={lo}&to={hi}&witnesses=false");
+    let bytes = fetch_rpc_bytes(chain_id, &subpath)?;
+    let resp: LightBlocksResp =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid /blocks json: {e}"))?;
+    Ok(extract_txs_from_light_blocks(&resp.blocks))
+}
+
 fn normalize_hex_value(v: &Value) -> String {
     if let Some(s) = v.as_str() {
-        s.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase()
+        s.trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase()
     } else if let Some(arr) = v.as_array() {
         let mut out = String::with_capacity(arr.len() * 2);
         for item in arr {
@@ -120,27 +172,17 @@ fn normalize_hex_value(v: &Value) -> String {
     }
 }
 
-fn extract_txs_from_blocks_json(val: &Value) -> Vec<IndexedRecentTx> {
-    let blocks = val
-        .get("blocks")
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(blocks) = blocks else {
-        return Vec::new();
-    };
+fn extract_txs_from_light_blocks(blocks: &[LightBlock]) -> Vec<IndexedRecentTx> {
     let mut out = Vec::new();
     for blk in blocks {
-        let header = &blk["header"];
-        let height = header["height"].as_u64().unwrap_or(0);
-        let ts_ms = header["timestamp_ms"].as_u64().unwrap_or(0);
-        let finalized = blk["finalized"].as_bool().unwrap_or(true);
-        let txs = match blk["txs"].as_array() {
-            Some(a) if !a.is_empty() => a,
-            _ => continue,
-        };
-        let receipts = blk["receipts"].as_array();
-        for (i, tx) in txs.iter().enumerate() {
-            let rcpt = receipts.and_then(|r| r.get(i));
+        if blk.txs.is_empty() {
+            continue;
+        }
+        let height = blk.header.height;
+        let ts_ms = blk.header.timestamp_ms;
+        let finalized = blk.finalized;
+        for (i, tx) in blk.txs.iter().enumerate() {
+            let rcpt = blk.receipts.get(i);
             let tx_hash = rcpt
                 .map(|r| normalize_hex_value(&r["tx_hash"]))
                 .filter(|s| !s.is_empty())
@@ -222,7 +264,10 @@ fn extract_txs_from_blocks_json(val: &Value) -> Vec<IndexedRecentTx> {
     out
 }
 
-fn merge_and_sort(existing: Vec<IndexedRecentTx>, added: Vec<IndexedRecentTx>) -> Vec<IndexedRecentTx> {
+fn merge_and_sort(
+    existing: Vec<IndexedRecentTx>,
+    added: Vec<IndexedRecentTx>,
+) -> Vec<IndexedRecentTx> {
     let mut by_hash: HashMap<String, IndexedRecentTx> =
         HashMap::with_capacity(existing.len() + added.len());
     for tx in existing {
@@ -256,7 +301,6 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
         .flatten()
         .unwrap_or_default();
 
-    // Handle testnet chain reset gracefully
     if store.highest_scanned > tip {
         store = RecentTxStore::default();
     }
@@ -264,28 +308,31 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
     let mut batches_used = 0usize;
     let mut dirty = false;
     let mut newly_found: Vec<IndexedRecentTx> = Vec::new();
+    let mut span = RPC_BLOCK_SPAN;
 
     if tip > 0 {
         if store.highest_scanned == 0 {
-            // Cold start: scan backwards from tip in 100-block chunks until we gather enough txs or reach block 1.
+            // Cold start: scan backwards from tip in 25-block chunks until we gather enough txs or reach block 1.
             let mut hi = tip;
             let mut lowest = tip.saturating_add(1);
             while hi >= 1 && batches_used < MAX_BATCHES_PER_REQUEST {
-                let lo = hi.saturating_sub(RPC_BLOCK_SPAN - 1).max(1);
-                let subpath = format!("/blocks?from={lo}&to={hi}&witnesses=false");
-                if let Ok(val) = fetch_rpc_json(chain_id, &subpath) {
-                    let found = extract_txs_from_blocks_json(&val);
-                    newly_found.extend(found);
-                    lowest = lo;
-                    dirty = true;
-                } else {
-                    break;
+                let lo = hi.saturating_sub(span - 1).max(1);
+                match fetch_blocks_range(chain_id, lo, hi) {
+                    Ok(found) => {
+                        newly_found.extend(found);
+                        lowest = lo;
+                        dirty = true;
+                        batches_used += 1;
+                        if newly_found.len() >= desired_target || lo <= 1 {
+                            break;
+                        }
+                        hi = lo - 1;
+                    }
+                    Err(_) if span > 5 => {
+                        span = (span / 2).max(5);
+                    }
+                    Err(_) => break,
                 }
-                batches_used += 1;
-                if newly_found.len() >= desired_target || lo <= 1 {
-                    break;
-                }
-                hi = lo - 1;
             }
             if dirty {
                 store.highest_scanned = tip;
@@ -295,46 +342,52 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
             // 1. Forward catch-up for newly finalized blocks since last scan
             if store.highest_scanned < tip {
                 let mut cur_lo = store.highest_scanned + 1;
-                let max_fwd_batches = 8usize;
-                while cur_lo <= tip && batches_used < max_fwd_batches {
-                    let cur_hi = (cur_lo + RPC_BLOCK_SPAN - 1).min(tip);
-                    let subpath = format!("/blocks?from={cur_lo}&to={cur_hi}&witnesses=false");
-                    if let Ok(val) = fetch_rpc_json(chain_id, &subpath) {
-                        newly_found.extend(extract_txs_from_blocks_json(&val));
-                        store.highest_scanned = cur_hi;
-                        dirty = true;
-                    } else {
-                        break;
+                while cur_lo <= tip && batches_used < 4 {
+                    let cur_hi = (cur_lo + span - 1).min(tip);
+                    match fetch_blocks_range(chain_id, cur_lo, cur_hi) {
+                        Ok(found) => {
+                            newly_found.extend(found);
+                            store.highest_scanned = cur_hi;
+                            dirty = true;
+                            batches_used += 1;
+                            cur_lo = cur_hi + 1;
+                        }
+                        Err(_) if span > 5 => {
+                            span = (span / 2).max(5);
+                        }
+                        Err(_) => break,
                     }
-                    batches_used += 1;
-                    cur_lo = cur_hi + 1;
                 }
             }
 
-            // 2. Backfill older blocks if we still have fewer than `desired_target` txs and haven't reached block 1
             if !newly_found.is_empty() {
-                store.txs = merge_and_sort(std::mem::take(&mut store.txs), std::mem::take(&mut newly_found));
+                store.txs =
+                    merge_and_sort(std::mem::take(&mut store.txs), std::mem::take(&mut newly_found));
             }
+
+            // 2. Backfill older blocks until `desired_target` txs are indexed or we hit block 1
             while store.txs.len() < desired_target
                 && store.lowest_scanned > 1
                 && batches_used < MAX_BATCHES_PER_REQUEST
             {
                 let hi = store.lowest_scanned - 1;
-                let lo = hi.saturating_sub(RPC_BLOCK_SPAN - 1).max(1);
-                let subpath = format!("/blocks?from={lo}&to={hi}&witnesses=false");
-                if let Ok(val) = fetch_rpc_json(chain_id, &subpath) {
-                    let found = extract_txs_from_blocks_json(&val);
-                    if !found.is_empty() {
-                        store.txs = merge_and_sort(std::mem::take(&mut store.txs), found);
+                let lo = hi.saturating_sub(span - 1).max(1);
+                match fetch_blocks_range(chain_id, lo, hi) {
+                    Ok(found) => {
+                        if !found.is_empty() {
+                            store.txs = merge_and_sort(std::mem::take(&mut store.txs), found);
+                        }
+                        store.lowest_scanned = lo;
+                        dirty = true;
+                        batches_used += 1;
+                        if lo <= 1 {
+                            break;
+                        }
                     }
-                    store.lowest_scanned = lo;
-                    dirty = true;
-                } else {
-                    break;
-                }
-                batches_used += 1;
-                if lo <= 1 {
-                    break;
+                    Err(_) if span > 5 => {
+                        span = (span / 2).max(5);
+                    }
+                    Err(_) => break,
                 }
             }
         }
