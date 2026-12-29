@@ -13,9 +13,10 @@ import type {
   VerifiedSourceBundle,
 } from "../api/types";
 import { useApp } from "../context/AppContext";
-import { HashText } from "../components/CopyButton";
+import { CopyButton, HashText } from "../components/CopyButton";
 import { RelativeTime } from "../components/RelativeTime";
 import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
+import { CodeHighlighter } from "../components/contract/CodeHighlighter";
 import { ContractStorageTab } from "../components/contract/ContractStorageTab";
 import { ContractReadTab, ContractWriteTab } from "../components/contract/ContractReadWriteTabs";
 import {
@@ -804,33 +805,63 @@ export const ContractDetailPage: React.FC = () => {
             )}
           </div>
 
-          {sourceBundle?.files && Object.keys(sourceBundle.files).length > 0 && (
-            <div className="fs-card overflow-hidden">
-              <div className="flex flex-wrap items-center gap-1 border-b border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 dark:border-[#23272F] dark:bg-[#171A21]">
-                {Object.keys(sourceBundle.files).map((fname) => {
-                  const activeFile =
-                    (selectedSourceFile || Object.keys(sourceBundle.files!)[0]) === fname;
-                  return (
-                    <button
-                      key={fname}
-                      type="button"
-                      onClick={() => setSelectedSourceFile(fname)}
-                      className={`rounded px-2.5 py-1 font-mono text-[11.5px] font-medium ${
-                        activeFile
-                          ? "bg-[#111113] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
-                          : "text-[#4B5563] hover:bg-[#E5E5E0]/60 dark:text-[#9CA3AF] dark:hover:bg-[#232833]"
-                      }`}
-                    >
-                      {fname}
-                    </button>
-                  );
-                })}
+          {sourceBundle?.files && Object.keys(sourceBundle.files).length > 0 && (() => {
+            const fileNames = Object.keys(sourceBundle.files);
+            const activeFileName =
+              selectedSourceFile && sourceBundle.files[selectedSourceFile] !== undefined
+                ? selectedSourceFile
+                : fileNames[0];
+            const activeCode = sourceBundle.files[activeFileName] ?? "";
+            const ext = activeFileName.toLowerCase().split(".").pop() ?? "";
+            const langLabel =
+              ext === "for"
+                ? "Forlica"
+                : ext === "sol"
+                  ? "Solidity"
+                  : ext === "rs"
+                    ? "Rust"
+                    : ext === "json"
+                      ? "JSON"
+                      : null;
+            return (
+              <div className="fs-card overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E5E0] bg-[#F7F7F5] px-3 py-2 dark:border-[#23272F] dark:bg-[#171A21]">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {fileNames.map((fname) => {
+                      const activeFile = activeFileName === fname;
+                      return (
+                        <button
+                          key={fname}
+                          type="button"
+                          onClick={() => setSelectedSourceFile(fname)}
+                          className={`rounded px-2.5 py-1 font-mono text-[11.5px] font-medium ${
+                            activeFile
+                              ? "bg-[#111113] text-white dark:bg-[#EAECEF] dark:text-[#0C0D10]"
+                              : "text-[#4B5563] hover:bg-[#E5E5E0]/60 dark:text-[#9CA3AF] dark:hover:bg-[#232833]"
+                          }`}
+                        >
+                          {fname}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {langLabel && (
+                      <span className="rounded border border-[#E5E5E0] bg-white px-2 py-0.5 font-mono text-[10.5px] text-[#6B7280] dark:border-[#2A303C] dark:bg-[#12151B] dark:text-[#9CA3AF]">
+                        {langLabel}
+                      </span>
+                    )}
+                    <CopyButton
+                      value={activeCode}
+                      label="Copy"
+                      className="rounded border border-[#E5E5E0] bg-white px-2 py-1 text-[#4B5563] hover:text-[#111113] dark:border-[#2A303C] dark:bg-[#12151B] dark:text-[#9CA3AF] dark:hover:text-white"
+                    />
+                  </div>
+                </div>
+                <CodeHighlighter code={activeCode} filename={activeFileName} />
               </div>
-              <pre className="max-h-[540px] overflow-auto bg-[#0F1117] p-4 font-mono text-[12px] leading-relaxed text-[#E6EDF3]">
-                {sourceBundle.files[selectedSourceFile || Object.keys(sourceBundle.files)[0]]}
-              </pre>
-            </div>
-          )}
+            );
+          })()}
 
           {codeInfo?.bytecode_hex && (
             <div className="fs-card overflow-hidden">
