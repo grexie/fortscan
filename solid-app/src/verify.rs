@@ -9,36 +9,13 @@
 
 use crate::auth::{self, AuthContext};
 use crate::{deploy_intent, dynamodb, http_client, rpc_fetch_bytes, s3, vfs};
-use base64::Engine;
-use serde::de::{self, IgnoredAny, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt;
 use wasi::clocks::wall_clock;
-
-/// Zero-allocation string validator: ensures a JSON value is a UTF-8 string and
-/// returns its byte length without copying or allocating the source text.
-struct StringByteLen(usize);
-
-impl<'de> Deserialize<'de> for StringByteLen {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct LenVisitor;
-        impl<'de> Visitor<'de> for LenVisitor {
-            type Value = StringByteLen;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a UTF-8 source string")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(StringByteLen(v.len()))
-            }
-        }
-        deserializer.deserialize_str(LenVisitor)
-    }
-}
 
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
@@ -58,9 +35,7 @@ fn now_iso_utc() -> String {
 }
 
 fn sha3_256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha3_256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
+    deploy_intent::fast_sha3_256_hex(bytes)
 }
 
 fn clean_hex_hash(s: &str) -> Option<String> {
@@ -295,7 +270,7 @@ fn invert_height_key(height: u64, addr: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct VerifyRequest<'a> {
+pub(crate) struct VerifyRequest<'a> {
     #[serde(alias = "chainId")]
     chain_id: Option<u64>,
     #[serde(alias = "contractAddress", alias = "contract_address")]
@@ -308,6 +283,8 @@ struct VerifyRequest<'a> {
     storage_target: Option<String>,
     #[serde(alias = "entryFile")]
     entry_file: Option<String>,
+    #[serde(alias = "deployIntentId", alias = "intent_id", alias = "intentId")]
+    deploy_intent_id: Option<String>,
     #[serde(
         borrow,
         alias = "compiledWasmBase64",
@@ -341,35 +318,424 @@ struct VerifyRequest<'a> {
     l2_circuits: Option<&'a RawValue>,
 }
 
-#[derive(Serialize)]
-struct VerifiedBundleOut<'a> {
-    address: &'a str,
-    chain_id: u64,
-    verified: bool,
-    code_hash: &'a str,
-    code_sha256: &'a str,
-    code_size: u64,
-    forc_version: &'a str,
-    storage_target: &'a str,
-    entry_file: &'a str,
-    verified_at: &'a str,
-    verified_by: &'a str,
-    onchain_matched: bool,
-    vfs_path: &'a str,
-    files: &'a RawValue,
-    abi: &'a RawValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    init_args_hex: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    l2_circuits: Option<&'a RawValue>,
+/// Verifies that every 32-byte `verifier_id` in `targets` appears verbatim inside `haystack`
+/// in a SINGLE linear scan using a 256-entry first-byte bitmask (up to 32 circuits).
+fn verify_all_needles_present(
+    haystack: &[u8],
+    targets: &[(usize, String, String, [u8; 32])],
+) -> Result<(), (u16, String)> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    if haystack.len() < 32 {
+        let (idx, ref fn_t, ref vid, _) = targets[0];
+        return Err((
+            400,
+            format!(
+                "l2_circuits[{idx}] (`{fn_t}`) verifier_id_hex 0x{vid} was not found pinned in the compiled WASM bytecode."
+            ),
+        ));
+    }
+    let mut b0_mask = [0u32; 256];
+    let mut remaining_mask = 0u32;
+    for (bit, (_, _, _, needle)) in targets.iter().enumerate() {
+        let m = 1u32 << bit;
+        b0_mask[needle[0] as usize] |= m;
+        remaining_mask |= m;
+    }
+    let limit = haystack.len() - 31;
+    let mut i = 0usize;
+    while i < limit && remaining_mask != 0 {
+        let mut hits = b0_mask[haystack[i] as usize] & remaining_mask;
+        if hits != 0 {
+            let b1 = haystack[i + 1];
+            while hits != 0 {
+                let bit = hits.trailing_zeros() as usize;
+                hits &= hits - 1;
+                let needle = &targets[bit].3;
+                if needle[1] == b1 && &haystack[i..i + 32] == needle {
+                    remaining_mask &= !(1u32 << bit);
+                }
+            }
+        }
+        i += 1;
+    }
+    if remaining_mask != 0 {
+        let bit = remaining_mask.trailing_zeros() as usize;
+        let (idx, ref fn_t, ref vid, _) = targets[bit];
+        return Err((
+            400,
+            format!(
+                "l2_circuits[{idx}] (`{fn_t}`) verifier_id_hex 0x{vid} was not found pinned in the compiled WASM bytecode."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fast SWAR top-level scanner for a JSON `files` object (`{ "path.for": "...", ... }`).
+/// Validates UTF-8 keys and string values, enforces file count & total byte limits, and
+/// returns `(clean_keys, needs_key_norm)` in ~10x less Wasm fuel than `serde_json`.
+fn validate_files_object_fast(raw: &[u8]) -> Result<(Vec<String>, bool), (u16, String)> {
+    let mut cur = 0usize;
+    while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if raw.get(cur) != Some(&b'{') {
+        return Err((
+            400,
+            "`files` must be a JSON object mapping relative paths to UTF-8 strings".to_string(),
+        ));
+    }
+    cur += 1;
+    let mut clean_keys: Vec<String> = Vec::new();
+    let mut needs_key_norm = false;
+    let mut total_source_bytes = 0usize;
+    loop {
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if raw.get(cur) == Some(&b'}') {
+            cur += 1;
+            break;
+        }
+        if raw.get(cur) != Some(&b'"') {
+            return Err((
+                400,
+                "`files` must be a JSON object mapping relative paths to UTF-8 strings".to_string(),
+            ));
+        }
+        let key_end = deploy_intent::skip_json_string(raw, cur).ok_or_else(|| {
+            (
+                400,
+                "`files` contains an unterminated filename string".to_string(),
+            )
+        })?;
+        let key_str: String = serde_json::from_slice(&raw[cur..key_end]).map_err(|_| {
+            (
+                400,
+                "`files` contains an invalid filename string".to_string(),
+            )
+        })?;
+        cur = key_end;
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if raw.get(cur) != Some(&b':') {
+            return Err((
+                400,
+                "`files` must be a JSON object mapping relative paths to UTF-8 strings".to_string(),
+            ));
+        }
+        cur += 1;
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if raw.get(cur) != Some(&b'"') {
+            return Err((
+                400,
+                "`files` must map every relative path to a UTF-8 string".to_string(),
+            ));
+        }
+        let val_end = deploy_intent::skip_json_string(raw, cur).ok_or_else(|| {
+            (
+                400,
+                "`files` contains an unterminated source string".to_string(),
+            )
+        })?;
+        if std::str::from_utf8(&raw[cur..val_end]).is_err() {
+            return Err((400, "`files` source content must be valid UTF-8".to_string()));
+        }
+        let val_bytes = (val_end - cur).saturating_sub(2);
+        let rel = key_str.trim().trim_start_matches("./");
+        if rel != key_str.as_str() {
+            needs_key_norm = true;
+        }
+        if !vfs::is_safe_rel_path(rel) {
+            return Err((400, format!("Unsafe source file path: {key_str}")));
+        }
+        total_source_bytes = total_source_bytes.saturating_add(val_bytes);
+        if total_source_bytes > MAX_VERIFY_SOURCE_BYTES {
+            return Err((413, "Combined source files exceed 1.5 MiB limit".to_string()));
+        }
+        clean_keys.push(rel.to_string());
+        if clean_keys.len() > MAX_VERIFY_FILES {
+            return Err((
+                400,
+                format!("`files` must contain 1..={MAX_VERIFY_FILES} files"),
+            ));
+        }
+        cur = val_end;
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        match raw.get(cur) {
+            Some(&b',') => cur += 1,
+            Some(&b'}') => {
+                cur += 1;
+                break;
+            }
+            _ => {
+                return Err((
+                    400,
+                    "`files` must be a valid JSON object".to_string(),
+                ));
+            }
+        }
+    }
+    while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if cur != raw.len() || clean_keys.is_empty() {
+        return Err((
+            400,
+            format!("`files` must contain 1..={MAX_VERIFY_FILES} files"),
+        ));
+    }
+    Ok((clean_keys, needs_key_norm))
+}
+
+/// Fast SWAR validator for FIP-114 `l2_circuits` JSON arrays that skips over each circuit's
+/// bulky `program` object in O(N/8) while strictly checking `function_name`, 4-byte `selector`,
+/// 32-byte `verifier_id_hex`, and pinning every `verifier_id` inside `compiled_raw_bytes`.
+fn validate_l2_circuits_fast(
+    raw: &[u8],
+    compiled_raw_bytes: Option<&[u8]>,
+) -> Result<(), (u16, String)> {
+    if raw.len() > 512 * 1024 {
+        return Err((413, "`l2_circuits` exceeds 512 KiB limit".to_string()));
+    }
+    if std::str::from_utf8(raw).is_err() {
+        return Err((400, "`l2_circuits` must be valid UTF-8 JSON".to_string()));
+    }
+    let mut cur = 0usize;
+    while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if raw.get(cur) != Some(&b'[') {
+        return Err((
+            400,
+            "`l2_circuits` must be a JSON array of compiled FIP-114 circuit descriptors from `forc build --circuits`"
+                .to_string(),
+        ));
+    }
+    cur += 1;
+    let mut idx = 0usize;
+    let mut pending_vids: Vec<(usize, String, String, [u8; 32])> = Vec::new();
+    loop {
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if raw.get(cur) == Some(&b']') {
+            cur += 1;
+            break;
+        }
+        if idx >= 32 {
+            return Err((
+                400,
+                "`l2_circuits` supports at most 32 circuits per contract".to_string(),
+            ));
+        }
+        if raw.get(cur) != Some(&b'{') {
+            return Err((
+                400,
+                "`l2_circuits` must be a JSON array of compiled FIP-114 circuit descriptors from `forc build --circuits`"
+                    .to_string(),
+            ));
+        }
+        let elem_end = deploy_intent::skip_balanced_json(raw, cur, b'{', b'}').ok_or_else(|| {
+            (
+                400,
+                "`l2_circuits` contains malformed circuit JSON object".to_string(),
+            )
+        })?;
+        // Walk only the top-level fields of this circuit object, skipping large `program` with SWAR!
+        let mut cpos = cur + 1;
+        let obj_limit = elem_end - 1;
+        let mut fn_name = String::new();
+        let mut selector = String::new();
+        let mut verifier_id = String::new();
+        let mut has_program_obj = false;
+        while cpos < obj_limit {
+            while cpos < obj_limit && raw[cpos].is_ascii_whitespace() {
+                cpos += 1;
+            }
+            if cpos >= obj_limit {
+                break;
+            }
+            if raw[cpos] != b'"' {
+                return Err((
+                    400,
+                    format!("Malformed key in l2_circuits[{idx}]"),
+                ));
+            }
+            let kend = deploy_intent::skip_json_string(raw, cpos).ok_or_else(|| {
+                (400, format!("Unterminated key in l2_circuits[{idx}]"))
+            })?;
+            let kbytes = &raw[cpos + 1..kend - 1];
+            cpos = kend;
+            while cpos < obj_limit && raw[cpos].is_ascii_whitespace() {
+                cpos += 1;
+            }
+            if cpos >= obj_limit || raw[cpos] != b':' {
+                return Err((400, format!("Missing ':' in l2_circuits[{idx}]")));
+            }
+            cpos += 1;
+            while cpos < obj_limit && raw[cpos].is_ascii_whitespace() {
+                cpos += 1;
+            }
+            if cpos >= obj_limit {
+                return Err((400, format!("Missing value in l2_circuits[{idx}]")));
+            }
+            let vstart = cpos;
+            let vend = match raw[cpos] {
+                b'"' => deploy_intent::skip_json_string(raw, cpos),
+                b'{' => {
+                    if kbytes == b"program" {
+                        has_program_obj = true;
+                    }
+                    deploy_intent::skip_balanced_json(raw, cpos, b'{', b'}')
+                }
+                b'[' => deploy_intent::skip_balanced_json(raw, cpos, b'[', b']'),
+                _ => {
+                    let mut p = cpos;
+                    while p < obj_limit && !matches!(raw[p], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                        p += 1;
+                    }
+                    Some(p)
+                }
+            }
+            .ok_or_else(|| (400, format!("Malformed value in l2_circuits[{idx}]")))?;
+
+            if kbytes == b"function_name" && raw[vstart] == b'"' {
+                if let Ok(s) = serde_json::from_slice::<String>(&raw[vstart..vend]) {
+                    fn_name = s;
+                }
+            } else if kbytes == b"selector" && raw[vstart] == b'"' {
+                if let Ok(s) = serde_json::from_slice::<String>(&raw[vstart..vend]) {
+                    selector = s;
+                }
+            } else if kbytes == b"verifier_id_hex" && raw[vstart] == b'"' {
+                if let Ok(s) = serde_json::from_slice::<String>(&raw[vstart..vend]) {
+                    verifier_id = s;
+                }
+            }
+
+            cpos = vend;
+            while cpos < obj_limit && raw[cpos].is_ascii_whitespace() {
+                cpos += 1;
+            }
+            if cpos < obj_limit && raw[cpos] == b',' {
+                cpos += 1;
+            }
+        }
+
+        let fn_t = fn_name.trim();
+        let sel = selector
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        let vid = verifier_id
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if fn_t.is_empty()
+            || sel.len() != 8
+            || !sel.bytes().all(|b| b.is_ascii_hexdigit())
+            || vid.len() != 64
+            || !vid.bytes().all(|b| b.is_ascii_hexdigit())
+            || !has_program_obj
+        {
+            return Err((
+                400,
+                format!(
+                    "Invalid circuit descriptor at l2_circuits[{idx}]: requires `function_name`, 4-byte hex `selector`, 32-byte hex `verifier_id_hex`, and `program` object."
+                ),
+            ));
+        }
+        if compiled_raw_bytes.is_some() {
+            if let Ok(vid_vec) = hex::decode(vid) {
+                if let Ok(arr) = <[u8; 32]>::try_from(vid_vec.as_slice()) {
+                    pending_vids.push((idx, fn_t.to_string(), vid.to_string(), arr));
+                }
+            }
+        }
+
+        idx += 1;
+        cur = elem_end;
+        while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        match raw.get(cur) {
+            Some(&b',') => cur += 1,
+            Some(&b']') => {
+                cur += 1;
+                break;
+            }
+            _ => {
+                return Err((400, "`l2_circuits` must be a valid JSON array".to_string()));
+            }
+        }
+    }
+    while cur < raw.len() && raw[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if cur != raw.len() {
+        return Err((400, "`l2_circuits` contains trailing garbage".to_string()));
+    }
+    if let Some(wasm_bytes) = compiled_raw_bytes {
+        verify_all_needles_present(wasm_bytes, &pending_vids)?;
+    }
+    Ok(())
 }
 
 /// Core contract verification & publishing flow shared by `POST /api/v1/verify` and
 /// MCP `fortscan_verify_contract`. Parses directly from UTF-8 JSON bytes using zero-copy
-/// `RawValue` passthrough for `abi`, `layout`, and `l2_circuits`.
+/// SWAR field hoisting for `compiled_wasm_base64`, `files`, `abi`, `layout`, and `l2_circuits`
+/// so large multi-file contracts + L2 circuits fit cleanly within Solid Hosted's 10M fuel cap.
 pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Value) {
+    if !auth.authenticated {
+        return (
+            401,
+            json!({
+                "verified": false,
+                "error": "Authentication required: sign in via Passkey or supply a `verify`-scoped Fortscan API key via X-API-Key or Authorization: Bearer."
+            }),
+        );
+    }
+    if !auth.has_scope("verify") {
+        return (
+            403,
+            json!({
+                "verified": false,
+                "error": "Insufficient scope: this credential does not have `verify` permission."
+            }),
+        );
+    }
+
+    let hoisted = deploy_intent::hoist_large_json_fields(raw_body);
+    let parse_slice = hoisted
+        .as_ref()
+        .map(|h| h.patched.as_slice())
+        .unwrap_or(raw_body);
+    let req: VerifyRequest<'_> = match serde_json::from_slice(parse_slice) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                json!({ "verified": false, "error": format!("invalid verification JSON payload: {e}") }),
+            );
+        }
+    };
+    verify_and_publish_parsed(req, hoisted.as_ref(), Some(raw_body), auth)
+}
+
+pub(crate) fn verify_and_publish_parsed(
+    req: VerifyRequest<'_>,
+    hoisted: Option<&deploy_intent::HoistedJson<'_>>,
+    raw_body_for_verifier: Option<&[u8]>,
+    auth: &AuthContext,
+) -> (u16, Value) {
     if !auth.authenticated {
         return (
             401,
@@ -409,16 +775,6 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         );
     }
 
-    let req: VerifyRequest<'_> = match serde_json::from_slice(raw_body) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                400,
-                json!({ "verified": false, "error": format!("invalid verification JSON payload: {e}") }),
-            );
-        }
-    };
-
     let chain_id = req.chain_id.unwrap_or(4314);
     if chain_id != 4314 && chain_id != 4134 {
         return (
@@ -447,59 +803,38 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             json!({ "verified": false, "error": "Missing `files` map of Forlica (.for) source paths to contents" }),
         );
     };
-    let files_meta: BTreeMap<String, StringByteLen> = match serde_json::from_str(files_raw.get()) {
-        Ok(m) => m,
-        Err(_) => {
-            return (
-                400,
-                json!({ "verified": false, "error": "`files` must be a JSON object mapping relative paths to UTF-8 strings" }),
-            );
+    let files_bytes: &[u8] = if files_raw.get() == deploy_intent::FAST_OBJ_SENTINEL {
+        match hoisted.and_then(|h| h.files) {
+            Some(b) => b,
+            None => {
+                return (
+                    400,
+                    json!({ "verified": false, "error": "`files` must be a JSON object mapping relative paths to UTF-8 strings" }),
+                );
+            }
+        }
+    } else {
+        files_raw.get().as_bytes()
+    };
+    let (clean_keys, needs_key_norm) = match validate_files_object_fast(files_bytes) {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            return (st, json!({ "verified": false, "error": msg }));
         }
     };
-    if files_meta.is_empty() || files_meta.len() > MAX_VERIFY_FILES {
-        return (
-            400,
-            json!({ "verified": false, "error": format!("`files` must contain 1..={MAX_VERIFY_FILES} files") }),
-        );
-    }
 
-    let mut clean_keys: Vec<String> = Vec::with_capacity(files_meta.len());
-    let mut needs_key_norm = false;
-    let mut total_source_bytes = 0usize;
-    for (path, StringByteLen(len)) in &files_meta {
-        let rel = path.trim().trim_start_matches("./");
-        if rel != path.as_str() {
-            needs_key_norm = true;
-        }
-        if !vfs::is_safe_rel_path(rel) {
-            return (
-                400,
-                json!({ "verified": false, "error": format!("Unsafe source file path: {path}") }),
-            );
-        }
-        total_source_bytes = total_source_bytes.saturating_add(*len);
-        if total_source_bytes > MAX_VERIFY_SOURCE_BYTES {
-            return (
-                413,
-                json!({ "verified": false, "error": "Combined source files exceed 1.5 MiB limit" }),
-            );
-        }
-        clean_keys.push(rel.to_string());
-    }
-
-    let normalized_files_raw: Option<Box<RawValue>> = if needs_key_norm {
-        let parsed: BTreeMap<String, String> = serde_json::from_str(files_raw.get())
-            .unwrap_or_default();
+    let normalized_files_bytes: Option<Vec<u8>> = if needs_key_norm {
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_slice(files_bytes).unwrap_or_default();
         let cleaned: BTreeMap<String, String> = parsed
             .into_iter()
             .map(|(k, v)| (k.trim().trim_start_matches("./").to_string(), v))
             .collect();
-        let s = serde_json::to_string(&cleaned).unwrap_or_else(|_| "{}".to_string());
-        RawValue::from_string(s).ok()
+        serde_json::to_vec(&cleaned).ok()
     } else {
         None
     };
-    let files_out_ref: &RawValue = normalized_files_raw.as_deref().unwrap_or(files_raw);
+    let files_out_bytes: &[u8] = normalized_files_bytes.as_deref().unwrap_or(files_bytes);
 
     let forc_version = non_empty(req.forc_version.as_deref())
         .unwrap_or("v0.8.3")
@@ -523,13 +858,21 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         );
     }
 
-    let compiled_b64 = non_empty(req.compiled_wasm_base64.as_deref());
+    let compiled_b64_bytes: Option<&[u8]> = non_empty(req.compiled_wasm_base64.as_deref()).and_then(
+        |s| {
+            if s == deploy_intent::FAST_B64_SENTINEL {
+                hoisted.and_then(|h| h.wasm_b64)
+            } else {
+                Some(s.as_bytes())
+            }
+        },
+    );
     let mut compiled_raw_bytes: Option<Vec<u8>> = None;
     let mut computed_sha3_hash: Option<String> = None;
     let mut computed_code_size: Option<u64> = None;
 
-    if let Some(b64) = compiled_b64 {
-        let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+    if let Some(b64_bytes) = compiled_b64_bytes {
+        let Ok(raw_bytes) = deploy_intent::fast_base64_decode(b64_bytes) else {
             return (
                 400,
                 json!({ "verified": false, "error": "Invalid base64 in compiled artifact field" }),
@@ -550,112 +893,117 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         computed_sha3_hash = Some(sha3_256_hex(&raw_bytes));
         computed_code_size = Some(raw_bytes.len() as u64);
         compiled_raw_bytes = Some(raw_bytes);
+    } else if let Some(intent_id) = non_empty(req.deploy_intent_id.as_deref()) {
+        // Reuse already-staged raw `.wasm` & precomputed SHA3-256 `code_hash` from a prior
+        // `fortscan_create_deploy_intent` call — skips base64 decode & SHA3-256 while still
+        // cryptographically pinning every `l2_circuits` `verifier_id` against the exact bytecode.
+        if let Some((meta_hash, meta_size, raw_bytes)) =
+            deploy_intent::load_staged_intent_wasm(intent_id)
+        {
+            computed_sha3_hash = Some(meta_hash);
+            computed_code_size = Some(meta_size);
+            compiled_raw_bytes = Some(raw_bytes);
+        } else {
+            return (
+                404,
+                json!({
+                    "verified": false,
+                    "error": format!("Staged deploy intent `{intent_id}` bytecode not found or expired.")
+                }),
+            );
+        }
     }
 
-    // Validate optional FIP-114 `l2_circuits` descriptors (from `forc build --circuits <file>`).
-    // When `compiled_wasm_base64` is supplied, cryptographically verify that every circuit's
-    // 32-byte `verifier_id` is pinned directly inside the compiled WASM bytecode so attackers
-    // cannot publish spoofed L2 circuits against a verified contract.
-    if let Some(circs_raw) = req.l2_circuits {
-        if circs_raw.get().len() > 512 * 1024 {
-            return (
-                413,
-                json!({ "verified": false, "error": "`l2_circuits` exceeds 512 KiB limit" }),
-            );
-        }
-        let parsed_circs: Vec<Value> = match serde_json::from_str(circs_raw.get()) {
-            Ok(v) => v,
-            Err(_) => {
+    let abi_out_bytes: &[u8] = match req.abi {
+        Some(a) if a.get() == deploy_intent::FAST_ARR_SENTINEL => {
+            let b = hoisted.and_then(|h| h.abi).unwrap_or(b"[]");
+            if std::str::from_utf8(b).is_err() {
                 return (
                     400,
-                    json!({ "verified": false, "error": "`l2_circuits` must be a JSON array of compiled FIP-114 circuit descriptors from `forc build --circuits`" }),
+                    json!({ "verified": false, "error": "`abi` must be valid UTF-8 JSON" }),
                 );
             }
-        };
-        if parsed_circs.len() > 32 {
-            return (
-                400,
-                json!({ "verified": false, "error": "`l2_circuits` supports at most 32 circuits per contract" }),
-            );
+            b
         }
-        for (idx, c) in parsed_circs.iter().enumerate() {
-            let fn_name = c.get("function_name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let sel = c
-                .get("selector")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("0x")
-                .trim_start_matches("0X");
-            let vid = c
-                .get("verifier_id_hex")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("0x")
-                .trim_start_matches("0X");
-            if fn_name.is_empty()
-                || sel.len() != 8
-                || !sel.bytes().all(|b| b.is_ascii_hexdigit())
-                || vid.len() != 64
-                || !vid.bytes().all(|b| b.is_ascii_hexdigit())
-                || !c.get("program").map(|p| p.is_object()).unwrap_or(false)
-            {
-                return (
-                    400,
-                    json!({
-                        "verified": false,
-                        "error": format!("Invalid circuit descriptor at l2_circuits[{idx}]: requires `function_name`, 4-byte hex `selector`, 32-byte hex `verifier_id_hex`, and `program` object.")
-                    }),
-                );
+        Some(a) => a.get().as_bytes(),
+        None => b"[]",
+    };
+
+    let layout_out_bytes: Option<&[u8]> = match req.layout {
+        Some(l)
+            if l.get() == deploy_intent::FAST_OBJ_SENTINEL
+                || l.get() == deploy_intent::FAST_ARR_SENTINEL =>
+        {
+            match hoisted.and_then(|h| h.layout) {
+                Some(b) if std::str::from_utf8(b).is_ok() => Some(b),
+                Some(_) => {
+                    return (
+                        400,
+                        json!({ "verified": false, "error": "`layout` must be valid UTF-8 JSON" }),
+                    );
+                }
+                None => Some(l.get().as_bytes()),
             }
-            if let Some(ref wasm_bytes) = compiled_raw_bytes {
-                if let Ok(vid_bytes) = hex::decode(vid) {
-                    let found = wasm_bytes.windows(vid_bytes.len()).any(|w| w == vid_bytes.as_slice());
-                    if !found {
-                        return (
-                            400,
-                            json!({
-                                "verified": false,
-                                "error": format!("l2_circuits[{idx}] (`{fn_name}`) verifier_id_hex 0x{vid} was not found pinned in the compiled WASM bytecode.")
-                            }),
-                        );
-                    }
+        }
+        Some(l) => Some(l.get().as_bytes()),
+        None => None,
+    };
+
+    let l2_circuits_out_bytes: Option<&[u8]> = match req.l2_circuits {
+        Some(c) if c.get() == deploy_intent::FAST_ARR_SENTINEL => {
+            match hoisted.and_then(|h| h.l2_circuits) {
+                Some(b) => Some(b),
+                None => {
+                    return (
+                        400,
+                        json!({ "verified": false, "error": "`l2_circuits` must be a JSON array of compiled FIP-114 circuit descriptors from `forc build --circuits`" }),
+                    );
                 }
             }
+        }
+        Some(c) => Some(c.get().as_bytes()),
+        None => None,
+    };
+
+    // Validate optional FIP-114 `l2_circuits` descriptors using fast SWAR traversal & bytecode pinning.
+    if let Some(circs_bytes) = l2_circuits_out_bytes {
+        if let Err((st, msg)) = validate_l2_circuits_fast(circs_bytes, compiled_raw_bytes.as_deref()) {
+            return (st, json!({ "verified": false, "error": msg }));
         }
     }
 
     // If no compiled artifact was provided and a sandboxed `forc` VERIFIER_URL is configured, delegate to it
-    if compiled_b64.is_none() {
-        if let Some(base) = std::env::var("VERIFIER_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let target = format!("{base}/verify");
-            let mut hdrs: Vec<(&str, &str)> = vec![
-                ("content-type", "application/json"),
-                ("accept", "application/json"),
-            ];
-            let token = std::env::var("VERIFIER_AUTH_TOKEN")
+    if compiled_b64_bytes.is_none() {
+        if let Some(raw_body) = raw_body_for_verifier {
+            if let Some(base) = std::env::var("VERIFIER_URL")
                 .ok()
-                .filter(|s| !s.is_empty());
-            let bearer = token.as_ref().map(|t| format!("Bearer {t}"));
-            if let Some(ref b) = bearer {
-                hdrs.push(("authorization", b.as_str()));
-            }
-            if let Ok((st, resp_bytes)) = http_client::send_request(
-                "POST",
-                &target,
-                &hdrs,
-                Some(raw_body),
-                http_client::MAX_HTTP_RESP_BYTES,
-            ) {
-                let parsed = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
-                    json!({ "verified": false, "error": "verifier returned non-JSON" })
-                });
-                return (st, parsed);
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let target = format!("{base}/verify");
+                let mut hdrs: Vec<(&str, &str)> = vec![
+                    ("content-type", "application/json"),
+                    ("accept", "application/json"),
+                ];
+                let token = std::env::var("VERIFIER_AUTH_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                let bearer = token.as_ref().map(|t| format!("Bearer {t}"));
+                if let Some(ref b) = bearer {
+                    hdrs.push(("authorization", b.as_str()));
+                }
+                if let Ok((st, resp_bytes)) = http_client::send_request(
+                    "POST",
+                    &target,
+                    &hdrs,
+                    Some(raw_body),
+                    http_client::MAX_HTTP_RESP_BYTES,
+                ) {
+                    let parsed = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
+                        json!({ "verified": false, "error": "verifier returned non-JSON" })
+                    });
+                    return (st, parsed);
+                }
             }
         }
     }
@@ -742,7 +1090,7 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
     let final_code_hash = expected_onchain_hash
         .clone()
         .or(effective_code_hash)
-        .unwrap_or_else(|| sha3_256_hex(files_out_ref.get().as_bytes()));
+        .unwrap_or_else(|| sha3_256_hex(files_out_bytes));
     let final_code_sha256 = effective_code_sha256.unwrap_or_else(|| final_code_hash.clone());
     let final_code_size = onchain_info
         .as_ref()
@@ -831,31 +1179,27 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         })
         .unwrap_or_else(|| vec!["FRC165".to_string()]);
 
-    let empty_abi = RawValue::from_string("[]".to_string()).expect("valid empty JSON array");
-    let abi_ref: &RawValue = req.abi.unwrap_or(&empty_abi);
-
-    let bundle_out = VerifiedBundleOut {
-        address: &addr,
-        chain_id,
-        verified: true,
-        code_hash: &final_code_hash,
-        code_sha256: &final_code_sha256,
-        code_size: final_code_size,
-        forc_version: &forc_version,
-        storage_target,
-        entry_file: &entry_file,
-        verified_at: &verified_at,
-        verified_by: &auth.label,
-        onchain_matched,
-        vfs_path: &vfs_path,
-        files: files_out_ref,
-        abi: abi_ref,
-        init_args_hex: init_args_hex.as_deref(),
-        layout: req.layout,
-        l2_circuits: req.l2_circuits,
-    };
-
-    let bundle_bytes = match serde_json::to_vec(&bundle_out) {
+    // Serialize small metadata JSON header and splice raw `files`, `abi`, `layout`, `l2_circuits`
+    // verbatim without cloning or re-escaping 100+ KiB of source & circuit JSON.
+    let mut header_val = json!({
+        "address": addr,
+        "chain_id": chain_id,
+        "verified": true,
+        "code_hash": final_code_hash,
+        "code_sha256": final_code_sha256,
+        "code_size": final_code_size,
+        "forc_version": forc_version,
+        "storage_target": storage_target,
+        "entry_file": entry_file,
+        "verified_at": verified_at,
+        "verified_by": auth.label,
+        "onchain_matched": onchain_matched,
+        "vfs_path": vfs_path,
+    });
+    if let Some(ref ia) = init_args_hex {
+        header_val["init_args_hex"] = json!(ia);
+    }
+    let mut bundle_bytes = match serde_json::to_vec(&header_val) {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -864,6 +1208,28 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             );
         }
     };
+    if bundle_bytes.last() == Some(&b'}') {
+        bundle_bytes.pop();
+        let extra_cap = files_out_bytes.len()
+            + abi_out_bytes.len()
+            + layout_out_bytes.map(|b| b.len()).unwrap_or(0)
+            + l2_circuits_out_bytes.map(|b| b.len()).unwrap_or(0)
+            + 64;
+        bundle_bytes.reserve(extra_cap);
+        bundle_bytes.extend_from_slice(b",\"files\":");
+        bundle_bytes.extend_from_slice(files_out_bytes);
+        bundle_bytes.extend_from_slice(b",\"abi\":");
+        bundle_bytes.extend_from_slice(abi_out_bytes);
+        if let Some(lay) = layout_out_bytes {
+            bundle_bytes.extend_from_slice(b",\"layout\":");
+            bundle_bytes.extend_from_slice(lay);
+        }
+        if let Some(circs) = l2_circuits_out_bytes {
+            bundle_bytes.extend_from_slice(b",\"l2_circuits\":");
+            bundle_bytes.extend_from_slice(circs);
+        }
+        bundle_bytes.push(b'}');
+    }
 
     let bucket =
         s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());

@@ -220,13 +220,16 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
         if let Some(rest) = path.strip_prefix("/api/v1/deploy-intents/") {
             if matches!(method, Method::Get) && !rest.contains('/') {
                 let include_payload = parse_query_param(query, "meta") != Some("1");
-                let (st, res) = deploy_intent::get_deploy_intent(rest, include_payload, &public_origin);
-                send_json_with_headers(
+                let (st, raw_bytes) =
+                    deploy_intent::get_deploy_intent_bytes(rest, include_payload, &public_origin);
+                send_bytes_with_headers(
                     response_out,
                     st,
+                    "application/json; charset=utf-8",
                     "no-store",
-                    &res,
+                    &raw_bytes,
                     false,
+                    None,
                     &[("access-control-allow-origin", "*")],
                 );
                 return;
@@ -1728,13 +1731,21 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
 }
 
 fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let hint = auth::first_header(request, "content-length")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.min(max_bytes))
+        .unwrap_or(0);
     let Ok(body) = request.consume() else {
         return Ok(Vec::new());
     };
     let Ok(stream) = body.stream() else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
+    let mut out = if hint > 0 {
+        Vec::with_capacity(hint)
+    } else {
+        Vec::new()
+    };
     loop {
         match stream.blocking_read(65_536) {
             Ok(chunk) => {

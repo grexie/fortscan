@@ -17,7 +17,6 @@ use crate::{dynamodb, passkey, s3, verify, vfs};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha3::{Digest as Sha3Digest, Sha3_256};
 use std::borrow::Cow;
 
 const DEPLOY_INTENT_TTL_SECS: u64 = 1800; // 30 minutes
@@ -51,8 +50,641 @@ pub struct DeployIntentMeta {
     pub completed_at_s: Option<u64>,
 }
 
+pub const FAST_B64_SENTINEL: &str = "__FAST_B64_SENTINEL__";
+pub const FAST_OBJ_SENTINEL: &str = r#"{"__H__":1}"#;
+pub const FAST_ARR_SENTINEL: &str = r#"["__H__"]"#;
+
+/// Large JSON fields hoisted out of incoming MCP / REST requests in a single 64-bit SWAR pass
+/// before `serde_json` parses the tiny remaining envelope (~300 bytes instead of 80–250 KiB).
+#[derive(Default)]
+pub struct HoistedJson<'a> {
+    pub patched: Vec<u8>,
+    pub wasm_b64: Option<&'a [u8]>,
+    pub files: Option<&'a [u8]>,
+    pub abi: Option<&'a [u8]>,
+    pub layout: Option<&'a [u8]>,
+    pub l2_circuits: Option<&'a [u8]>,
+}
+
+/// Advances past a JSON string literal whose opening `"` is at `json[open_quote]`,
+/// returning the index immediately AFTER the closing `"`.
+/// Fast inline loop for short JSON keys/values (< 16 bytes), seamlessly switching to 64-bit SWAR
+/// for long `.for` sources and base64 blobs.
+#[inline]
+pub fn skip_json_string(json: &[u8], open_quote: usize) -> Option<usize> {
+    let mut cur = open_quote + 1;
+    let len = json.len();
+    // Fast inline scan for short keys/tokens (avoids SWAR setup overhead on 4–12 byte strings)
+    let short_end = (cur + 16).min(len);
+    while cur < short_end {
+        let b = json[cur];
+        if b == b'"' {
+            return Some(cur + 1);
+        }
+        if b == b'\\' {
+            cur += 2;
+            break;
+        }
+        cur += 1;
+    }
+    while cur < len {
+        let rel = find_quote_or_backslash(&json[cur..])?;
+        let hit = cur + rel;
+        if json[hit] == b'"' {
+            return Some(hit + 1);
+        }
+        cur = hit + 2;
+    }
+    None
+}
+
+/// Scans a balanced JSON object (`{..}`) or array (`[..]`) starting at `json[start] == open`,
+/// returning the index immediately AFTER the matching `close` delimiter.
+/// Uses an inline tight loop outside strings (optimal for dense ABI/circuit JSON) and 64-bit SWAR
+/// inside long strings (optimal for 35 KiB+ `.for` sources).
+pub fn skip_balanced_json(json: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    if json.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut cur = start + 1;
+    let len = json.len();
+    while cur < len {
+        let b = json[cur];
+        if b == b'"' {
+            cur = skip_json_string(json, cur)?;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(cur + 1);
+            }
+        }
+        cur += 1;
+    }
+    None
+}
+
+const B64_DEC_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        t[(b'A' as usize) + i] = i as u8;
+        t[(b'a' as usize) + i] = (26 + i) as u8;
+        i += 1;
+    }
+    let mut d = 0usize;
+    while d < 10 {
+        t[(b'0' as usize) + d] = (52 + d) as u8;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t
+};
+
+const B64_ENC_LUT: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[inline(always)]
+fn has_zero_byte_u64(x: u64) -> bool {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+}
+
+/// 64-bit SWAR scan for `"` (0x22) or `\` (0x5C): checks 8 bytes per loop iteration (~2.5 Wasm ops/byte).
+#[inline]
+fn find_quote_or_backslash(bytes: &[u8]) -> Option<usize> {
+    const QMASK: u64 = 0x2222_2222_2222_2222;
+    const SMASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+    let mut i = 0usize;
+    if bytes.len() >= 16 {
+        let end8 = bytes.len() & !7;
+        while i < end8 {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if has_zero_byte_u64(w ^ QMASK) || has_zero_byte_u64(w ^ SMASK) {
+                for j in 0..8 {
+                    let b = bytes[i + j];
+                    if b == b'"' || b == b'\\' {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 64-bit SWAR scan for a single target byte: checks 8 bytes per iteration (~2 Wasm ops/byte).
+#[inline]
+pub fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    if bytes.len() >= 16 {
+        let mask = u64::from_ne_bytes([needle; 8]);
+        let end8 = bytes.len() & !7;
+        while i < end8 {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if has_zero_byte_u64(w ^ mask) {
+                for j in 0..8 {
+                    if bytes[i + j] == needle {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 64-bit SWAR scan for `"` (0x22) only: checks 8 bytes per iteration.
+#[inline]
+fn find_quote(bytes: &[u8]) -> Option<usize> {
+    find_byte_swar(bytes, b'"')
+}
+
+/// Scalar-register NIST FIPS 202 SHA3-256 (rate 136 bytes, domain 0x06) keeping all 25 Keccak
+/// lanes in Wasm locals across all 24 rounds — cuts Wasm32 fuel consumption by >2x vs `sha3` crate.
+pub fn fast_sha3_256(data: &[u8]) -> [u8; 32] {
+    const RC: [u64; 24] = [
+        0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+    ];
+
+    let mut a00 = 0u64; let mut a01 = 0u64; let mut a02 = 0u64; let mut a03 = 0u64; let mut a04 = 0u64;
+    let mut a05 = 0u64; let mut a06 = 0u64; let mut a07 = 0u64; let mut a08 = 0u64; let mut a09 = 0u64;
+    let mut a10 = 0u64; let mut a11 = 0u64; let mut a12 = 0u64; let mut a13 = 0u64; let mut a14 = 0u64;
+    let mut a15 = 0u64; let mut a16 = 0u64; let mut a17 = 0u64; let mut a18 = 0u64; let mut a19 = 0u64;
+    let mut a20 = 0u64; let mut a21 = 0u64; let mut a22 = 0u64; let mut a23 = 0u64; let mut a24 = 0u64;
+
+    #[inline(always)]
+    fn rd64(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+    }
+
+    macro_rules! keccak_p {
+        () => {
+            for &rc in &RC {
+                let c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20;
+                let c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21;
+                let c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22;
+                let c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23;
+                let c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24;
+
+                let d0 = c4 ^ c1.rotate_left(1);
+                let d1 = c0 ^ c2.rotate_left(1);
+                let d2 = c1 ^ c3.rotate_left(1);
+                let d3 = c2 ^ c4.rotate_left(1);
+                let d4 = c3 ^ c0.rotate_left(1);
+
+                a00 ^= d0; a05 ^= d0; a10 ^= d0; a15 ^= d0; a20 ^= d0;
+                a01 ^= d1; a06 ^= d1; a11 ^= d1; a16 ^= d1; a21 ^= d1;
+                a02 ^= d2; a07 ^= d2; a12 ^= d2; a17 ^= d2; a22 ^= d2;
+                a03 ^= d3; a08 ^= d3; a13 ^= d3; a18 ^= d3; a23 ^= d3;
+                a04 ^= d4; a09 ^= d4; a14 ^= d4; a19 ^= d4; a24 ^= d4;
+
+                let b00 = a00;
+                let b10 = a01.rotate_left(1);
+                let b20 = a02.rotate_left(62);
+                let b05 = a03.rotate_left(28);
+                let b15 = a04.rotate_left(27);
+                let b16 = a05.rotate_left(36);
+                let b01 = a06.rotate_left(44);
+                let b11 = a07.rotate_left(6);
+                let b21 = a08.rotate_left(55);
+                let b06 = a09.rotate_left(20);
+                let b07 = a10.rotate_left(3);
+                let b17 = a11.rotate_left(10);
+                let b02 = a12.rotate_left(43);
+                let b12 = a13.rotate_left(25);
+                let b22 = a14.rotate_left(39);
+                let b23 = a15.rotate_left(41);
+                let b08 = a16.rotate_left(45);
+                let b18 = a17.rotate_left(15);
+                let b03 = a18.rotate_left(21);
+                let b13 = a19.rotate_left(8);
+                let b14 = a20.rotate_left(18);
+                let b24 = a21.rotate_left(2);
+                let b09 = a22.rotate_left(61);
+                let b19 = a23.rotate_left(56);
+                let b04 = a24.rotate_left(14);
+
+                a00 = (b00 ^ (!b01 & b02)) ^ rc;
+                a01 = b01 ^ (!b02 & b03);
+                a02 = b02 ^ (!b03 & b04);
+                a03 = b03 ^ (!b04 & b00);
+                a04 = b04 ^ (!b00 & b01);
+
+                a05 = b05 ^ (!b06 & b07);
+                a06 = b06 ^ (!b07 & b08);
+                a07 = b07 ^ (!b08 & b09);
+                a08 = b08 ^ (!b09 & b05);
+                a09 = b09 ^ (!b05 & b06);
+
+                a10 = b10 ^ (!b11 & b12);
+                a11 = b11 ^ (!b12 & b13);
+                a12 = b12 ^ (!b13 & b14);
+                a13 = b13 ^ (!b14 & b10);
+                a14 = b14 ^ (!b10 & b11);
+
+                a15 = b15 ^ (!b16 & b17);
+                a16 = b16 ^ (!b17 & b18);
+                a17 = b17 ^ (!b18 & b19);
+                a18 = b18 ^ (!b19 & b15);
+                a19 = b19 ^ (!b15 & b16);
+
+                a20 = b20 ^ (!b21 & b22);
+                a21 = b21 ^ (!b22 & b23);
+                a22 = b22 ^ (!b23 & b24);
+                a23 = b23 ^ (!b24 & b20);
+                a24 = b24 ^ (!b20 & b21);
+            }
+        };
+    }
+
+    let chunks = data.chunks_exact(136);
+    let rem = chunks.remainder();
+    for blk in chunks {
+        a00 ^= rd64(blk, 0);   a01 ^= rd64(blk, 8);   a02 ^= rd64(blk, 16);  a03 ^= rd64(blk, 24);
+        a04 ^= rd64(blk, 32);  a05 ^= rd64(blk, 40);  a06 ^= rd64(blk, 48);  a07 ^= rd64(blk, 56);
+        a08 ^= rd64(blk, 64);  a09 ^= rd64(blk, 72);  a10 ^= rd64(blk, 80);  a11 ^= rd64(blk, 88);
+        a12 ^= rd64(blk, 96);  a13 ^= rd64(blk, 104); a14 ^= rd64(blk, 112); a15 ^= rd64(blk, 120);
+        a16 ^= rd64(blk, 128);
+        keccak_p!();
+    }
+
+    let mut last = [0u8; 136];
+    last[..rem.len()].copy_from_slice(rem);
+    last[rem.len()] ^= 0x06;
+    last[135] ^= 0x80;
+    a00 ^= rd64(&last, 0);   a01 ^= rd64(&last, 8);   a02 ^= rd64(&last, 16);  a03 ^= rd64(&last, 24);
+    a04 ^= rd64(&last, 32);  a05 ^= rd64(&last, 40);  a06 ^= rd64(&last, 48);  a07 ^= rd64(&last, 56);
+    a08 ^= rd64(&last, 64);  a09 ^= rd64(&last, 72);  a10 ^= rd64(&last, 80);  a11 ^= rd64(&last, 88);
+    a12 ^= rd64(&last, 96);  a13 ^= rd64(&last, 104); a14 ^= rd64(&last, 112); a15 ^= rd64(&last, 120);
+    a16 ^= rd64(&last, 128);
+    keccak_p!();
+
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&a00.to_le_bytes());
+    out[8..16].copy_from_slice(&a01.to_le_bytes());
+    out[16..24].copy_from_slice(&a02.to_le_bytes());
+    out[24..32].copy_from_slice(&a03.to_le_bytes());
+    out
+}
+
+pub fn fast_sha3_256_hex(data: &[u8]) -> String {
+    hex::encode(fast_sha3_256(data))
+}
+
+/// Fast, low-fuel standard base64 decoder (~10 Wasm ops/output byte via 8->6 unrolled chunks).
+/// Falls back cleanly to `base64::STANDARD.decode` on whitespace/unpadded edge cases.
+pub fn fast_base64_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let s = &raw[start..end];
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    if s.len() >= 4 && s.len() % 4 == 0 {
+        let full_len = s.len() - 4;
+        let pad = if s[s.len() - 1] == b'=' {
+            if s[s.len() - 2] == b'=' { 2 } else { 1 }
+        } else {
+            0
+        };
+        let out_len = (s.len() / 4) * 3 - pad;
+        let mut out = vec![0u8; out_len];
+        let full_out = (full_len / 4) * 3;
+        let mut invalid = 0u8;
+        let pair_in = (full_len / 8) * 8;
+        let pair_out = (full_len / 8) * 6;
+        for (inp, dst) in s[..pair_in]
+            .chunks_exact(8)
+            .zip(out[..pair_out].chunks_exact_mut(6))
+        {
+            let [i0, i1, i2, i3, i4, i5, i6, i7] = <[u8; 8]>::try_from(inp).unwrap();
+            let d: &mut [u8; 6] = dst.try_into().unwrap();
+            let a0 = B64_DEC_LUT[i0 as usize];
+            let b0 = B64_DEC_LUT[i1 as usize];
+            let c0 = B64_DEC_LUT[i2 as usize];
+            let d0 = B64_DEC_LUT[i3 as usize];
+            let a1 = B64_DEC_LUT[i4 as usize];
+            let b1 = B64_DEC_LUT[i5 as usize];
+            let c1 = B64_DEC_LUT[i6 as usize];
+            let d1 = B64_DEC_LUT[i7 as usize];
+            invalid |= a0 | b0 | c0 | d0 | a1 | b1 | c1 | d1;
+            let v0 = ((a0 as u32) << 18) | ((b0 as u32) << 12) | ((c0 as u32) << 6) | (d0 as u32);
+            let v1 = ((a1 as u32) << 18) | ((b1 as u32) << 12) | ((c1 as u32) << 6) | (d1 as u32);
+            d[0] = (v0 >> 16) as u8;
+            d[1] = (v0 >> 8) as u8;
+            d[2] = v0 as u8;
+            d[3] = (v1 >> 16) as u8;
+            d[4] = (v1 >> 8) as u8;
+            d[5] = v1 as u8;
+        }
+        if pair_in < full_len {
+            let inp = &s[pair_in..full_len];
+            let dst = &mut out[pair_out..full_out];
+            let a0 = B64_DEC_LUT[inp[0] as usize];
+            let b0 = B64_DEC_LUT[inp[1] as usize];
+            let c0 = B64_DEC_LUT[inp[2] as usize];
+            let d0 = B64_DEC_LUT[inp[3] as usize];
+            invalid |= a0 | b0 | c0 | d0;
+            let v0 = ((a0 as u32) << 18) | ((b0 as u32) << 12) | ((c0 as u32) << 6) | (d0 as u32);
+            dst[0] = (v0 >> 16) as u8;
+            dst[1] = (v0 >> 8) as u8;
+            dst[2] = v0 as u8;
+        }
+        if (invalid & 0x80) == 0 {
+            let tail = &s[full_len..];
+            let a = B64_DEC_LUT[tail[0] as usize];
+            let b = B64_DEC_LUT[tail[1] as usize];
+            if ((a | b) & 0x80) == 0 {
+                if pad == 2 {
+                    if (b & 0x0F) == 0 {
+                        out[full_out] = (a << 2) | (b >> 4);
+                        return Ok(out);
+                    }
+                } else if pad == 1 {
+                    let c = B64_DEC_LUT[tail[2] as usize];
+                    if (c & 0x80) == 0 && (c & 0x03) == 0 {
+                        out[full_out] = (a << 2) | (b >> 4);
+                        out[full_out + 1] = (b << 4) | (c >> 2);
+                        return Ok(out);
+                    }
+                } else {
+                    let c = B64_DEC_LUT[tail[2] as usize];
+                    let d = B64_DEC_LUT[tail[3] as usize];
+                    if ((c | d) & 0x80) == 0 {
+                        let v = ((a as u32) << 18)
+                            | ((b as u32) << 12)
+                            | ((c as u32) << 6)
+                            | (d as u32);
+                        out[full_out] = (v >> 16) as u8;
+                        out[full_out + 1] = (v >> 8) as u8;
+                        out[full_out + 2] = v as u8;
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|e| e.to_string())
+}
+
+/// Fast, zero-reallocation standard base64 encoder (~4 Wasm ops/input byte).
+pub fn fast_base64_encode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = vec![0u8; out_len];
+    let full_in = (bytes.len() / 3) * 3;
+    let full_out = (bytes.len() / 3) * 4;
+    for (inp, dst) in bytes[..full_in]
+        .chunks_exact(3)
+        .zip(out[..full_out].chunks_exact_mut(4))
+    {
+        let v = ((inp[0] as usize) << 16) | ((inp[1] as usize) << 8) | (inp[2] as usize);
+        dst[0] = B64_ENC_LUT[(v >> 18) & 63];
+        dst[1] = B64_ENC_LUT[(v >> 12) & 63];
+        dst[2] = B64_ENC_LUT[(v >> 6) & 63];
+        dst[3] = B64_ENC_LUT[v & 63];
+    }
+    let rem = &bytes[full_in..];
+    if rem.len() == 1 {
+        let v = (rem[0] as usize) << 16;
+        out[full_out] = B64_ENC_LUT[(v >> 18) & 63];
+        out[full_out + 1] = B64_ENC_LUT[(v >> 12) & 63];
+        out[full_out + 2] = b'=';
+        out[full_out + 3] = b'=';
+    } else if rem.len() == 2 {
+        let v = ((rem[0] as usize) << 16) | ((rem[1] as usize) << 8);
+        out[full_out] = B64_ENC_LUT[(v >> 18) & 63];
+        out[full_out + 1] = B64_ENC_LUT[(v >> 12) & 63];
+        out[full_out + 2] = B64_ENC_LUT[(v >> 6) & 63];
+        out[full_out + 3] = b'=';
+    }
+    // SAFETY: B64_ENC_LUT and '=' are pure ASCII.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Single-pass 64-bit SWAR hoister for large (>= 1 KiB) fields in MCP & REST JSON requests:
+/// `compiled_wasm_base64` (and aliases), `files`, `abi`, `layout`, and `l2_circuits`/`circuits`.
+/// Replaces their bodies with tiny sentinels so `serde_json` parses ~300 bytes instead of 80–250 KiB,
+/// while callers verify `serde_json` bound each exact field to its sentinel (zero parser differential).
+pub fn hoist_large_json_fields(json: &[u8]) -> Option<HoistedJson<'_>> {
+    if json.len() < 1024 {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum FieldSlot {
+        WasmB64,
+        Files,
+        Abi,
+        Layout,
+        L2Circuits,
+    }
+    const KEYS: &[(&[u8], FieldSlot)] = &[
+        (b"compiled_wasm_base64", FieldSlot::WasmB64),
+        (b"compiledWasmBase64", FieldSlot::WasmB64),
+        (b"compiled_solid_base64", FieldSlot::WasmB64),
+        (b"compiledSolidBase64", FieldSlot::WasmB64),
+        (b"bytecode_base64", FieldSlot::WasmB64),
+        (b"files", FieldSlot::Files),
+        (b"abi", FieldSlot::Abi),
+        (b"layout", FieldSlot::Layout),
+        (b"l2_circuits", FieldSlot::L2Circuits),
+        (b"circuits", FieldSlot::L2Circuits),
+    ];
+
+    let mut replacements: Vec<(usize, usize, &'static [u8])> = Vec::with_capacity(5);
+    let mut wasm_b64: Option<&[u8]> = None;
+    let mut files: Option<&[u8]> = None;
+    let mut abi: Option<&[u8]> = None;
+    let mut layout: Option<&[u8]> = None;
+    let mut l2_circuits: Option<&[u8]> = None;
+
+    let mut pos = 0usize;
+    while pos < json.len() {
+        let Some(rel) = find_quote(&json[pos..]) else {
+            break;
+        };
+        let quote_pos = pos + rel;
+        let key_start = quote_pos + 1;
+        if key_start >= json.len() {
+            break;
+        }
+        // Fast O(1) first-byte filter: c, b, f, a, l
+        let first = json[key_start];
+        let mut matched: Option<(usize, FieldSlot)> = None;
+        if matches!(first, b'c' | b'b' | b'f' | b'a' | b'l') {
+            for &(k, slot) in KEYS {
+                if json.len() > key_start + k.len()
+                    && &json[key_start..key_start + k.len()] == k
+                    && json[key_start + k.len()] == b'"'
+                {
+                    matched = Some((key_start + k.len() + 1, slot));
+                    break;
+                }
+            }
+        }
+        let Some((mut cur, slot)) = matched else {
+            // Skip past the entire JSON string literal so embedded quotes/keys inside string values
+            // (like `.for` source code or descriptions) are never mistaken for outer object keys!
+            pos = match skip_json_string(json, quote_pos) {
+                Some(next) => next,
+                None => break,
+            };
+            continue;
+        };
+        while cur < json.len() && json[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= json.len() || json[cur] != b':' {
+            pos = cur;
+            continue;
+        }
+        cur += 1;
+        while cur < json.len() && json[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= json.len() {
+            break;
+        }
+        match slot {
+            FieldSlot::WasmB64 if wasm_b64.is_none() && json[cur] == b'"' => {
+                let val_start = cur + 1;
+                let Some(vrel) = find_quote_or_backslash(&json[val_start..]) else {
+                    break;
+                };
+                if json[val_start + vrel] == b'"' {
+                    let val_end = val_start + vrel;
+                    if val_end - val_start >= 1024 {
+                        wasm_b64 = Some(&json[val_start..val_end]);
+                        replacements.push((val_start, val_end, FAST_B64_SENTINEL.as_bytes()));
+                    }
+                    pos = val_end + 1;
+                } else {
+                    pos = skip_json_string(json, cur).unwrap_or(json.len());
+                }
+            }
+            FieldSlot::Files if files.is_none() && json[cur] == b'{' => {
+                if let Some(end) = skip_balanced_json(json, cur, b'{', b'}') {
+                    if end - cur >= 1024 {
+                        files = Some(&json[cur..end]);
+                        replacements.push((cur, end, FAST_OBJ_SENTINEL.as_bytes()));
+                    }
+                    pos = end;
+                } else {
+                    pos = cur + 1;
+                }
+            }
+            FieldSlot::Abi if abi.is_none() && json[cur] == b'[' => {
+                if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
+                    if end - cur >= 1024 {
+                        abi = Some(&json[cur..end]);
+                        replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
+                    }
+                    pos = end;
+                } else {
+                    pos = cur + 1;
+                }
+            }
+            FieldSlot::Layout if layout.is_none() && (json[cur] == b'{' || json[cur] == b'[') => {
+                let (o, c, sent) = if json[cur] == b'{' {
+                    (b'{', b'}', FAST_OBJ_SENTINEL.as_bytes())
+                } else {
+                    (b'[', b']', FAST_ARR_SENTINEL.as_bytes())
+                };
+                if let Some(end) = skip_balanced_json(json, cur, o, c) {
+                    if end - cur >= 1024 {
+                        layout = Some(&json[cur..end]);
+                        replacements.push((cur, end, sent));
+                    }
+                    pos = end;
+                } else {
+                    pos = cur + 1;
+                }
+            }
+            FieldSlot::L2Circuits if l2_circuits.is_none() && json[cur] == b'[' => {
+                if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
+                    if end - cur >= 1024 {
+                        l2_circuits = Some(&json[cur..end]);
+                        replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
+                    }
+                    pos = end;
+                } else {
+                    pos = cur + 1;
+                }
+            }
+            _ => {
+                pos = cur;
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+
+    let removed: usize = replacements.iter().map(|(s, e, _)| e - s).sum();
+    let added: usize = replacements.iter().map(|(_, _, r)| r.len()).sum();
+    let mut patched = Vec::with_capacity(json.len() - removed + added);
+    let mut last = 0usize;
+    for (s, e, rep) in replacements {
+        patched.extend_from_slice(&json[last..s]);
+        patched.extend_from_slice(rep);
+        last = e;
+    }
+    patched.extend_from_slice(&json[last..]);
+
+    Some(HoistedJson {
+        patched,
+        wasm_b64,
+        files,
+        abi,
+        layout,
+        l2_circuits,
+    })
+}
+
+pub fn hoist_large_base64_field(json: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let h = hoist_large_json_fields(json)?;
+    let b64 = h.wasm_b64?;
+    Some((h.patched, b64))
+}
+
 #[derive(Deserialize)]
-struct CreateDeployIntentReq<'a> {
+pub(crate) struct CreateDeployIntentReq<'a> {
     #[serde(alias = "chainId")]
     chain_id: Option<u64>,
     #[serde(
@@ -165,7 +797,12 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         );
     }
 
-    let req: CreateDeployIntentReq<'_> = match serde_json::from_slice(raw_body) {
+    let hoisted = hoist_large_base64_field(raw_body);
+    let parse_slice = hoisted
+        .as_ref()
+        .map(|(p, _)| p.as_slice())
+        .unwrap_or(raw_body);
+    let req: CreateDeployIntentReq<'_> = match serde_json::from_slice(parse_slice) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -174,6 +811,26 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
             );
         }
     };
+    create_deploy_intent_parsed(
+        req,
+        hoisted.as_ref().map(|(_, b64)| *b64),
+        auth,
+        public_origin,
+    )
+}
+
+pub(crate) fn create_deploy_intent_parsed(
+    req: CreateDeployIntentReq<'_>,
+    hoisted_b64: Option<&[u8]>,
+    auth: &AuthContext,
+    public_origin: &str,
+) -> (u16, Value) {
+    if !auth.authenticated {
+        return (
+            401,
+            json!({ "error": "Authentication required to create a Honeypot deploy authorization link." }),
+        );
+    }
 
     let chain_id = req.chain_id.unwrap_or(4314);
     if chain_id == 4134 {
@@ -189,7 +846,21 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         );
     }
 
-    let raw_wasm = match base64::engine::general_purpose::STANDARD.decode(req.compiled_wasm_base64.trim()) {
+    let b64_bytes: &[u8] = if req.compiled_wasm_base64.as_ref() == FAST_B64_SENTINEL {
+        match hoisted_b64 {
+            Some(raw) => raw,
+            None => {
+                return (
+                    400,
+                    json!({ "error": "invalid base64 in compiled_wasm_base64" }),
+                );
+            }
+        }
+    } else {
+        req.compiled_wasm_base64.as_bytes()
+    };
+
+    let raw_wasm = match fast_base64_decode(b64_bytes) {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -258,9 +929,7 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         }
     };
 
-    let mut h = Sha3_256::new();
-    h.update(&raw_wasm);
-    let code_hash = hex::encode(h.finalize());
+    let code_hash = fast_sha3_256_hex(&raw_wasm);
     let code_size = raw_wasm.len() as u64;
     let est_fee = estimate_deploy_base_fee(code_size);
     let gas_limit = match req.gas_limit {
@@ -335,11 +1004,14 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
             }
         } else {
             // Local dev fallback when no S3 mount is attached
+            let fallback_b64 = std::str::from_utf8(b64_bytes)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| fast_base64_encode(&raw_wasm));
             if let Err(db_err) = db::put_raw(
                 TABLE_AUTH,
                 &format!("DEPLOY_PAYLOAD#{intent_id}"),
                 None,
-                req.compiled_wasm_base64.trim(),
+                &fallback_b64,
             ) {
                 return (
                     502,
@@ -395,6 +1067,80 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
                 "Then verify the contract source via `fortscan_verify_contract` (or `forc verify` with a temporary key from `fortscan_create_temp_api_key`) and share the Fortscan transaction & contract page links with the user."
             ]
         }),
+    )
+}
+
+/// Loads `(code_hash, code_size, raw_wasm_bytes)` for a previously staged deploy intent so
+/// `fortscan_verify_contract` can reuse the already-verified bytecode & SHA3-256 hash without
+/// re-decoding base64 or re-hashing 64 KiB of WASM inside a single 10M-fuel verification call.
+pub fn load_staged_intent_wasm(intent_id: &str) -> Option<(String, u64, Vec<u8>)> {
+    if !is_valid_intent_id(intent_id) {
+        return None;
+    }
+    let meta: DeployIntentMeta = db::get_json(
+        TABLE_AUTH,
+        &format!("DEPLOY_INTENT#{intent_id}"),
+        None,
+        true,
+    )
+    .ok()
+    .flatten()?;
+    let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
+    let raw_wasm = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
+        let ddb = dynamodb::DynamoConfig::from_env()?;
+        let bucket =
+            s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
+            .ok()
+            .flatten()
+    })?;
+    Some((meta.code_hash, meta.code_size, raw_wasm))
+}
+
+/// Low-fuel serializer for `GET /api/v1/deploy-intents/{id}` that splices the pure-ASCII
+/// base64 WASM payload directly into the serialized JSON object without running `serde_json`
+/// escape scanning over 87–350 KiB of base64 text.
+pub fn get_deploy_intent_bytes(
+    intent_id: &str,
+    include_payload: bool,
+    public_origin: &str,
+) -> (u16, Vec<u8>) {
+    if !include_payload {
+        let (st, val) = get_deploy_intent(intent_id, false, public_origin);
+        return (st, serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()));
+    }
+    let (st, meta_val) = get_deploy_intent(intent_id, false, public_origin);
+    if st != 200 {
+        return (
+            st,
+            serde_json::to_vec(&meta_val).unwrap_or_else(|_| b"{}".to_vec()),
+        );
+    }
+    let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
+    let wasm_bytes_opt = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
+        let ddb = dynamodb::DynamoConfig::from_env()?;
+        let bucket =
+            s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
+            .ok()
+            .flatten()
+    });
+    if let Some(raw_wasm) = wasm_bytes_opt {
+        let b64 = fast_base64_encode(&raw_wasm);
+        let mut bytes = serde_json::to_vec(&meta_val).unwrap_or_else(|_| b"{}".to_vec());
+        if bytes.last() == Some(&b'}') {
+            bytes.pop();
+            bytes.reserve(b64.len() + 32);
+            bytes.extend_from_slice(b",\"compiled_wasm_base64\":\"");
+            bytes.extend_from_slice(b64.as_bytes());
+            bytes.extend_from_slice(b"\"}");
+            return (200, bytes);
+        }
+    }
+    let (st_full, val_full) = get_deploy_intent(intent_id, true, public_origin);
+    (
+        st_full,
+        serde_json::to_vec(&val_full).unwrap_or_else(|_| b"{}".to_vec()),
     )
 }
 
@@ -460,8 +1206,7 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         });
 
         if let Some(raw_wasm) = wasm_bytes_opt {
-            out["compiled_wasm_base64"] =
-                json!(base64::engine::general_purpose::STANDARD.encode(&raw_wasm));
+            out["compiled_wasm_base64"] = json!(fast_base64_encode(&raw_wasm));
         } else {
             // Legacy JSON payload fallback
             let rel_path = format!("deploy-intents/{intent_id}.json");

@@ -217,7 +217,8 @@ pub fn tools_list() -> Value {
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
-                    "compiled_wasm_base64": { "type": "string", "description": "Base64-encoded WASI P2 .wasm component or .solid artifact compiled by forc" },
+                    "deploy_intent_id": { "type": "string", "description": "Optional staged `dep_...` intent ID from `fortscan_create_deploy_intent` to reuse its already-hashed WASM bytecode for `code_hash` matching and `l2_circuits` `verifier_id_hex` pinning without re-uploading base64 (recommended for >40 KiB contracts with large ABIs and L2 circuits)" },
+                    "compiled_wasm_base64": { "type": "string", "description": "Base64-encoded WASI P2 .wasm component or .solid artifact compiled by forc (optional if `deploy_intent_id` or `code_hash` is supplied)" },
                     "code_hash": { "type": "string", "description": "Optional 64-hex SHA3-256 on-chain code_hash" },
                     "abi": { "description": "Optional FIP-4 JSON ABI" },
                     "layout": { "description": "Optional forlica-slots-v1 storage layout manifest" },
@@ -1245,14 +1246,62 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
     }
 }
 
-#[derive(Deserialize)]
+enum ParsedToolArgs<'a> {
+    DeployIntent(deploy_intent::CreateDeployIntentReq<'a>),
+    VerifyContract(verify::VerifyRequest<'a>),
+    Raw(&'a RawValue),
+}
+
 struct RpcParams<'a> {
-    #[serde(default)]
     name: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow)]
-    arguments: Option<&'a RawValue>,
-    #[serde(default)]
+    arguments: Option<ParsedToolArgs<'a>>,
     uri: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RpcParams<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ParamsVisitor;
+        impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
+            type Value = RpcParams<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON-RPC params object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name: Option<std::borrow::Cow<'de, str>> = None;
+                let mut arguments: Option<ParsedToolArgs<'de>> = None;
+                let mut uri: Option<std::borrow::Cow<'de, str>> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => {
+                            name = Some(map.next_value()?);
+                        }
+                        "uri" => {
+                            uri = Some(map.next_value()?);
+                        }
+                        "arguments" => {
+                            // Single-pass typed parse for large payload tools when `name` precedes `arguments`,
+                            // avoiding double-scanning 20–150 KiB of `.for` / `abi` / `l2_circuits` JSON!
+                            let parsed = match name.as_deref() {
+                                Some("fortscan_create_deploy_intent") => {
+                                    ParsedToolArgs::DeployIntent(map.next_value()?)
+                                }
+                                Some("fortscan_verify_contract") => {
+                                    ParsedToolArgs::VerifyContract(map.next_value()?)
+                                }
+                                _ => ParsedToolArgs::Raw(map.next_value()?),
+                            };
+                            arguments = Some(parsed);
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(RpcParams { name, arguments, uri })
+            }
+        }
+        deserializer.deserialize_map(ParamsVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1332,7 +1381,14 @@ fn serialize_jsonrpc_value_result(req_id: &RawValue, result: &Value) -> Vec<u8> 
 
 /// Processes a JSON-RPC 2.0 Streamable HTTP MCP request and returns `(http_status, Option<raw_json_bytes>)`.
 pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str) -> (u16, Option<Vec<u8>>) {
-    let parsed: JsonRpcEnvelope<'_> = match serde_json::from_slice(req_bytes) {
+    let hoisted = deploy_intent::hoist_large_json_fields(req_bytes);
+    let parse_slice = hoisted
+        .as_ref()
+        .map(|h| h.patched.as_slice())
+        .unwrap_or(req_bytes);
+    let hoisted_b64 = hoisted.as_ref().and_then(|h| h.wasm_b64);
+
+    let parsed: JsonRpcEnvelope<'_> = match serde_json::from_slice(parse_slice) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -1440,18 +1496,43 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
             }
         }
         "tools/call" => {
-            let call_name = parsed
-                .params
-                .as_ref()
-                .and_then(|p| p.name.as_deref())
-                .unwrap_or("");
-            let call_arguments = parsed.params.as_ref().and_then(|p| p.arguments);
+            let Some(params) = parsed.params else {
+                return (
+                    200,
+                    Some(serialize_jsonrpc_value_result(
+                        req_id,
+                        &mcp_tool_err("missing `params` in tools/call"),
+                    )),
+                );
+            };
+            let call_name = params.name.as_deref().unwrap_or("");
+            let call_arguments = params.arguments;
 
             if call_name == "fortscan_verify_contract" {
-                let raw_args = call_arguments
-                    .map(|a| a.get().as_bytes())
-                    .unwrap_or(b"{}");
-                let (st, res) = verify::verify_and_publish_bytes(raw_args, auth);
+                let (st, res) = match call_arguments {
+                    Some(ParsedToolArgs::VerifyContract(vreq)) => {
+                        verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), None, auth)
+                    }
+                    Some(ParsedToolArgs::Raw(raw)) => {
+                        let raw_bytes = raw.get().as_bytes();
+                        match serde_json::from_slice::<verify::VerifyRequest<'_>>(raw_bytes) {
+                            Ok(vreq) => verify::verify_and_publish_parsed(
+                                vreq,
+                                hoisted.as_ref(),
+                                Some(raw_bytes),
+                                auth,
+                            ),
+                            Err(e) => (
+                                400,
+                                json!({ "verified": false, "error": format!("invalid verification JSON payload: {e}") }),
+                            ),
+                        }
+                    }
+                    _ => (
+                        400,
+                        json!({ "verified": false, "error": "missing verification arguments" }),
+                    ),
+                };
                 let tool_val = if (200..300).contains(&st) {
                     mcp_tool_ok(res)
                 } else {
@@ -1469,10 +1550,36 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
             }
 
             if call_name == "fortscan_create_deploy_intent" {
-                let raw_args = call_arguments
-                    .map(|a| a.get().as_bytes())
-                    .unwrap_or(b"{}");
-                let (st, res) = deploy_intent::create_deploy_intent(raw_args, auth, public_origin);
+                let (st, res) = match call_arguments {
+                    Some(ParsedToolArgs::DeployIntent(dreq)) => {
+                        deploy_intent::create_deploy_intent_parsed(
+                            dreq,
+                            hoisted_b64,
+                            auth,
+                            public_origin,
+                        )
+                    }
+                    Some(ParsedToolArgs::Raw(raw)) => {
+                        match serde_json::from_slice::<deploy_intent::CreateDeployIntentReq<'_>>(
+                            raw.get().as_bytes(),
+                        ) {
+                            Ok(dreq) => deploy_intent::create_deploy_intent_parsed(
+                                dreq,
+                                hoisted_b64,
+                                auth,
+                                public_origin,
+                            ),
+                            Err(e) => (
+                                400,
+                                json!({ "error": format!("invalid deploy intent JSON: {e}") }),
+                            ),
+                        }
+                    }
+                    _ => (
+                        400,
+                        json!({ "error": "missing deploy intent arguments" }),
+                    ),
+                };
                 let tool_val = if (200..300).contains(&st) {
                     mcp_tool_ok(res)
                 } else {
@@ -1489,8 +1596,13 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
             }
 
+            let raw_args_opt = match call_arguments {
+                Some(ParsedToolArgs::Raw(r)) => Some(r),
+                _ => None,
+            };
+
             if call_name == "fortscan_get_verified_source" {
-                let args: Value = call_arguments
+                let args: Value = raw_args_opt
                     .and_then(|a| serde_json::from_str(a.get()).ok())
                     .unwrap_or_else(|| json!({}));
                 let chain_id = match parse_chain_id(&args) {
@@ -1570,7 +1682,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 };
             }
 
-            let tool_args: Value = call_arguments
+            let tool_args: Value = raw_args_opt
                 .and_then(|a| serde_json::from_str(a.get()).ok())
                 .unwrap_or_else(|| json!({}));
             let result = execute_tool(call_name, &tool_args, auth, public_origin);
@@ -1778,7 +1890,7 @@ When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zer
    - The tool returns an **`authorize_url`**: `https://honeypot.grexie.com/deploy?intent=dep_...` (valid 30 minutes).
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
-5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `compiled_wasm_base64`, `abi`, `layout`, and for contracts with `shielded external` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; every circuit's `verifier_id_hex` is validated against the deployed WASM bytecode) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
+5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `shielded external` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 64 KiB contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
 
 ### Alternative: Headless REST Verification (`POST /api/v1/verify`)
 
