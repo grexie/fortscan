@@ -448,7 +448,7 @@ export const DevelopersPage: React.FC = () => {
                   value={keyScopeMode}
                   onChange={(e) => setKeyScopeMode(e.target.value as "verify" | "read")}
                   disabled={atKeyCap || creatingKey}
-                  className="fs-input w-auto font-mono text-[12px]"
+                  className="fs-input w-auto text-[12.5px]"
                 >
                   <option value="verify">read + verify (120/min, 5 verify/min)</option>
                   <option value="read">read only (60/min)</option>
@@ -693,14 +693,16 @@ export const DevelopersPage: React.FC = () => {
 
       {/* MCP Config + Obvious Agent Skill Side-by-Side */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="fs-card overflow-hidden">
-          <div className="fs-card-header">
+        <div className="fs-card flex flex-col overflow-hidden">
+          <div className="fs-card-header gap-3">
             <span className="text-[13px] font-semibold text-[#111113] dark:text-white">
               MCP Config (Passkey OAuth 2.1 Ceremony — No Static Key Needed)
             </span>
-            <CopyButton value={MCP_CONFIG} label="Copy JSON" />
+            <div className="shrink-0 whitespace-nowrap">
+              <CopyButton value={MCP_CONFIG} label="Copy JSON" />
+            </div>
           </div>
-          <pre className="overflow-auto bg-[#0F1117] p-4 font-mono text-[11.5px] leading-relaxed text-[#E6EDF3]">
+          <pre className="flex-1 overflow-auto bg-[#0F1117] p-4 font-mono text-[11.5px] leading-relaxed text-[#E6EDF3]">
             {MCP_CONFIG}
           </pre>
           <div className="border-t border-[#E5E5E0] bg-[#FAFAF8] px-4 py-2.5 text-[12px] text-[#52525B] dark:border-[#242830] dark:bg-[#14171D] dark:text-[#9CA3AF]">
@@ -710,13 +712,13 @@ export const DevelopersPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="fs-card overflow-hidden">
-          <div className="fs-card-header">
+        <div className="fs-card flex flex-col overflow-hidden">
+          <div className="fs-card-header gap-3">
             <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#111113] dark:text-white">
-              <BookOpen className="h-3.5 w-3.5 text-[#4E2A9E] dark:text-[#C4B5FD]" />
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#4E2A9E] dark:text-[#C4B5FD]" />
               Agent Skill (<code>/skill/SKILL.md</code> &amp; MCP Resource)
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
               <a
                 href="/skill/SKILL.md"
                 target="_blank"
@@ -728,7 +730,7 @@ export const DevelopersPage: React.FC = () => {
               <CopyButton value={SKILL_INSTALL_SNIPPET} label="Copy" />
             </div>
           </div>
-          <pre className="overflow-auto bg-[#0F1117] p-4 font-mono text-[11.5px] leading-relaxed text-[#E6EDF3]">
+          <pre className="flex-1 overflow-auto bg-[#0F1117] p-4 font-mono text-[11.5px] leading-relaxed text-[#E6EDF3]">
             {SKILL_INSTALL_SNIPPET}
           </pre>
           <div className="border-t border-[#E5E5E0] bg-[#FAFAF8] px-4 py-2.5 text-[12px] text-[#52525B] dark:border-[#242830] dark:bg-[#14171D] dark:text-[#9CA3AF]">
