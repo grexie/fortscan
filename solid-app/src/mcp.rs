@@ -284,9 +284,10 @@ pub fn tools_list() -> Value {
                     "name": { "type": "string", "description": "Contract display name shown on Honeypot authorization screen" },
                     "symbol": { "type": "string", "description": "Optional token symbol" },
                     "description": { "type": "string", "description": "Optional short description of what the contract does" },
-                    "gas_limit": { "type": "integer", "default": 5000000 },
+                    "gas_limit": { "type": "integer", "default": 5000000, "description": "Deployment gas limit (500,000..=50,000,000, default 5,000,000)" },
+                    "init_gas_limit": { "type": "integer", "default": 5000000, "description": "Optional gas limit for the follow-up constructor init (0x00000000) call (100,000..=10,000,000, default 5,000,000)" },
                     "deploy_salt_hex": { "type": "string", "description": "Optional 32-byte (64-hex) deterministic deploy salt" },
-                    "init_calldata_hex": { "type": "string", "description": "Optional FIP-4 constructor `init` (0x00000000) calldata hex" },
+                    "init_calldata_hex": { "type": "string", "description": "Optional FIP-4 constructor calldata hex — MUST include the 4-byte `0x00000000` init selector prefix (e.g. `0x00000000` for zero-arg constructor, or `0x00000000` + FIP-4 encoded arguments)." },
                     "creator_only_init": { "type": "boolean", "description": "Lock `0x00000000` init strictly to the deployer's scoped caller_tag via FORTDEP1 envelope (defaults true when init_calldata_hex is provided)" }
                 },
                 "required": ["compiled_wasm_base64", "name"]
@@ -1774,7 +1775,7 @@ When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zer
 
 1. **Compile locally** with `forc build Contract.for --storage slots --out Contract.wasm --abi Contract.abi.json --layout Contract.layout.json`.
 2. **Stage a deploy intent via MCP `fortscan_create_deploy_intent`:**
-   - Pass `chain_id` (`4314` or `4134`), `compiled_wasm_base64` (base64 of `Contract.wasm`), `name`, optional `symbol`, `description`, `init_calldata_hex`, and `creator_only_init`.
+   - Pass `chain_id` (`4314` or `4134`), `compiled_wasm_base64` (base64 of `Contract.wasm`), `name`, optional `symbol`, `description`, `init_calldata_hex` (**MUST start with the 4-byte `0x00000000` init selector**, e.g. `0x00000000` + FIP-4 encoded constructor args), optional `init_gas_limit` (default `5000000`), and `creator_only_init`.
    - The tool returns an **`authorize_url`**: `https://honeypot.grexie.com/deploy?intent=dep_...` (valid 30 minutes).
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.

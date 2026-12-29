@@ -36,6 +36,8 @@ pub struct DeployIntentMeta {
     pub code_size: u64,
     pub estimated_fee_base_units: String,
     pub gas_limit: u64,
+    #[serde(default)]
+    pub init_gas_limit: Option<u64>,
     pub deploy_salt_hex: Option<String>,
     pub init_calldata_hex: Option<String>,
     pub creator_only_init: bool,
@@ -65,6 +67,8 @@ struct CreateDeployIntentReq {
     description: Option<String>,
     #[serde(alias = "gasLimit")]
     gas_limit: Option<u64>,
+    #[serde(alias = "initGasLimit")]
+    init_gas_limit: Option<u64>,
     #[serde(alias = "deploySaltHex")]
     deploy_salt_hex: Option<String>,
     #[serde(alias = "initCalldataHex", alias = "init_args_hex", alias = "initArgsHex")]
@@ -220,15 +224,36 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
 
     let init_calldata_hex = match req.init_calldata_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => match clean_hex_var(s, 65_536) {
-            Some(clean) => Some(clean),
+            Some(clean) => {
+                if !clean.starts_with("00000000") {
+                    return (
+                        400,
+                        json!({
+                            "error": "init_calldata_hex must begin with the 4-byte FIP-4 init selector `0x00000000` (e.g. `0x00000000` for a zero-arg constructor, or `0x00000000` + encoded constructor args)."
+                        }),
+                    );
+                }
+                Some(clean)
+            }
             None => {
                 return (
                     400,
-                    json!({ "error": "init_calldata_hex must be valid even-length hex (<= 64 KiB)" }),
+                    json!({ "error": "init_calldata_hex must be valid even-length hex starting with 0x00000000 (<= 64 KiB)" }),
                 );
             }
         },
         None => None,
+    };
+
+    let init_gas_limit = match req.init_gas_limit {
+        None => None,
+        Some(g) if (100_000..=10_000_000).contains(&g) => Some(g),
+        Some(g) => {
+            return (
+                400,
+                json!({ "error": format!("init_gas_limit must be between 100000 and 10000000 (got {g})") }),
+            );
+        }
     };
 
     let mut h = Sha3_256::new();
@@ -275,6 +300,7 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         code_size,
         estimated_fee_base_units: est_fee.to_string(),
         gas_limit,
+        init_gas_limit,
         deploy_salt_hex: deploy_salt_hex.clone(),
         init_calldata_hex: init_calldata_hex.clone(),
         creator_only_init,
@@ -374,6 +400,7 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
             "code_size": code_size,
             "estimated_fee_base_units": est_fee.to_string(),
             "gas_limit": gas_limit,
+            "init_gas_limit": init_gas_limit.unwrap_or(5_000_000),
             "creator_only_init": creator_only_init,
             "expires_at_epoch_s": expires_at_s,
             "expires_at": format_iso_utc(expires_at_s),
@@ -419,6 +446,7 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         "code_size": meta.code_size,
         "estimated_fee_base_units": meta.estimated_fee_base_units,
         "gas_limit": meta.gas_limit,
+        "init_gas_limit": meta.init_gas_limit.unwrap_or(5_000_000),
         "deploy_salt_hex": meta.deploy_salt_hex,
         "init_calldata_hex": meta.init_calldata_hex,
         "creator_only_init": meta.creator_only_init,
