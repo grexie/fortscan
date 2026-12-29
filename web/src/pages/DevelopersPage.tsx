@@ -696,7 +696,7 @@ export const DevelopersPage: React.FC = () => {
         <div className="fs-card flex flex-col overflow-hidden">
           <div className="fs-card-header gap-3">
             <span className="text-[13px] font-semibold text-[#111113] dark:text-white">
-              MCP Config (Passkey OAuth 2.1 Ceremony — No Static Key Needed)
+              MCP Config
             </span>
             <div className="shrink-0 whitespace-nowrap">
               <CopyButton value={MCP_CONFIG} label="Copy JSON" />
