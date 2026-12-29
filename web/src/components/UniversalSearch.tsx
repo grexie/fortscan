@@ -14,7 +14,7 @@ export const UniversalSearch: React.FC<{
   variant = "hero",
   placeholder = "Search by address, transaction hash, block, token, tag32, or commitment",
 }) => {
-  const { chainId } = useApp();
+  const { chainId, netPath } = useApp();
   const navigate = useNavigate();
   const [filter, setFilter] = useState<SearchFilter>("all");
   const [query, setQuery] = useState("");
@@ -72,7 +72,7 @@ export const UniversalSearch: React.FC<{
     if (hits.length > 0) {
       setOpen(false);
       setQuery("");
-      navigate(hits[0].route);
+      navigate(netPath(hits[0].route));
       return;
     }
     setLoading(true);
@@ -81,7 +81,7 @@ export const UniversalSearch: React.FC<{
       if (res.length > 0) {
         setOpen(false);
         setQuery("");
-        navigate(res[0].route);
+        navigate(netPath(res[0].route));
       } else {
         setHits([]);
         setOpen(true);
@@ -178,7 +178,7 @@ export const UniversalSearch: React.FC<{
                     onClick={() => {
                       setOpen(false);
                       setQuery("");
-                      navigate(hit.route);
+                      navigate(netPath(hit.route));
                     }}
                     className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[#FAFAF8] dark:hover:bg-[#1C1F27]"
                   >

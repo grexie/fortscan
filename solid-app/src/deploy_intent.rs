@@ -372,6 +372,7 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
     let now_s = db::now_epoch_s();
     let expired = meta.status == "pending" && now_s > meta.expires_at_s;
 
+    let net_slug = if meta.chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
     let mut out = json!({
         "intent_id": meta.intent_id,
         "status": if expired { "expired" } else { meta.status.as_str() },
@@ -392,8 +393,8 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         "tx_hash": meta.tx_hash,
         "contract_address": meta.contract_address,
         "init_tx_hash": meta.init_tx_hash,
-        "tx_url": meta.tx_hash.as_ref().map(|h| format!("{public_origin}/tx/{h}")),
-        "contract_url": meta.contract_address.as_ref().map(|a| format!("{public_origin}/contract/{a}")),
+        "tx_url": meta.tx_hash.as_ref().map(|h| format!("{public_origin}/{net_slug}/tx/{h}")),
+        "contract_url": meta.contract_address.as_ref().map(|a| format!("{public_origin}/{net_slug}/contract/{a}")),
         "authorize_url": format!("{HONEYPOT_BASE_URL}/deploy?intent={}", meta.intent_id),
     });
 
@@ -483,8 +484,9 @@ pub fn complete_deploy_intent(intent_id: &str, raw_body: &[u8], public_origin: &
         return (500, json!({ "error": format!("failed to update deploy intent: {e}") }));
     }
 
-    let tx_url = format!("{public_origin}/tx/{tx_hash}");
-    let contract_url = format!("{public_origin}/contract/{addr}");
+    let net_slug = if meta.chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
+    let tx_url = format!("{public_origin}/{net_slug}/tx/{tx_hash}");
+    let contract_url = format!("{public_origin}/{net_slug}/contract/{addr}");
     (
         200,
         json!({

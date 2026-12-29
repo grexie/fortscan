@@ -44,7 +44,7 @@ export const ContractDetailPage: React.FC = () => {
   const { addr = "" } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const { chainId, viewSession, connectViewSession } = useApp();
+  const { chainId, netPath, viewSession, connectViewSession } = useApp();
 
   const initialTab = (): ContractTabId => {
     const h = location.hash.replace(/^#/, "") as ContractTabId;
@@ -285,7 +285,7 @@ export const ContractDetailPage: React.FC = () => {
           Implementation:{" "}
           <HashText
             value={codeInfo.proxy.implementation.address}
-            to={`/contract/${codeInfo.proxy.implementation.address}`}
+            to={netPath(`/contract/${codeInfo.proxy.implementation.address}`)}
           />
         </div>
       )}
@@ -328,7 +328,7 @@ export const ContractDetailPage: React.FC = () => {
               More Info
             </span>
             {!isVerified && (
-              <Link to={`/verify?address=${addr}`} className="fs-link text-[12px] font-medium">
+              <Link to={netPath(`/verify?address=${addr}`)} className="fs-link text-[12px] font-medium">
                 Verify Source →
               </Link>
             )}
@@ -338,7 +338,7 @@ export const ContractDetailPage: React.FC = () => {
               <div className="fs-label">Deploy Block & Storage Mode</div>
               <div className="mt-0.5 flex items-center gap-2 font-mono text-[12.5px]">
                 {meta?.deploy_height ? (
-                  <Link to={`/block/${meta.deploy_height}`} className="fs-link">
+                  <Link to={netPath(`/block/${meta.deploy_height}`)} className="fs-link">
                     Block #{meta.deploy_height.toLocaleString()}
                   </Link>
                 ) : (
@@ -667,7 +667,7 @@ export const ContractDetailPage: React.FC = () => {
                               </div>
                             </td>
                             <td className="font-mono tabular-nums">
-                              <Link to={`/block/${h.last_height}`} className="fs-link">
+                              <Link to={netPath(`/block/${h.last_height}`)} className="fs-link">
                                 #{h.last_height.toLocaleString()}
                               </Link>
                             </td>
@@ -748,7 +748,7 @@ export const ContractDetailPage: React.FC = () => {
                   <Download className="h-3.5 w-3.5" />
                   Export FIP-4 ABI
                 </button>
-                <Link to={`/verify?address=${addr}`} className="fs-btn-primary">
+                <Link to={netPath(`/verify?address=${addr}`)} className="fs-btn-primary">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {isVerified ? "Re-Verify" : "Verify Source"}
                 </Link>

@@ -65,6 +65,55 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
   },
 };
 
+export function networkSlug(chainId: ChainId): "mainnet" | "testnet-maranaia" {
+  return chainId === 4134 ? "mainnet" : "testnet-maranaia";
+}
+
+export function chainIdFromSlug(slug: string | undefined): ChainId | null {
+  if (!slug) return null;
+  const s = slug.toLowerCase();
+  if (s === "mainnet") return 4134;
+  if (s === "testnet-maranaia") return 4314;
+  return null;
+}
+
+export function chainIdFromPath(pathname: string): ChainId | null {
+  const seg = pathname.replace(/^\/+/, "").split("/")[0];
+  return chainIdFromSlug(seg);
+}
+
+export function stripNetworkPrefix(pathname: string): string {
+  const m = pathname.match(/^\/(mainnet|testnet-maranaia)(\/.*)?$/i);
+  if (!m) return pathname || "/";
+  return m[2] && m[2].length > 0 ? m[2] : "/";
+}
+
+export function netPath(chainId: ChainId, subPath: string): string {
+  if (!subPath || subPath.startsWith("#") || /^https?:\/\//i.test(subPath)) {
+    return subPath;
+  }
+  const slug = networkSlug(chainId);
+  if (/^\/(mainnet|testnet-maranaia)(\/|$|\?|#)/i.test(subPath)) {
+    return subPath;
+  }
+  const normalized = subPath.startsWith("/") ? subPath : `/${subPath}`;
+  if (normalized === "/") {
+    return `/${slug}`;
+  }
+  return `/${slug}${normalized}`;
+}
+
+export function switchNetworkPath(
+  pathname: string,
+  search: string,
+  hash: string,
+  targetChainId: ChainId
+): string {
+  const clean = stripNetworkPrefix(pathname);
+  const nextBase = netPath(targetChainId, clean);
+  return `${nextBase}${search || ""}${hash || ""}`;
+}
+
 export interface SeedContractInfo {
   address: string;
   name: string;

@@ -8,7 +8,7 @@ import { formatUnits } from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
 
 export const TxsPage: React.FC = () => {
-  const { latestTxs, freshTxHashes, loadingTip, refreshTip, decryptedCache } = useApp();
+  const { netPath, latestTxs, freshTxHashes, loadingTip, refreshTip, decryptedCache } = useApp();
   const [filter, setFilter] = useState<"all" | "transfer" | "contract" | "deploy">("all");
 
   const filtered = latestTxs.filter((tx) => {
@@ -99,7 +99,7 @@ export const TxsPage: React.FC = () => {
                         </span>
                       </td>
                       <td className="font-mono tabular-nums">
-                        <Link to={`/block/${tx.block_height}`} className="fs-link">
+                        <Link to={netPath(`/block/${tx.block_height}`)} className="fs-link">
                           {tx.block_height.toLocaleString()}
                         </Link>
                       </td>

@@ -32,7 +32,7 @@ contract ExampleToken {
 
 export const VerifyPage: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const { chainId } = useApp();
+  const { chainId, netPath } = useApp();
   const [address, setAddress] = useState(searchParams.get("address") || "");
   const [forcVersion, setForcVersion] = useState("v0.8.3");
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
@@ -304,7 +304,7 @@ export const VerifyPage: React.FC = () => {
           )}
           {result.verified && (
             <Link
-              to={`/contract/${address.trim().toLowerCase()}#code`}
+              to={netPath(`/contract/${address.trim().toLowerCase()}#code`)}
               className="fs-btn-primary mt-3 inline-flex"
             >
               View Verified Contract →

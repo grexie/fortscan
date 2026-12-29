@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
-import { NETWORKS, type ChainId } from "../api/networks";
+import { NETWORKS, stripNetworkPrefix, type ChainId } from "../api/networks";
 import { UniversalSearch } from "./UniversalSearch";
 
 const NAV_LINKS = [
@@ -29,6 +29,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     chainId,
     network,
     setChainId,
+    netPath,
     theme,
     toggleTheme,
     rpcError,
@@ -44,13 +45,14 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   } = useApp();
 
   const location = useLocation();
-  const isHome = location.pathname === "/";
+  const cleanPath = stripNetworkPrefix(location.pathname);
+  const isHome = cleanPath === "/";
   const showMainnetComingSoon =
     !network.live &&
-    !location.pathname.startsWith("/developers") &&
-    !location.pathname.startsWith("/api") &&
-    !location.pathname.startsWith("/oauth") &&
-    !location.pathname.startsWith("/verify");
+    !cleanPath.startsWith("/developers") &&
+    !cleanPath.startsWith("/api") &&
+    !cleanPath.startsWith("/oauth") &&
+    !cleanPath.startsWith("/verify");
   const [netOpen, setNetOpen] = useState(false);
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -80,7 +82,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       <header className="sticky top-0 z-40 border-b border-[#E5E5E0] bg-white/95 backdrop-blur dark:border-[#262932] dark:bg-[#0E0F12]/95">
         <div className="fs-container flex h-[64px] items-center justify-between gap-4">
           <div className="flex items-center gap-7">
-            <Link to="/" className="flex items-center gap-2.5">
+            <Link to={netPath("/")} className="flex items-center gap-2.5">
               <img
                 src="/logo.png"
                 alt="Fortitude"
@@ -97,7 +99,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               {NAV_LINKS.map((item) => (
                 <NavLink
                   key={item.to}
-                  to={item.to}
+                  to={netPath(item.to)}
                   className={({ isActive }) =>
                     `text-[14px] transition-colors ${
                       isActive
@@ -219,7 +221,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               ].map((item) => (
                 <Link
                   key={item.to}
-                  to={item.to}
+                  to={netPath(item.to)}
                   className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
                 >
                   {item.label}
@@ -310,11 +312,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 Explorer
               </div>
               <ul className="mt-3 space-y-2 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-                <li><Link to="/blocks" className="hover:text-[#111113] dark:hover:text-white">Finalized Blocks</Link></li>
-                <li><Link to="/txs" className="hover:text-[#111113] dark:hover:text-white">Transactions</Link></li>
-                <li><Link to="/contracts" className="hover:text-[#111113] dark:hover:text-white">Verified Contracts</Link></li>
-                <li><Link to="/validators" className="hover:text-[#111113] dark:hover:text-white">Validators</Link></li>
-                <li><Link to="/supply" className="hover:text-[#111113] dark:hover:text-white">Certified Supply</Link></li>
+                <li><Link to={netPath("/blocks")} className="hover:text-[#111113] dark:hover:text-white">Finalized Blocks</Link></li>
+                <li><Link to={netPath("/txs")} className="hover:text-[#111113] dark:hover:text-white">Transactions</Link></li>
+                <li><Link to={netPath("/contracts")} className="hover:text-[#111113] dark:hover:text-white">Verified Contracts</Link></li>
+                <li><Link to={netPath("/validators")} className="hover:text-[#111113] dark:hover:text-white">Validators</Link></li>
+                <li><Link to={netPath("/supply")} className="hover:text-[#111113] dark:hover:text-white">Certified Supply</Link></li>
               </ul>
             </div>
 
@@ -336,8 +338,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 Developers
               </div>
               <ul className="mt-3 space-y-2 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-                <li><Link to="/verify" className="hover:text-[#111113] dark:hover:text-white">Verify Contract Source</Link></li>
-                <li><Link to="/developers" className="hover:text-[#111113] dark:hover:text-white">API and MCP Docs</Link></li>
+                <li><Link to={netPath("/verify")} className="hover:text-[#111113] dark:hover:text-white">Verify Contract Source</Link></li>
+                <li><Link to={netPath("/developers")} className="hover:text-[#111113] dark:hover:text-white">API and MCP Docs</Link></li>
                 <li><a href="https://github.com/grexie/fortscan" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortscan GitHub</a></li>
                 <li><a href="https://github.com/grexie/fortitude" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortitude GitHub</a></li>
               </ul>

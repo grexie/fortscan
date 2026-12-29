@@ -1249,9 +1249,9 @@ forc verify fort1... Token.for \
 
 ## 5. Mandatory Post-Deployment User Links
 
-After **every** contract deployment or verification, **ALWAYS** present the user with clickable Fortscan links to inspect the result:
+After **every** contract deployment or verification, **ALWAYS** present the user with clickable network-prefixed Fortscan links (`testnet-maranaia` for Chain `4314`, `mainnet` for Chain `4134`) to inspect the result:
 
-- **Transaction Page:** `https://fortscan.grexie.com/tx/<tx_hash>`
-- **Contract Page:** `https://fortscan.grexie.com/contract/<fort1_address>`
-- **Verified Source & ABI Tab:** `https://fortscan.grexie.com/contract/<fort1_address>#code`
+- **Transaction Page:** `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/tx/<tx_hash>`
+- **Contract Page:** `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<fort1_address>`
+- **Verified Source & ABI Tab:** `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<fort1_address>#code`
 "#;

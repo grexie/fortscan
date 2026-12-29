@@ -283,7 +283,7 @@ const WriteMethodCard: React.FC<{
   index: number;
   decimals: number;
 }> = ({ chainId, address, method, index, decimals }) => {
-  const { requestWriteCall } = useApp();
+  const { requestWriteCall, netPath } = useApp();
   const [open, setOpen] = useState(index === 0);
   const publicInputs = method.inputs.filter((i) => !i.private);
   const [inputs, setInputs] = useState<string[]>(() => publicInputs.map(() => ""));
@@ -437,7 +437,7 @@ const WriteMethodCard: React.FC<{
                 <CheckCircle2 className="h-4 w-4" />
                 Tx {receipt.status.toUpperCase()}
               </div>
-              <Link to={`/tx/${receipt.txHash.replace(/^0x/i, "")}`} className="font-mono underline">
+              <Link to={netPath(`/tx/${receipt.txHash.replace(/^0x/i, "")}`)} className="font-mono underline">
                 {receipt.txHash}
               </Link>
             </div>

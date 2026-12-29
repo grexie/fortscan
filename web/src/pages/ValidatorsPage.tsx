@@ -9,7 +9,7 @@ import { PrivacyBadge } from "../components/PrivacyBadge";
 import { formatUnits } from "../codec/fip4";
 
 export const ValidatorsPage: React.FC = () => {
-  const { chainId, network, status } = useApp();
+  const { chainId, network, netPath, status } = useApp();
   const [validators, setValidators] = useState<ValidatorsResponse | null>(null);
   const [committee, setCommittee] = useState<CommitteeResponse | null>(null);
   const [storageNet, setStorageNet] = useState<Record<string, any> | null>(null);
@@ -65,7 +65,7 @@ export const ValidatorsPage: React.FC = () => {
           </h1>
           <PrivacyBadge kind="certified" />
         </div>
-        <Link to="/supply" className="fs-btn-secondary">
+        <Link to={netPath("/supply")} className="fs-btn-secondary">
           FIP-104 Supply →
         </Link>
       </div>

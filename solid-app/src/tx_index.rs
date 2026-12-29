@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 pub const TABLE_TXS: &str = "fortscan_txs";
 const STORE_SK: &str = "recent_v2";
 const MAX_STORED_TXS: usize = 200;
-const RPC_BLOCK_SPAN: u64 = 10;
+const RPC_BLOCK_SPAN: u64 = 6;
 const LOG_SWEEP_SPAN: u64 = 1_000;
 const MAX_BLOCK_CALLS_PER_REQ: usize = 2;
 
@@ -501,11 +501,11 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
         // 3. Hydrate pending historical clusters (up to remaining `MAX_BLOCK_CALLS_PER_REQ` budget,
         //    each <= 8 blocks ≈ 520 KB — safely fast and well inside Wasm fuel limits!)
         while store.txs.len() < desired_target && block_calls < MAX_BLOCK_CALLS_PER_REQ {
-            let Some((lo, hi)) = pop_next_cluster(&mut store.pending_heights, 8) else {
+            let Some((lo, hi)) = pop_next_cluster(&mut store.pending_heights, 6) else {
                 break;
             };
-            // Expand cluster slightly (up to 8 blocks) to also pick up adjacent deploy/init txs
-            let exp_lo = hi.saturating_sub(7).min(lo).max(1);
+            // Expand cluster slightly (up to 6 blocks) to also pick up adjacent deploy/init txs
+            let exp_lo = hi.saturating_sub(5).min(lo).max(1);
             match fetch_blocks_range(chain_id, exp_lo, hi) {
                 Ok(found) => {
                     if !found.is_empty() {

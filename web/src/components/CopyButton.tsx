@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { Link } from "react-router-dom";
 import { shortenHash } from "../codec/fip4";
+import { useApp } from "../context/AppContext";
 
 export const CopyButton: React.FC<{
   value: string;
@@ -48,11 +49,13 @@ export const HashText: React.FC<{
   copy?: boolean;
   className?: string;
 }> = ({ value, to, full = false, start = 10, end = 6, copy = true, className = "" }) => {
+  const { netPath } = useApp();
   const display = full ? value : shortenHash(value, start, end);
+  const resolvedTo = to ? netPath(to) : undefined;
   return (
     <span className={`inline-flex items-center gap-1 font-mono tabular-nums ${className}`}>
-      {to ? (
-        <Link to={to} title={value} className="fs-link">
+      {resolvedTo ? (
+        <Link to={resolvedTo} title={value} className="fs-link">
           {display}
         </Link>
       ) : (

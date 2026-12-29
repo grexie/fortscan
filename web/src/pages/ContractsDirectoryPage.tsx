@@ -24,7 +24,7 @@ const CATEGORIES = [
 ];
 
 export const ContractsDirectoryPage: React.FC = () => {
-  const { chainId } = useApp();
+  const { chainId, netPath } = useApp();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialCat = searchParams.get("cat") || "ALL";
   const [category, setCategory] = useState(initialCat);
@@ -75,7 +75,7 @@ export const ContractsDirectoryPage: React.FC = () => {
         <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
           Verified Contracts & Tokens
         </h1>
-        <Link to="/verify" className="fs-btn-primary">
+        <Link to={netPath("/verify")} className="fs-btn-primary">
           Verify & Publish Source
         </Link>
       </div>
@@ -155,7 +155,7 @@ export const ContractsDirectoryPage: React.FC = () => {
                     <tr key={c.address}>
                       <td>
                         <Link
-                          to={`/contract/${c.address}`}
+                          to={netPath(`/contract/${c.address}`)}
                           className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                         >
                           {c.name || "Unnamed Contract"}
@@ -192,7 +192,7 @@ export const ContractsDirectoryPage: React.FC = () => {
                       </td>
                       <td className="font-mono tabular-nums">
                         {c.deploy_height > 0 ? (
-                          <Link to={`/block/${c.deploy_height}`} className="fs-link">
+                          <Link to={netPath(`/block/${c.deploy_height}`)} className="fs-link">
                             {c.deploy_height.toLocaleString()}
                           </Link>
                         ) : (
@@ -205,7 +205,7 @@ export const ContractsDirectoryPage: React.FC = () => {
                             <CheckCircle2 className="h-3.5 w-3.5" /> Verified
                           </span>
                         ) : (
-                          <Link to={`/verify?address=${c.address}`} className="fs-link text-[12px]">
+                          <Link to={netPath(`/verify?address=${c.address}`)} className="fs-link text-[12px]">
                             Verify
                           </Link>
                         )}

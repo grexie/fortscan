@@ -105,6 +105,7 @@ export const HomePage: React.FC = () => {
   const {
     chainId,
     network,
+    netPath,
     status,
     supply,
     mempool,
@@ -201,7 +202,7 @@ export const HomePage: React.FC = () => {
                   <div>
                     <div className="fs-label">Vested Circulating Supply</div>
                     <Link
-                      to="/supply"
+                      to={netPath("/supply")}
                       className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                     >
                       {hasSupply
@@ -230,7 +231,7 @@ export const HomePage: React.FC = () => {
                   <div>
                     <div className="fs-label">BFT Validators</div>
                     <Link
-                      to="/validators"
+                      to={netPath("/validators")}
                       className="mt-0.5 block font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                     >
                       {activeVals} / {totalVals} Active
@@ -308,7 +309,7 @@ export const HomePage: React.FC = () => {
                         </div>
                         <div className="min-w-0">
                           <Link
-                            to={`/block/${h}`}
+                            to={netPath(`/block/${h}`)}
                             className="fs-link block font-mono font-medium tabular-nums"
                           >
                             {h.toLocaleString()}
@@ -328,7 +329,7 @@ export const HomePage: React.FC = () => {
                           </span>
                         </div>
                         <div className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-                          <Link to={`/block/${h}`} className="fs-link font-medium">
+                          <Link to={netPath(`/block/${h}`)} className="fs-link font-medium">
                             {txCount} {txCount === 1 ? "txn" : "txns"}
                           </Link>{" "}
                           in {slotSec}s
@@ -347,7 +348,7 @@ export const HomePage: React.FC = () => {
             </div>
 
             <Link
-              to="/blocks"
+              to={netPath("/blocks")}
               className="flex items-center justify-center gap-1.5 border-t border-[#E5E5E0] bg-[#F7F7F5] py-3 text-[12px] font-semibold text-[#52525B] transition-colors hover:text-[#111113] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA] dark:hover:text-white"
             >
               View all blocks <ArrowRight className="h-3.5 w-3.5" />
@@ -390,7 +391,7 @@ export const HomePage: React.FC = () => {
                         </div>
                         <div className="min-w-0">
                           <Link
-                            to={`/tx/${tx.tx_hash}`}
+                            to={netPath(`/tx/${tx.tx_hash}`)}
                             className="fs-link block truncate font-mono font-medium"
                           >
                             0x{shortenHash(tx.tx_hash, 8, 5)}
@@ -412,7 +413,7 @@ export const HomePage: React.FC = () => {
                             <>
                               Contract{" "}
                               <Link
-                                to={`/contract/${tx.targetContract}`}
+                                to={netPath(`/contract/${tx.targetContract}`)}
                                 className="fs-link font-mono"
                               >
                                 {shortenHash(tx.targetContract, 9, 4)}
@@ -453,7 +454,7 @@ export const HomePage: React.FC = () => {
             </div>
 
             <Link
-              to="/txs"
+              to={netPath("/txs")}
               className="flex items-center justify-center gap-1.5 border-t border-[#E5E5E0] bg-[#F7F7F5] py-3 text-[12px] font-semibold text-[#52525B] transition-colors hover:text-[#111113] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA] dark:hover:text-white"
             >
               View all transactions <ArrowRight className="h-3.5 w-3.5" />
@@ -474,7 +475,7 @@ export const HomePage: React.FC = () => {
                 </span>
               </div>
               <Link
-                to="/contracts"
+                to={netPath("/contracts")}
                 className="fs-link inline-flex items-center gap-1 text-[12.5px] font-medium"
               >
                 View directory <ArrowRight className="h-3.5 w-3.5" />
@@ -500,7 +501,7 @@ export const HomePage: React.FC = () => {
                       <tr key={c.address}>
                         <td className="whitespace-nowrap">
                           <Link
-                            to={`/contract/${c.address}`}
+                            to={netPath(`/contract/${c.address}`)}
                             className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
                           >
                             {c.name}
@@ -514,7 +515,7 @@ export const HomePage: React.FC = () => {
                         <td>
                           <HashText
                             value={c.address}
-                            to={`/contract/${c.address}`}
+                            to={netPath(`/contract/${c.address}`)}
                             start={12}
                             end={6}
                             className="text-[12.5px]"
@@ -533,7 +534,7 @@ export const HomePage: React.FC = () => {
                           <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
                         </td>
                         <td className="font-mono text-[12.5px] tabular-nums">
-                          <Link to={`/block/${c.deploy_height}`} className="fs-link">
+                          <Link to={netPath(`/block/${c.deploy_height}`)} className="fs-link">
                             {c.deploy_height.toLocaleString()}
                           </Link>
                         </td>

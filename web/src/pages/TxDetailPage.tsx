@@ -15,7 +15,7 @@ type TabId = "overview" | "notes" | "call" | "logs" | "json";
 
 export const TxDetailPage: React.FC = () => {
   const { hash = "" } = useParams();
-  const { chainId, viewSession, decryptTxNotes, decryptedCache } = useApp();
+  const { chainId, netPath, viewSession, decryptTxNotes, decryptedCache } = useApp();
   const [tab, setTab] = useState<TabId>("overview");
   const [tx, setTx] = useState<TxLookupRpc | null>(null);
   const [loading, setLoading] = useState(true);
@@ -77,7 +77,7 @@ export const TxDetailPage: React.FC = () => {
         <p className="mt-1 font-mono text-[12px] text-[#71717A] dark:text-[#8B949E]">
           {error || `0x${cleanHash}`}
         </p>
-        <Link to="/txs" className="fs-btn-secondary mt-4 inline-flex">
+        <Link to={netPath("/txs")} className="fs-btn-secondary mt-4 inline-flex">
           Back to Transactions
         </Link>
       </div>
@@ -327,7 +327,7 @@ export const TxDetailPage: React.FC = () => {
             {
               label: "Block",
               val: tx.block_height ? (
-                <Link to={`/block/${tx.block_height}`} className="fs-link font-mono font-medium">
+                <Link to={netPath(`/block/${tx.block_height}`)} className="fs-link font-mono font-medium">
                   {tx.block_height.toLocaleString()}
                 </Link>
               ) : (

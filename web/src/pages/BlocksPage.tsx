@@ -11,7 +11,7 @@ import { formatUnits } from "../codec/fip4";
 const PAGE_SIZE = 15;
 
 export const BlocksPage: React.FC = () => {
-  const { chainId, status, latestBlocks, freshBlockHeights, wsState, refreshTip } = useApp();
+  const { chainId, netPath, status, latestBlocks, freshBlockHeights, wsState, refreshTip } = useApp();
   const [historicalBlocks, setHistoricalBlocks] = useState<BlockRpc[]>([]);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -153,7 +153,7 @@ export const BlocksPage: React.FC = () => {
                       className={page === 0 && freshBlockHeights.has(h) ? "fs-row-enter" : undefined}
                     >
                       <td className="font-mono font-medium tabular-nums">
-                        <Link to={`/block/${h}`} className="fs-link">
+                        <Link to={netPath(`/block/${h}`)} className="fs-link">
                           {h.toLocaleString()}
                         </Link>
                       </td>
@@ -161,7 +161,7 @@ export const BlocksPage: React.FC = () => {
                         <RelativeTime timestampMs={blk.header.timestamp_ms} />
                       </td>
                       <td className="font-mono tabular-nums">
-                        <Link to={`/block/${h}`} className="fs-link">
+                        <Link to={netPath(`/block/${h}`)} className="fs-link">
                           {txCount}
                         </Link>
                       </td>

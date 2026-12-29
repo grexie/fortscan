@@ -1,6 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { FortitudeWsClient, fortscanApi, type WsConnectionState } from "../api/client";
-import { NETWORKS, type ChainId, type NetworkDef } from "../api/networks";
+import {
+  NETWORKS,
+  chainIdFromPath,
+  netPath as buildNetPath,
+  switchNetworkPath,
+  type ChainId,
+  type NetworkDef,
+} from "../api/networks";
 import type { BlockRpc, MempoolInfo, NodeStatus, SupplyResponse } from "../api/types";
 import {
   honeypotClient,
@@ -32,6 +40,7 @@ interface AppContextValue {
   chainId: ChainId;
   network: NetworkDef;
   setChainId: (id: ChainId) => void;
+  netPath: (subPath: string) => string;
   theme: "light" | "dark";
   toggleTheme: () => void;
   status: NodeStatus | null;
@@ -178,9 +187,17 @@ function mergeRecentTxs(
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
+
   const [chainId, setChainIdState] = useState<ChainId>(() => {
-    const saved = typeof window !== "undefined" ? localStorage.getItem("fortscan_chain") : null;
-    return saved === "4134" ? 4134 : 4314;
+    if (typeof window !== "undefined") {
+      const fromUrl = chainIdFromPath(window.location.pathname);
+      if (fromUrl !== null) return fromUrl;
+      const saved = localStorage.getItem("fortscan_chain");
+      if (saved === "4134") return 4134;
+    }
+    return 4314;
   });
 
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -268,18 +285,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 1300);
   }, []);
 
-  const setChainId = useCallback((id: ChainId) => {
-    setChainIdState(id);
-    localStorage.setItem("fortscan_chain", String(id));
-    setStatus(null);
-    setSupply(null);
-    setMempool(null);
-    setLatestBlocks([]);
-    setLatestTxs([]);
-    setFreshBlockHeights(new Set());
-    setFreshTxHashes(new Set());
-    setRpcError(null);
-  }, []);
+  // Keep chainId synced whenever the user navigates to a `/mainnet/...` or `/testnet-maranaia/...` deep link
+  useEffect(() => {
+    const fromUrl = chainIdFromPath(location.pathname);
+    if (fromUrl !== null && fromUrl !== chainId) {
+      setChainIdState(fromUrl);
+      localStorage.setItem("fortscan_chain", String(fromUrl));
+      setStatus(null);
+      setSupply(null);
+      setMempool(null);
+      setLatestBlocks([]);
+      setLatestTxs([]);
+      setFreshBlockHeights(new Set());
+      setFreshTxHashes(new Set());
+      setRpcError(null);
+    }
+  }, [location.pathname, chainId]);
+
+  const setChainId = useCallback(
+    (id: ChainId) => {
+      setChainIdState(id);
+      localStorage.setItem("fortscan_chain", String(id));
+      setStatus(null);
+      setSupply(null);
+      setMempool(null);
+      setLatestBlocks([]);
+      setLatestTxs([]);
+      setFreshBlockHeights(new Set());
+      setFreshTxHashes(new Set());
+      setRpcError(null);
+      if (!location.pathname.startsWith("/oauth/")) {
+        const nextUrl = switchNetworkPath(location.pathname, location.search, location.hash, id);
+        const currentUrl = `${location.pathname}${location.search}${location.hash}`;
+        if (nextUrl !== currentUrl) {
+          navigate(nextUrl);
+        }
+      }
+    },
+    [location.pathname, location.search, location.hash, navigate]
+  );
+
+  const netPath = useCallback((subPath: string) => buildNetPath(chainId, subPath), [chainId]);
 
   const toggleTheme = useCallback(() => {
     setTheme((t) => (t === "dark" ? "light" : "dark"));
@@ -671,6 +717,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       chainId,
       network,
       setChainId,
+      netPath,
       theme,
       toggleTheme,
       status,
@@ -701,6 +748,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       chainId,
       network,
       setChainId,
+      netPath,
       theme,
       toggleTheme,
       status,

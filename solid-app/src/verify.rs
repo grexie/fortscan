@@ -820,6 +820,7 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
         let _ = dynamodb::put_item(&ddb, chain_id, "directory", &dir_item);
     }
 
+    let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
     (
         200,
         json!({
@@ -837,10 +838,10 @@ pub fn verify_and_publish_bytes(raw_body: &[u8], auth: &AuthContext) -> (u16, Va
             "vfs_path": vfs_path,
             "verified_at": verified_at,
             "verified_by": auth.label,
-            "contract_url": format!("https://fortscan.grexie.com/contract/{addr}"),
-            "explorer_url": format!("https://fortscan.grexie.com/contract/{addr}#code"),
+            "contract_url": format!("https://fortscan.grexie.com/{net_slug}/contract/{addr}"),
+            "explorer_url": format!("https://fortscan.grexie.com/{net_slug}/contract/{addr}#code"),
             "tx_url": if !deploy_tx.is_empty() {
-                Some(format!("https://fortscan.grexie.com/tx/{}", deploy_tx.trim_start_matches("0x")))
+                Some(format!("https://fortscan.grexie.com/{net_slug}/tx/{}", deploy_tx.trim_start_matches("0x")))
             } else {
                 None
             },

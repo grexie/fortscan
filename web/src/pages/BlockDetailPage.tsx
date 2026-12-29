@@ -19,7 +19,7 @@ type TabId = "overview" | "txs" | "finality" | "roots" | "json";
 
 export const BlockDetailPage: React.FC = () => {
   const { heightOrHash = "" } = useParams();
-  const { chainId, network } = useApp();
+  const { chainId, network, netPath } = useApp();
   const [tab, setTab] = useState<TabId>("overview");
   const [block, setBlock] = useState<BlockRpc | null>(null);
   const [cert, setCert] = useState<FinalityCertificateJson | null>(null);
@@ -85,7 +85,7 @@ export const BlockDetailPage: React.FC = () => {
           Unable to load block {heightOrHash}
         </div>
         <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">{error}</p>
-        <Link to="/blocks" className="fs-btn-secondary mt-4 inline-flex">
+        <Link to={netPath("/blocks")} className="fs-btn-secondary mt-4 inline-flex">
           Back to Blocks
         </Link>
       </div>
@@ -139,11 +139,11 @@ export const BlockDetailPage: React.FC = () => {
 
         <div className="flex items-center gap-1.5">
           {h.height > 1 && (
-            <Link to={`/block/${h.height - 1}`} className="fs-btn-secondary">
+            <Link to={netPath(`/block/${h.height - 1}`)} className="fs-btn-secondary">
               <ChevronLeft className="h-3.5 w-3.5" /> {(h.height - 1).toLocaleString()}
             </Link>
           )}
-          <Link to={`/block/${h.height + 1}`} className="fs-btn-secondary">
+          <Link to={netPath(`/block/${h.height + 1}`)} className="fs-btn-secondary">
             {(h.height + 1).toLocaleString()} <ChevronRight className="h-3.5 w-3.5" />
           </Link>
         </div>
