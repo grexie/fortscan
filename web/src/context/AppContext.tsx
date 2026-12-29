@@ -304,6 +304,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setChainId = useCallback(
     (id: ChainId) => {
+      if (!location.pathname.startsWith("/oauth/")) {
+        const nextUrl = switchNetworkPath(location.pathname, location.search, location.hash, id);
+        const currentUrl = `${location.pathname}${location.search}${location.hash}`;
+        if (nextUrl !== currentUrl) {
+          navigate(nextUrl);
+        }
+      }
+      if (id === chainId) {
+        return;
+      }
       setChainIdState(id);
       localStorage.setItem("fortscan_chain", String(id));
       setStatus(null);
@@ -314,15 +324,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFreshBlockHeights(new Set());
       setFreshTxHashes(new Set());
       setRpcError(null);
-      if (!location.pathname.startsWith("/oauth/")) {
-        const nextUrl = switchNetworkPath(location.pathname, location.search, location.hash, id);
-        const currentUrl = `${location.pathname}${location.search}${location.hash}`;
-        if (nextUrl !== currentUrl) {
-          navigate(nextUrl);
-        }
-      }
     },
-    [location.pathname, location.search, location.hash, navigate]
+    [chainId, location.pathname, location.search, location.hash, navigate]
   );
 
   const netPath = useCallback((subPath: string) => buildNetPath(chainId, subPath), [chainId]);
