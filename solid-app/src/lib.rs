@@ -398,12 +398,8 @@ fn send_unauthorized_mcp(out: ResponseOutparam, public_origin: &str, message: &s
         401,
         "no-store",
         &json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": {
-                "code": -32001,
-                "message": message
-            }
+            "error": "unauthorized",
+            "error_description": message
         }),
         false,
         &[
@@ -1244,7 +1240,8 @@ fn handle_rpc_proxy(
 
 pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str) -> Vec<Value> {
     let mut hits: Vec<Value> = Vec::new();
-    let hex_clean = q_trim.trim_start_matches("0x").to_ascii_lowercase();
+    let hex_clean = q_trim.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+    let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
 
     if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         if let Ok(Some(cm)) =
@@ -1256,7 +1253,7 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
                     "id": hex_clean,
                     "title": format!("Note Commitment 0x{}…", &hex_clean[..12]),
                     "subtitle": format!("Block #{} · Tx 0x{}…", cm["block_height"], &tx_h[..tx_h.len().min(12)]),
-                    "route": format!("/tx/{tx_h}"),
+                    "route": format!("/{net_slug}/tx/{tx_h}"),
                     "badge": "COMMITMENT",
                 }));
             }
@@ -1270,7 +1267,7 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
                     "id": hex_clean,
                     "title": format!("Spent Nullifier 0x{}…", &hex_clean[..12]),
                     "subtitle": format!("Block #{} · Tx 0x{}…", nf["block_height"], &tx_h[..tx_h.len().min(12)]),
-                    "route": format!("/tx/{tx_h}"),
+                    "route": format!("/{net_slug}/tx/{tx_h}"),
                     "badge": "NULLIFIER",
                 }));
             }
@@ -1284,8 +1281,71 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
                     "id": hex_clean,
                     "title": format!("Caller tag32 0x{}…", &hex_clean[..12]),
                     "subtitle": "Indexed contract-scoped activity found",
-                    "route": format!("/tag/{hex_clean}"),
+                    "route": format!("/{net_slug}/tag/{hex_clean}"),
                     "badge": "TAG32",
+                }));
+            }
+        }
+        // Also resolve live transaction hashes and block hashes via zero-DOM RPC lookup
+        if hits.is_empty() {
+            #[derive(serde::Deserialize)]
+            struct TinyTx {
+                #[serde(default)]
+                block_height: Option<u64>,
+                #[serde(default)]
+                status: Option<String>,
+            }
+            if let Ok(bytes) = rpc_fetch_bytes(chain_id, &format!("/tx/{hex_clean}?include_witness=false")) {
+                if let Ok(t) = serde_json::from_slice::<TinyTx>(&bytes) {
+                    if let Some(h) = t.block_height {
+                        hits.push(json!({
+                            "kind": "tx",
+                            "id": hex_clean,
+                            "title": format!("Transaction 0x{}…", &hex_clean[..12]),
+                            "subtitle": format!("Block #{h} · {}", t.status.as_deref().unwrap_or("finalized")),
+                            "route": format!("/{net_slug}/tx/{hex_clean}"),
+                            "badge": "TX",
+                        }));
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            #[derive(serde::Deserialize)]
+            struct TinyHdr {
+                #[serde(default)]
+                height: Option<u64>,
+            }
+            #[derive(serde::Deserialize)]
+            struct TinyBlk {
+                #[serde(default)]
+                header: Option<TinyHdr>,
+            }
+            if let Ok(bytes) = rpc_fetch_bytes(chain_id, &format!("/block/hash/{hex_clean}")) {
+                if let Ok(b) = serde_json::from_slice::<TinyBlk>(&bytes) {
+                    if let Some(h) = b.header.and_then(|hdr| hdr.height) {
+                        hits.push(json!({
+                            "kind": "block",
+                            "id": h.to_string(),
+                            "title": format!("Block #{h}"),
+                            "subtitle": format!("Hash 0x{}…", &hex_clean[..12]),
+                            "route": format!("/{net_slug}/block/{h}"),
+                            "badge": "BLOCK",
+                        }));
+                    }
+                }
+            }
+        }
+    } else if !q_trim.is_empty() && q_trim.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(h) = q_trim.parse::<u64>() {
+            if rpc_fetch_bytes(chain_id, &format!("/block-header/{h}")).is_ok() {
+                hits.push(json!({
+                    "kind": "block",
+                    "id": h.to_string(),
+                    "title": format!("Block #{h}"),
+                    "subtitle": "Finalized Fortitude block",
+                    "route": format!("/{net_slug}/block/{h}"),
+                    "badge": "BLOCK",
                 }));
             }
         }
@@ -1307,7 +1367,7 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
                         "id": addr,
                         "title": if !sym.is_empty() { format!("{name} ({sym})") } else if !name.is_empty() { name.to_string() } else { addr.to_string() },
                         "subtitle": addr,
-                        "route": format!("/contract/{addr}"),
+                        "route": format!("/{net_slug}/contract/{addr}"),
                         "badge": "CONTRACT",
                     }));
                 }
@@ -1451,6 +1511,9 @@ fn handle_api_v1(
     };
 
     if path == "/api/v1/indexer/status" {
+        if chain_id == 4314 {
+            tx_index::sync_tip_to_dynamodb(chain_id, &ddb);
+        }
         match dynamodb::get_item_pk(&ddb, chain_id, "meta", "key", "indexer_cursor") {
             Ok(Some(item)) => send_json(out, 200, "public, max-age=2, stale-while-revalidate=5", &item, false),
             Ok(None) => send_json(

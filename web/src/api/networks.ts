@@ -140,7 +140,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     deploy_height: 0,
     code_hash: "efd441534d83cc653b468782652fee78863a6c4b8385c3aafd74faccfaedeafb",
     code_size: 59397,
-    verified: false,
+    verified: true,
     description: "FIP-116 30M FORT 20-year Grants DAO treasury, reputation governance, and Pool 4 sponsorship registry.",
   },
   {
@@ -198,7 +198,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     deploy_tx: "09faf3e5583abd774d247b7dda626168eeb201426a19a4abe7e4e8947383ded4",
     code_hash: "8958ec4795ac8033800da3df7e4491f745f3263778c19168823ddad6177a2e43",
     code_size: 38504,
-    verified: false,
+    verified: true,
     description: "Reference FIP-114 Level 2 shielded FRC-34 token with escrow adapter (FortSwap RI).",
   },
   {
@@ -209,7 +209,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     deploy_tx: "2590b072a5a7676beab9eb76e043e92d754e2c3ab7b6c20493c658be0da68f65",
     code_hash: "d7daa32662a708af0226e6d30308dedbd9f354f4f0866cb28fe2d2f678cc143d",
     code_size: 47468,
-    verified: false,
+    verified: true,
     description: "Unified shielded custody vault supporting FRC-20 and FRC-34 pairs (FortSwap RI).",
   },
   {
@@ -220,7 +220,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     deploy_tx: "9a9c147695056becb9787787770a1a4c0bb9eada8a76cd2fb31b4c7b1a9c9893",
     code_hash: "9674cf17fdc3dd4433395973a42a27c4525bfb14fb41d975bca4573b3f159050",
     code_size: 60768,
-    verified: false,
+    verified: true,
     description: "Shielded Uniswap V4 singleton pool manager with hook lifecycle & flash accounting (FortSwap RI).",
   },
   {
@@ -231,7 +231,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     deploy_tx: "2c74c30765cc05a246326765a4278d5bd0340315efd362723fec200a3fa3391c",
     code_hash: "d762b4180c80987f2234442a14030a717caa20f75929cf202e2ce492129e095a",
     code_size: 39138,
-    verified: false,
+    verified: true,
     description: "Shielded Uniswap V4 swap and liquidity router with ZK slippage protection (FortSwap RI).",
   },
 ];

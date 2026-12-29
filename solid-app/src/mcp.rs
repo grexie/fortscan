@@ -14,7 +14,7 @@ use crate::passkey::{
     self, ApiKeyKind, DEFAULT_TEMP_API_KEY_TTL_SECS, MAX_TEMP_API_KEYS, MAX_TEMP_API_KEY_TTL_SECS,
     MIN_TEMP_API_KEY_TTL_SECS,
 };
-use crate::{db, deploy_intent, dynamodb, rpc_fetch_bytes, rpc_fetch_json, rpc_post_json, verify};
+use crate::{db, deploy_intent, dynamodb, rpc_fetch_bytes, rpc_fetch_json, rpc_post_json, tx_index, verify};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -772,6 +772,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
                     "explorer_url": format!("{public_origin}/mainnet")
                 }));
             }
+            if let Some(ref cfg) = ddb {
+                tx_index::sync_tip_to_dynamodb(chain_id, cfg);
+            }
             let status = rpc_fetch_json(chain_id, "/status").ok();
             let supply = rpc_fetch_json(chain_id, "/supply").ok();
             let cursor = ddb.as_ref().and_then(|cfg| {
@@ -796,14 +799,31 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let Some(id) = args.get("height_or_hash").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `height_or_hash`");
             };
-            let clean = id.trim().trim_start_matches("0x");
-            let is_hash = clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
-            let path = if is_hash {
-                format!("/block/hash/{clean}")
-            } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
-                format!("/block/{clean}")
+            let trimmed = id.trim();
+            let path = if trimmed.eq_ignore_ascii_case("latest") || trimmed.eq_ignore_ascii_case("finalized") {
+                match rpc_fetch_json(chain_id, "/status") {
+                    Ok(st) => {
+                        let h = st["finalized_height"]
+                            .as_u64()
+                            .or_else(|| st["height"].as_u64())
+                            .unwrap_or(0);
+                        if h == 0 {
+                            return mcp_tool_err("unable to determine latest finalized block height");
+                        }
+                        format!("/block/{h}")
+                    }
+                    Err(e) => return mcp_tool_err(format!("failed to resolve latest block height: {e}")),
+                }
             } else {
-                return mcp_tool_err("height_or_hash must be a decimal height or 64-hex hash");
+                let clean = trimmed.trim_start_matches("0x").trim_start_matches("0X");
+                let is_hash = clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
+                if is_hash {
+                    format!("/block/hash/{clean}")
+                } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("/block/{clean}")
+                } else {
+                    return mcp_tool_err("height_or_hash must be 'latest', a decimal height, or a 64-hex hash");
+                }
             };
             match fetch_compact_block(chain_id, &path) {
                 Ok((h, blk)) => {

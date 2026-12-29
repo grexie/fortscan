@@ -8,7 +8,7 @@
 //!    sweeping 1,000 blocks in ~40ms!) + targeted `<= 8`-block range fetches to populate recent
 //!    historical transactions immediately even after hundreds or thousands of empty BFT blocks.
 
-use crate::{cache, db, http_client, rpc_upstreams_for_chain};
+use crate::{cache, db, dynamodb, http_client, rpc_upstreams_for_chain, verify};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -65,6 +65,8 @@ struct LightBlocksResp {
 
 #[derive(Deserialize)]
 struct LightBlock {
+    #[serde(default)]
+    block_hash: Option<JsonHexOrBytes>,
     header: LightHeader,
     #[serde(default = "default_true")]
     finalized: bool,
@@ -99,11 +101,13 @@ struct LightTxKind {
 #[derive(Deserialize)]
 struct LightShieldedTx {
     #[serde(default)]
-    nullifiers: Vec<serde::de::IgnoredAny>,
+    nullifiers: Vec<JsonHexOrBytes>,
     #[serde(default)]
-    output_commitments: Vec<serde::de::IgnoredAny>,
+    output_commitments: Vec<JsonHexOrBytes>,
     #[serde(default)]
     fee: Option<JsonScalar>,
+    #[serde(default)]
+    caller_tag: Option<JsonHexOrBytes>,
     #[serde(default)]
     target_contract: Option<String>,
     #[serde(default)]
@@ -120,6 +124,8 @@ struct LightReceipt {
     deployed_contract: Option<String>,
     #[serde(default)]
     gas_paid: Option<JsonScalar>,
+    #[serde(default)]
+    fuel_consumed: Option<u64>,
     #[serde(default = "default_true")]
     success: bool,
 }
@@ -528,6 +534,10 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
         let _ = db::put_json(TABLE_TXS, &pk, Some(STORE_SK), &store);
     }
 
+    if let Some(ddb) = dynamodb::DynamoConfig::from_env() {
+        sync_tip_to_dynamodb(chain_id, &ddb);
+    }
+
     let items: Vec<&IndexedRecentTx> = store.txs.iter().take(limit).collect();
     let complete = store.logs_scanned_down_to <= 1
         && store.pending_heights.is_empty()
@@ -543,4 +553,246 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
         "last_error": last_err,
         "items": items
     }))
+}
+
+fn inv_height_12(height: u64) -> String {
+    let inv = 999_999_999_999u64.saturating_sub(height.min(999_999_999_999));
+    format!("{inv:012}")
+}
+
+fn format_now_iso_utc() -> String {
+    let secs = wasi::clocks::wall_clock::now().seconds;
+    let (date_stamp, amz) = dynamodb::format_amz_timestamps(secs);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &date_stamp[0..4],
+        &date_stamp[4..6],
+        &date_stamp[6..8],
+        &amz[9..11],
+        &amz[11..13],
+        &amz[13..15]
+    )
+}
+
+/// Best-effort on-demand tip catch-up for Fortscan's DynamoDB secondary tables (`fortscan_<chain>_*`).
+/// Throttled to once every 10s per isolate and strictly bounded to `<= 6` blocks per request so
+/// `indexer_cursor`, newly deployed contracts, `contract_txs`, `commitments`, `nullifiers`, and
+/// `tag_activity` automatically stay current with the chain tip inside Solid Hosted's fuel cap.
+pub fn sync_tip_to_dynamodb(chain_id: u64, ddb: &dynamodb::DynamoConfig) {
+    let throttle_key = format!("ddb_tip_sync:{chain_id}");
+    let t_now = crate::now_ms();
+    if cache::get(&throttle_key, t_now).is_some() {
+        return;
+    }
+    cache::put(cache::CachedEntry {
+        key: throttle_key,
+        status: 200,
+        content_type: "text/plain".to_string(),
+        cache_control: "no-store".to_string(),
+        body: b"1".to_vec(),
+        expires_at_ms: t_now.saturating_add(10_000),
+    });
+
+    let Ok(tip) = fetch_tip_height(chain_id) else {
+        return;
+    };
+    if tip == 0 {
+        return;
+    }
+    let cursor_item = dynamodb::get_item_pk(ddb, chain_id, "meta", "key", "indexer_cursor")
+        .ok()
+        .flatten();
+    let cur_h = cursor_item
+        .as_ref()
+        .and_then(|v| v["height"].as_u64())
+        .unwrap_or(0);
+    if cur_h == 0 || cur_h >= tip {
+        return;
+    }
+
+    let lo = cur_h + 1;
+    let hi = (lo + RPC_BLOCK_SPAN - 1).min(tip);
+    let Ok(bytes) = fetch_rpc_bytes(chain_id, &format!("/blocks?from={lo}&to={hi}&witnesses=false")) else {
+        return;
+    };
+    let Ok(resp) = serde_json::from_slice::<LightBlocksResp>(&bytes) else {
+        return;
+    };
+
+    let mut highest_seen = cur_h;
+    let mut last_hash = cursor_item
+        .as_ref()
+        .and_then(|v| v["block_hash"].as_str())
+        .unwrap_or("")
+        .to_string();
+
+    for blk in resp.blocks {
+        let h = blk.header.height;
+        if h >= highest_seen {
+            highest_seen = h;
+            if let Some(bh) = blk.block_hash.as_ref().map(|x| x.to_clean_hex()).filter(|s| !s.is_empty()) {
+                last_hash = bh;
+            }
+        }
+        if blk.txs.is_empty() {
+            continue;
+        }
+        let ts_ms = blk.header.timestamp_ms;
+        let mut receipts = blk.receipts.into_iter();
+        for (idx, tx) in blk.txs.into_iter().enumerate() {
+            let rcpt = receipts.next();
+            let tx_hash = rcpt
+                .as_ref()
+                .and_then(|r| r.tx_hash.as_ref())
+                .map(|x| x.to_clean_hex())
+                .unwrap_or_default();
+            if tx_hash.is_empty() {
+                continue;
+            }
+            let success = rcpt.as_ref().map_or(true, |r| r.success);
+            let fuel = rcpt.as_ref().and_then(|r| r.fuel_consumed).unwrap_or(0);
+            let deployed = rcpt
+                .as_ref()
+                .and_then(|r| r.deployed_contract.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let order = format!("{}#{idx:04}", inv_height_12(h));
+
+            if let Some(ref dep_addr) = deployed {
+                if let Some(cm) = verify::fetch_onchain_code_meta(chain_id, dep_addr) {
+                    if cm.has_code {
+                        let c_name = format!("Contract {}...", &dep_addr[..dep_addr.len().min(12)]);
+                        let _ = dynamodb::put_item(
+                            ddb,
+                            chain_id,
+                            "contracts",
+                            &json!({
+                                "address": dep_addr,
+                                "deploy_height": h,
+                                "deploy_tx": tx_hash,
+                                "code_hash": cm.code_hash,
+                                "code_size": cm.code_size,
+                                "interfaces": ["FIP4"],
+                                "name": c_name,
+                                "verified": false
+                            }),
+                        );
+                        let _ = dynamodb::put_item(
+                            ddb,
+                            chain_id,
+                            "directory",
+                            &json!({
+                                "category": "ALL",
+                                "deploy_rank": format!("{}#{dep_addr}", inv_height_12(h)),
+                                "address": dep_addr,
+                                "name": c_name,
+                                "interfaces": ["FIP4"],
+                                "verified": false,
+                                "deploy_height": h
+                            }),
+                        );
+                    }
+                }
+            }
+
+            if let Some(s) = tx.kind.shielded {
+                for (oi, cm) in s.output_commitments.iter().enumerate() {
+                    let cm_hex = cm.to_clean_hex();
+                    if cm_hex.len() == 64 {
+                        let _ = dynamodb::put_item(
+                            ddb,
+                            chain_id,
+                            "commitments",
+                            &json!({
+                                "commitment": cm_hex,
+                                "block_height": h,
+                                "tx_hash": tx_hash,
+                                "output_index": oi
+                            }),
+                        );
+                    }
+                }
+                for (ni, nf) in s.nullifiers.iter().enumerate() {
+                    let nf_hex = nf.to_clean_hex();
+                    if nf_hex.len() == 64 {
+                        let _ = dynamodb::put_item(
+                            ddb,
+                            chain_id,
+                            "nullifiers",
+                            &json!({
+                                "nullifier": nf_hex,
+                                "block_height": h,
+                                "tx_hash": tx_hash,
+                                "nf_index": ni
+                            }),
+                        );
+                    }
+                }
+                let payload_hex = s.payload.as_ref().map(|p| p.to_clean_hex()).unwrap_or_default();
+                let sel = if payload_hex.len() >= 8 {
+                    Some(format!("0x{}", &payload_hex[..8]))
+                } else {
+                    None
+                };
+                let target = s
+                    .target_contract
+                    .as_deref()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| deployed.clone());
+                let caller_tag = s
+                    .caller_tag
+                    .as_ref()
+                    .map(|c| c.to_clean_hex())
+                    .filter(|c| c.len() == 64 && !c.bytes().all(|b| b == b'0'));
+
+                if let Some(ref tgt) = target {
+                    let mut ct = json!({
+                        "contract_address": tgt,
+                        "tx_order": order,
+                        "tx_hash": tx_hash,
+                        "block_height": h,
+                        "success": success,
+                        "fuel": fuel,
+                        "timestamp_ms": ts_ms,
+                        "kind": if deployed.is_some() { "deploy" } else { "call" }
+                    });
+                    if let Some(ref sv) = sel {
+                        ct["selector"] = json!(sv);
+                    }
+                    if let Some(ref ctag) = caller_tag {
+                        ct["caller_tag"] = json!(ctag);
+                    }
+                    let _ = dynamodb::put_item(ddb, chain_id, "contract_txs", &ct);
+
+                    if let Some(ref ctag) = caller_tag {
+                        let mut ta = json!({
+                            "caller_tag": ctag,
+                            "tx_order": order,
+                            "tx_hash": tx_hash,
+                            "contract_address": tgt,
+                            "success": success,
+                            "timestamp_ms": ts_ms,
+                            "event_kind": if deployed.is_some() { "deploy" } else { "call" }
+                        });
+                        if let Some(ref sv) = sel {
+                            ta["selector"] = json!(sv);
+                        }
+                        let _ = dynamodb::put_item(ddb, chain_id, "tag_activity", &ta);
+                    }
+                }
+            }
+        }
+    }
+
+    if highest_seen > cur_h {
+        let mut next_cursor = cursor_item.unwrap_or_else(|| json!({ "key": "indexer_cursor" }));
+        if let Some(obj) = next_cursor.as_object_mut() {
+            obj.insert("key".to_string(), json!("indexer_cursor"));
+            obj.insert("height".to_string(), json!(highest_seen));
+            obj.insert("block_hash".to_string(), json!(last_hash));
+            obj.insert("updated_at".to_string(), json!(format_now_iso_utc()));
+        }
+        let _ = dynamodb::put_item(ddb, chain_id, "meta", &next_cursor);
+    }
 }

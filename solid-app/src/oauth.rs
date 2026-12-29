@@ -154,14 +154,34 @@ pub fn is_allowed_redirect_uri(uri: &str) -> bool {
 
 /// RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
 pub fn register_client(raw_body: &[u8]) -> (u16, Value) {
-    #[derive(Deserialize, Default)]
+    #[derive(Deserialize)]
     struct RegReq {
         #[serde(default)]
         client_name: Option<String>,
         #[serde(default)]
         redirect_uris: Vec<String>,
     }
-    let req: RegReq = serde_json::from_slice(raw_body).unwrap_or_default();
+    let req: RegReq = match serde_json::from_slice(raw_body) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                400,
+                json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": "request body must be a valid JSON object"
+                }),
+            );
+        }
+    };
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 16 {
+        return (
+            400,
+            json!({
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uris must be a non-empty array of 1..=16 valid URI strings"
+            }),
+        );
+    }
     for uri in &req.redirect_uris {
         if !is_allowed_redirect_uri(uri) {
             return (
