@@ -59,6 +59,36 @@ export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+const CANONICAL_FIP4_PRIMITIVES = new Set([
+  "bool",
+  "u8",
+  "i8",
+  "u16",
+  "i16",
+  "u32",
+  "i32",
+  "u64",
+  "i64",
+  "uint128",
+  "int128",
+  "uint256",
+  "int256",
+  "string",
+  "bytes",
+  "address",
+  "tag32",
+]);
+
+function isValidCanonicalFip4Primitive(t: string): boolean {
+  if (CANONICAL_FIP4_PRIMITIVES.has(t)) return true;
+  const m = t.match(/^bytes(\d+)$/);
+  if (m) {
+    const n = Number(m[1]);
+    return n >= 1 && n <= 32;
+  }
+  return false;
+}
+
 /** Splits top-level comma-separated types inside a tuple `(T1,T2,...)`, respecting nested parens. */
 export function splitTupleTypes(inner: string): string[] {
   const parts: string[] = [];
@@ -79,58 +109,167 @@ export function splitTupleTypes(inner: string): string[] {
   return parts;
 }
 
-/** Canonicalize integer type aliases per FIP-4 (`uint64` -> `u64`, `uint8` -> `u8`, etc.). */
-export function canonicalizeType(t: string): string {
-  const s = t.trim();
-  if (s.endsWith("[]")) {
-    return `${canonicalizeType(s.slice(0, -2))}[]`;
+function splitTopLevelCommasStrict(inner: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth < 0) return null;
+    } else if (ch === "," && depth === 0) {
+      const piece = inner.slice(start, i).trim();
+      if (!piece) return null;
+      parts.push(piece);
+      start = i + 1;
+    }
   }
-  if (s.startsWith("(") && s.endsWith(")")) {
-    const elems = splitTupleTypes(s.slice(1, -1)).map(canonicalizeType);
-    return `(${elems.join(",")})`;
+  if (depth !== 0) return null;
+  const tail = inner.slice(start).trim();
+  if (!tail) return null;
+  parts.push(tail);
+  return parts;
+}
+
+/**
+ * Strictly parses and canonicalizes a FIP-4 type (including nested tuples and repeatable
+ * multi-dimensional arrays like `(uint256,u8)[][]`), returning `null` on any invalid type,
+ * parameter name, comment, or trailing spoof text (`FORTSCAN-002`).
+ */
+export function parseCanonicalFip4Type(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s) return null;
+
+  let base = s;
+  const suffixes: string[] = [];
+  while (base.endsWith("]")) {
+    const openBracket = base.lastIndexOf("[");
+    if (openBracket < 0) return null;
+    const dim = base.slice(openBracket + 1, -1);
+    if (dim !== "" && (!/^[1-9]\d*$/.test(dim) || Number(dim) > 65535)) {
+      return null;
+    }
+    suffixes.push(`[${dim}]`);
+    base = base.slice(0, openBracket);
+    if (!base) return null;
   }
-  switch (s) {
-    case "uint8":
-      return "u8";
-    case "int8":
-      return "i8";
-    case "uint16":
-      return "u16";
-    case "int16":
-      return "i16";
-    case "uint32":
-      return "u32";
-    case "int32":
-      return "i32";
-    case "uint64":
-      return "u64";
-    case "int64":
-      return "i64";
-    case "u128":
-      return "uint128";
-    case "i128":
-      return "int128";
+  const suffixStr = suffixes.reverse().join("");
+
+  if (base.startsWith("(")) {
+    if (!base.endsWith(")")) return null;
+    let depth = 0;
+    for (let i = 0; i < base.length; i++) {
+      if (base[i] === "(") depth++;
+      else if (base[i] === ")") {
+        depth--;
+        if (depth === 0 && i !== base.length - 1) return null;
+        if (depth < 0) return null;
+      }
+    }
+    if (depth !== 0) return null;
+    const elems = splitTopLevelCommasStrict(base.slice(1, -1));
+    if (!elems || elems.length === 0) return null;
+    const mapped: string[] = [];
+    for (const el of elems) {
+      const c = parseCanonicalFip4Type(el);
+      if (!c) return null;
+      mapped.push(c);
+    }
+    return `(${mapped.join(",")})${suffixStr}`;
+  }
+
+  if (!/^[a-z][a-z0-9]*$/.test(base)) {
+    return null;
+  }
+
+  let mapped: string;
+  switch (base) {
+    case "uint8": mapped = "u8"; break;
+    case "int8": mapped = "i8"; break;
+    case "uint16": mapped = "u16"; break;
+    case "int16": mapped = "i16"; break;
+    case "uint32": mapped = "u32"; break;
+    case "int32": mapped = "i32"; break;
+    case "uint64": mapped = "u64"; break;
+    case "int64": mapped = "i64"; break;
+    case "u128": mapped = "uint128"; break;
+    case "i128": mapped = "int128"; break;
     case "u256":
-    case "uint":
-      return "uint256";
+    case "uint": mapped = "uint256"; break;
     case "i256":
-    case "int":
-      return "int256";
-    default:
-      return s;
+    case "int": mapped = "int256"; break;
+    case "str": mapped = "string"; break;
+    default: mapped = base; break;
   }
+
+  if (!isValidCanonicalFip4Primitive(mapped)) {
+    return null;
+  }
+  return `${mapped}${suffixStr}`;
+}
+
+/** Canonicalize integer/string/tuple/array type aliases per FIP-4 (`uint64` -> `u64`, `str` -> `string`, etc.). */
+export function canonicalizeType(t: string): string {
+  const strict = parseCanonicalFip4Type(t);
+  if (strict !== null) return strict;
+  // Preserve private witness types like `merkle20` cleanly when called outside public ABI validation
+  return t.trim();
+}
+
+/**
+ * Strictly parses and canonicalizes a FIP-4 function signature anchored end-to-end (`FORTSCAN-002`).
+ * Rejects trailing tokens after `)`, unbalanced parens, parameter names, comments, or unknown types.
+ */
+export function parseCanonicalFip4Signature(sig: string): string | null {
+  if (typeof sig !== "string") return null;
+  const trimmed = sig.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  const open = trimmed.indexOf("(");
+  if (open <= 0 || !trimmed.endsWith(")")) return null;
+  const name = trimmed.slice(0, open);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return null;
+
+  let depth = 0;
+  for (let i = open; i < trimmed.length; i++) {
+    if (trimmed[i] === "(") depth++;
+    else if (trimmed[i] === ")") {
+      depth--;
+      if (depth === 0 && i !== trimmed.length - 1) return null;
+      if (depth < 0) return null;
+    }
+  }
+  if (depth !== 0) return null;
+
+  const rawArgs = trimmed.slice(open + 1, -1);
+  if (rawArgs.trim() === "") {
+    return rawArgs === "" ? `${name}()` : null;
+  }
+  const parts = splitTopLevelCommasStrict(rawArgs);
+  if (!parts) return null;
+  const canonArgs: string[] = [];
+  for (const p of parts) {
+    const c = parseCanonicalFip4Type(p);
+    if (!c) return null;
+    canonArgs.push(c);
+  }
+  return `${name}(${canonArgs.join(",")})`;
 }
 
 export function canonicalizeSignature(sig: string): string {
-  const m = sig.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/);
-  if (!m) return sig.trim();
-  const [, name, rawArgs] = m;
-  if (!rawArgs.trim()) return `${name}()`;
-  const args = rawArgs
-    .split(",")
-    .map((p) => canonicalizeType(p.trim().split(/\s+/)[0] || ""))
-    .filter(Boolean);
-  return `${name}(${args.join(",")})`;
+  const parsed = parseCanonicalFip4Signature(sig);
+  if (!parsed) {
+    throw new Error(`Invalid FIP-4 signature: "${sig.slice(0, 64)}"`);
+  }
+  return parsed;
+}
+
+/** Safely escapes a string for placement inside POSIX single quotes (`'...'`). */
+export function shellSingleQuoteEscape(value: string): string {
+  return value.replace(/'/g, "'\\''");
 }
 
 /**
@@ -259,7 +398,20 @@ function parseBigIntInput(raw: string | number | bigint): bigint {
   return BigInt(s);
 }
 
-export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof = false): Uint8Array {
+export interface EncodeFip4Options {
+  /**
+   * Must ONLY be set true after verifying on-chain that a `fort1...` target is a deployed
+   * smart contract (`has_code === true`). User wallets MUST NEVER pass raw `fort1...` into `tag32`.
+   */
+  allowContractAddressHashForTag32?: boolean;
+}
+
+export function encodeFip4Arg(
+  rawType: string,
+  value: unknown,
+  isTrailingZkProof = false,
+  options?: EncodeFip4Options
+): Uint8Array {
   const type = canonicalizeType(rawType);
 
   if (type.startsWith("(") && type.endsWith(")")) {
@@ -279,7 +431,7 @@ export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof
     if (items.length !== elemTypes.length) {
       throw new Error(`Tuple ${type} expects ${elemTypes.length} values (got ${items.length})`);
     }
-    return concatBytes(...elemTypes.map((et, idx) => encodeFip4Arg(et, items[idx])));
+    return concatBytes(...elemTypes.map((et, idx) => encodeFip4Arg(et, items[idx], false, options)));
   }
 
   if (type.endsWith("[]")) {
@@ -296,7 +448,7 @@ export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof
         : [];
     if (items.length > 0xffff) throw new Error("FIP-4 array exceeds u16 length");
     const lenBuf = encodeUnsignedLe(BigInt(items.length), 2);
-    return concatBytes(lenBuf, ...items.map((item: unknown) => encodeFip4Arg(elemType, item)));
+    return concatBytes(lenBuf, ...items.map((item: unknown) => encodeFip4Arg(elemType, item, false, options)));
   }
 
   switch (type) {
@@ -338,15 +490,33 @@ export function encodeFip4Arg(rawType: string, value: unknown, isTrailingZkProof
     }
     case "bytes32": {
       const s = String(value ?? "").trim();
-      if (s.toLowerCase().startsWith("fort1")) return decodeFortAddress(s);
       const b = value instanceof Uint8Array ? value : hexToBytes(s);
       if (b.length !== 32) throw new Error(`bytes32 requires 32 bytes (got ${b.length})`);
       return b;
     }
-    case "tag32":
+    case "tag32": {
+      if (value instanceof Uint8Array) {
+        if (value.length !== 32) throw new Error("tag32 requires 32 bytes");
+        return value;
+      }
+      const s = String(value ?? "").trim();
+      if (s.toLowerCase().startsWith(`${FORT_HRP}1`)) {
+        if (options?.allowContractAddressHashForTag32) {
+          return decodeFortAddress(s);
+        }
+        throw new Error(
+          "tag32 MUST be a contract-scoped 32-byte hex tag (0x + 64 hex), NOT a user fort1... address. Passing a raw user fort1... address hash into tag32 permanently burns tokens!"
+        );
+      }
+      const b = hexToBytes(s);
+      if (b.length !== 32) {
+        throw new Error(`tag32 requires a 32-byte (64-hex) contract-scoped tag (got ${b.length} bytes)`);
+      }
+      return b;
+    }
     case "address": {
       if (value instanceof Uint8Array) {
-        if (value.length !== 32) throw new Error(`${type} requires 32 bytes`);
+        if (value.length !== 32) throw new Error("address requires 32 bytes");
         return value;
       }
       return decodeFortAddress(String(value ?? ""));
@@ -516,12 +686,30 @@ export function methodCanonicalSignature(method: AbiMethod): string {
   return `${method.name}(${types.join(",")})`;
 }
 
-export function encodeMethodCall(method: AbiMethod, argValues: unknown[]): Uint8Array {
+export function encodeMethodCall(
+  method: AbiMethod,
+  argValues: unknown[],
+  options?: EncodeFip4Options
+): Uint8Array {
   const sig = methodCanonicalSignature(method);
   const sel = fip4Selector(sig);
+  if (method.selector) {
+    const declared = `0x${method.selector.trim().replace(/^0x/i, "").toLowerCase()}`;
+    const expected = bytesToHex(sel, true);
+    if (declared !== expected) {
+      throw new Error(
+        `ABI selector mismatch for ${sig}: declared ${declared} != SHA3-256 selector ${expected}`
+      );
+    }
+  }
   const publicInputs = method.inputs.filter((i) => !i.private);
   const encodedArgs = publicInputs.map((inp, idx) =>
-    encodeFip4Arg(inp.type, argValues[idx], method.mutability === "shielded" && idx === publicInputs.length - 1 && inp.type === "bytes")
+    encodeFip4Arg(
+      inp.type,
+      argValues[idx],
+      method.mutability === "shielded" && idx === publicInputs.length - 1 && inp.type === "bytes",
+      options
+    )
   );
   return concatBytes(sel, ...encodedArgs);
 }

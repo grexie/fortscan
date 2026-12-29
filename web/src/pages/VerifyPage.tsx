@@ -34,7 +34,7 @@ export const VerifyPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { chainId, netPath } = useApp();
   const [address, setAddress] = useState(searchParams.get("address") || "");
-  const [forcVersion, setForcVersion] = useState("v0.8.3");
+  const [forcVersion, setForcVersion] = useState("v0.8.7");
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
@@ -122,7 +122,7 @@ export const VerifyPage: React.FC = () => {
         </h1>
         <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
           Deterministic <code>forc</code> compilation verifying{" "}
-          <code>SHA-256(out.solid) == on-chain code_hash</code>.
+          <code>SHA3-256(component_bytes) == on-chain code_hash</code>.
         </p>
       </div>
 
@@ -135,7 +135,7 @@ export const VerifyPage: React.FC = () => {
               required
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              placeholder="fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9"
+              placeholder="fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj"
               className="fs-input font-mono"
             />
           </div>
@@ -147,6 +147,8 @@ export const VerifyPage: React.FC = () => {
               onChange={(e) => setForcVersion(e.target.value)}
               className="fs-input font-mono"
             >
+              <option value="v0.8.7">forc v0.8.7 (Protocol V14)</option>
+              <option value="v0.8.4">forc v0.8.4 (Protocol V14)</option>
               <option value="v0.8.3">forc v0.8.3 (Protocol V14)</option>
               <option value="v0.8.2">forc v0.8.2 (Protocol V13)</option>
               <option value="v0.8.0">forc v0.8.0 (Protocol V13)</option>
@@ -296,9 +298,9 @@ export const VerifyPage: React.FC = () => {
             {result.verified ? "Contract Source Verified" : "Verification Failed"}
           </div>
           <p className="mt-1">{result.message || result.error}</p>
-          {result.code_sha256 && (
+          {(result.code_sha256) && (
             <div className="mt-1.5 font-mono text-[11.5px]">
-              Compiled SHA-256: {result.code_sha256}
+              Compiled SHA3-256: {result.code_sha256}
               {result.onchain_code_hash ? `, On-chain: ${result.onchain_code_hash}` : ""}
             </div>
           )}

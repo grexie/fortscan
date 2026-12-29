@@ -30,3 +30,9 @@ variable "budget_email" {
   type        = string
   default     = "tim@grexie.com"
 }
+
+variable "runtime_trusted_principal_arns" {
+  type        = list(string)
+  default     = null
+  description = "Optional list of IAM/OIDC principal ARNs permitted to assume fortscan-solid-runtime-role via STS."
+}

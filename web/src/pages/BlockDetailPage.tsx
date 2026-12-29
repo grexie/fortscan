@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { CheckCircle2, ChevronLeft, ChevronRight, ShieldCheck, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
-import type { BlockRpc } from "../api/types";
+import type { BlockRpc, CommitteeResponse } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { PrivacyBadge } from "../components/PrivacyBadge";
@@ -10,6 +10,7 @@ import { RelativeTime } from "../components/RelativeTime";
 import { formatUnits, normalizeHex } from "../codec/fip4";
 import {
   computeBlockHeaderHash,
+  selectCommitteeForFinality,
   verifyFinalityCertificateClientSide,
   type FinalityCertificateJson,
   type FinalityVerificationResult,
@@ -23,6 +24,7 @@ export const BlockDetailPage: React.FC = () => {
   const [tab, setTab] = useState<TabId>("overview");
   const [block, setBlock] = useState<BlockRpc | null>(null);
   const [cert, setCert] = useState<FinalityCertificateJson | null>(null);
+  const [committee, setCommittee] = useState<CommitteeResponse | null>(null);
   const [verifyRes, setVerifyRes] = useState<FinalityVerificationResult | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -36,11 +38,15 @@ export const BlockDetailPage: React.FC = () => {
       setVerifyRes(null);
       try {
         const isHexHash = /^(0x)?[0-9a-fA-F]{64}$/.test(heightOrHash);
-        const blk = isHexHash
-          ? await fortscanApi.getBlockByHash(chainId, heightOrHash)
-          : await fortscanApi.getBlock(chainId, heightOrHash, false);
+        const [blk, comm] = await Promise.all([
+          isHexHash
+            ? fortscanApi.getBlockByHash(chainId, heightOrHash)
+            : fortscanApi.getBlock(chainId, heightOrHash, false),
+          fortscanApi.getCommittee(chainId).catch(() => null),
+        ]);
         if (!active) return;
         setBlock(blk);
+        setCommittee(comm);
         try {
           const fc = await fortscanApi.getFinalityCertificate(chainId, blk.header.height);
           if (active) setCert(fc);
@@ -60,10 +66,30 @@ export const BlockDetailPage: React.FC = () => {
   }, [chainId, heightOrHash]);
 
   const runClientVerify = () => {
-    if (!cert) return;
+    if (!cert || !block) return;
     setVerifying(true);
     try {
-      const res = verifyFinalityCertificateClientSide(cert, chainId, network.trustedValidators);
+      const hdrHash = (() => {
+        try {
+          return computeBlockHeaderHash(block.header);
+        } catch {
+          return block.block_hash ? normalizeHex(block.block_hash, true) : undefined;
+        }
+      })();
+      const committeeOpts = selectCommitteeForFinality(
+        committee,
+        network.trustedValidators,
+        block.header.committee_root,
+        network.trustedCommitteeRoots
+      );
+      const res = verifyFinalityCertificateClientSide(cert, chainId, network.trustedValidators, {
+        height: block.header.height,
+        blockHash: hdrHash,
+        supplyRoot: block.header.supply_root
+          ? normalizeHex(block.header.supply_root, true)
+          : undefined,
+        ...committeeOpts,
+      });
       setVerifyRes(res);
     } finally {
       setVerifying(false);
@@ -134,7 +160,20 @@ export const BlockDetailPage: React.FC = () => {
           <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
             Block <span className="font-mono text-[#71717A] dark:text-[#8B949E]">#{h.height.toLocaleString()}</span>
           </h1>
-          <PrivacyBadge kind="certified" label={cert ? "Finalized" : `Protocol V${h.protocol_version}`} />
+          <PrivacyBadge
+            kind={verifyRes?.valid ? "certified" : "scoped"}
+            label={
+              verifyRes?.valid
+                ? verifyRes.quorumMode === "epoch-weighted"
+                  ? "Verified Locally (Epoch-Weighted Quorum)"
+                  : "Verified Locally (Pinned Roster)"
+                : verifyRes && !verifyRes.valid
+                  ? "Verification Failed"
+                  : cert
+                    ? "Certificate Retrieved (Unverified Locally)"
+                    : `Protocol V${h.protocol_version}`
+            }
+          />
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -185,7 +224,21 @@ export const BlockDetailPage: React.FC = () => {
         <div className="fs-card divide-y divide-[#F0F1F3] text-[13px] dark:divide-[#1E222A]">
           {[
             { label: "Block Height", val: <span className="font-mono font-semibold">{h.height.toLocaleString()}</span> },
-            { label: "Status", val: <PrivacyBadge kind="certified" label={cert ? "Finalized (BFT QC)" : "Included"} /> },
+            {
+              label: "Status",
+              val: (
+                <PrivacyBadge
+                  kind={verifyRes?.valid ? "certified" : "scoped"}
+                  label={
+                    verifyRes?.valid
+                      ? "In-Browser Verified (ML-DSA-65 Quorum)"
+                      : cert
+                        ? "Node-Reported Finalized (Verify in Finality Tab)"
+                        : "Included (No Certificate)"
+                  }
+                />
+              ),
+            },
             {
               label: "Timestamp",
               val: <RelativeTime timestampMs={h.timestamp_ms} withUtc className="tabular-nums" />,
@@ -356,12 +409,21 @@ export const BlockDetailPage: React.FC = () => {
                   <XCircle className="h-4 w-4" />
                 )}
                 {verifyRes.valid
-                  ? `Verified ${verifyRes.verifiedSigners.length}/${verifyRes.quorumRequired} ML-DSA-65 Quorum Signatures`
-                  : `Partial Verification: ${verifyRes.reason}`}
+                  ? verifyRes.quorumMode === "epoch-weighted"
+                    ? `Verified ${verifyRes.verifiedWeight}/${verifyRes.quorumWeightRequired} Quorum Weight (${verifyRes.verifiedSigners.length} ML-DSA-65 signers, ${verifyRes.quorumMode})`
+                    : `Verified ${verifyRes.verifiedSigners.length}/${verifyRes.quorumRequired} ML-DSA-65 Quorum Signatures (${verifyRes.quorumMode})`
+                  : `Verification Failed: ${verifyRes.reason}`}
               </div>
-              <div className="mt-1 font-mono text-[11.5px]">
-                Unified state_root: {verifyRes.stateRootMatches ? "MATCH" : "MISMATCH"} (
-                {verifyRes.stateRootRecomputed})
+              <div className="mt-1 font-mono text-[11.5px] space-y-0.5">
+                <div>
+                  Unified state_root: {verifyRes.stateRootMatches ? "MATCH" : "MISMATCH"} (
+                  {verifyRes.stateRootRecomputed})
+                </div>
+                <div>
+                  Block Binding: height={verifyRes.heightMatches ? "MATCH" : "MISMATCH"}, block_hash=
+                  {verifyRes.blockHashMatches ? "MATCH" : "MISMATCH"}, supply_root=
+                  {verifyRes.supplyRootMatches ? "MATCH" : "MISMATCH"}
+                </div>
               </div>
             </div>
           )}

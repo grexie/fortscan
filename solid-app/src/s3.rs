@@ -5,8 +5,7 @@
 //! seamlessly alongside the `/sources` `solid-storage` VFS mount.
 
 use crate::dynamodb::{format_amz_timestamps, hmac_sha256, sha256_hex, DynamoConfig};
-use crate::http_client;
-use wasi::clocks::wall_clock;
+use crate::{db, http_client};
 
 pub fn sources_bucket_from_env() -> Option<String> {
     std::env::var("SOURCES_S3_BUCKET")
@@ -28,7 +27,7 @@ fn s3_sign_and_send(
     let canonical_uri = format!("/{clean_key}");
     let url = format!("https://{host}{canonical_uri}");
 
-    let now_secs = wall_clock::now().seconds;
+    let now_secs = db::now_epoch_s();
     let (date_stamp, amz_date) = format_amz_timestamps(now_secs);
     let payload_hash = sha256_hex(body.unwrap_or(b""));
 
@@ -130,5 +129,14 @@ pub fn get_object(cfg: &DynamoConfig, bucket: &str, key: &str) -> Result<Option<
         Ok(None)
     } else {
         Err(format!("S3 GetObject HTTP {status}"))
+    }
+}
+
+pub fn delete_object(cfg: &DynamoConfig, bucket: &str, key: &str) -> Result<(), String> {
+    let (status, _) = s3_sign_and_send(cfg, bucket, key, "DELETE", None, None)?;
+    if (200..300).contains(&status) || status == 404 {
+        Ok(())
+    } else {
+        Err(format!("S3 DeleteObject HTTP {status}"))
     }
 }

@@ -17,11 +17,57 @@ import {
   decodeMethodOutputs,
   encodeMethodCall,
   fip4SelectorHex,
+  isValidFortAddress,
   methodCanonicalSignature,
   parseUnits,
+  shellSingleQuoteEscape,
   type AbiMethod,
 } from "../../codec/fip4";
 import { useApp } from "../../context/AppContext";
+
+export function buildSafeCurlCommand(rpcUrl: string, address: string, dataHex: string): string {
+  const cleanAddr = address.trim().toLowerCase();
+  if (!isValidFortAddress(cleanAddr)) {
+    throw new Error("Refusing to build curl snippet for invalid fort1... address");
+  }
+  const cleanData = dataHex.trim().replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]*$/.test(cleanData) || cleanData.length % 2 !== 0) {
+    throw new Error("Refusing to build curl snippet for non-hex calldata");
+  }
+  const safeUrl = shellSingleQuoteEscape(`${rpcUrl.replace(/\/$/, "")}/call`);
+  const safeBody = shellSingleQuoteEscape(
+    JSON.stringify({
+      to: cleanAddr,
+      data_hex: cleanData,
+    })
+  );
+  return `curl -sS -X POST '${safeUrl}' -H 'content-type: application/json' -d '${safeBody}'`;
+}
+
+async function resolveTag32ContractAllowance(
+  chainId: ChainId,
+  inputsMeta: AbiMethod["inputs"],
+  values: string[]
+): Promise<boolean> {
+  let hasFort1Tag32 = false;
+  for (let i = 0; i < inputsMeta.length; i++) {
+    const inp = inputsMeta[i];
+    if (inp.type === "tag32" && (values[i] || "").trim().toLowerCase().startsWith("fort1")) {
+      hasFort1Tag32 = true;
+      const addr = values[i].trim().toLowerCase();
+      if (!isValidFortAddress(addr)) {
+        throw new Error(`Invalid fort1... address in tag32 field "${inp.name}".`);
+      }
+      const code = await fortscanApi.getCode(chainId, addr);
+      if (!code.has_code) {
+        throw new Error(
+          `Blocked: "${inp.name}" is a contract-scoped tag32, NOT a user wallet address. "${addr}" has no deployed contract code on-chain — sending tokens to a raw user fort1... address hash permanently burns them! Obtain the recipient's contract-scoped 64-hex tag32 from Honeypot.`
+        );
+      }
+    }
+  }
+  return hasFort1Tag32;
+}
 
 const ReadMethodCard: React.FC<{
   chainId: ChainId;
@@ -43,11 +89,21 @@ const ReadMethodCard: React.FC<{
   const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
 
   const sig = methodCanonicalSignature(method);
-  const selHex = method.selector || fip4SelectorHex(sig);
+  const computedSelHex = fip4SelectorHex(sig);
+  const selectorMismatch = Boolean(
+    method.selector &&
+      `0x${method.selector.trim().replace(/^0x/i, "").toLowerCase()}` !== computedSelHex
+  );
+  const selHex = computedSelHex;
   const returnSig = method.outputs.map((o) => o.type).join(", ");
 
-  const buildCalldataHex = () => {
-    const encoded = encodeMethodCall(method, inputs);
+  const buildCalldataHex = (allowContractTag32 = false) => {
+    if (selectorMismatch) {
+      throw new Error(`ABI selector mismatch for ${sig}: declared ${method.selector} != ${computedSelHex}`);
+    }
+    const encoded = encodeMethodCall(method, inputs, {
+      allowContractAddressHashForTag32: allowContractTag32,
+    });
     return bytesToHex(encoded, false);
   };
 
@@ -56,7 +112,8 @@ const ReadMethodCard: React.FC<{
     setLoading(true);
     setError(null);
     try {
-      const dataHex = buildCalldataHex();
+      const allowContractTag32 = await resolveTag32ContractAllowance(chainId, method.inputs, inputs);
+      const dataHex = buildCalldataHex(allowContractTag32);
       const res = await fortscanApi.callContract(chainId, {
         to: address,
         data_hex: dataHex,
@@ -74,14 +131,12 @@ const ReadMethodCard: React.FC<{
 
   const copySnippet = async (kind: "curl" | "jsonrpc") => {
     try {
-      const dataHex = buildCalldataHex();
+      const allowContractTag32 = await resolveTag32ContractAllowance(chainId, method.inputs, inputs);
+      const dataHex = buildCalldataHex(allowContractTag32);
       const rpcUrl = NETWORKS[chainId].rpcUrl;
       const text =
         kind === "curl"
-          ? `curl -sS -X POST ${rpcUrl}/call -H 'content-type: application/json' -d '${JSON.stringify({
-              to: address,
-              data_hex: dataHex,
-            })}'`
+          ? buildSafeCurlCommand(rpcUrl, address, dataHex)
           : JSON.stringify(
               {
                 jsonrpc: "2.0",
@@ -95,8 +150,8 @@ const ReadMethodCard: React.FC<{
       await navigator.clipboard.writeText(text);
       setCopiedSnippet(kind);
       setTimeout(() => setCopiedSnippet(null), 1500);
-    } catch {
-      // ignore invalid args before copy
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Cannot build snippet for invalid arguments");
     }
   };
 
@@ -164,13 +219,15 @@ const ReadMethodCard: React.FC<{
                   setInputs((prev) => prev.map((v, idx) => (idx === i ? e.target.value : v)))
                 }
                 placeholder={
-                  inp.type === "tag32" || inp.type === "address"
-                    ? "fort1... or 64-hex tag32"
-                    : inp.type === "bytes4"
-                      ? "0xb03c3088"
-                      : inp.type === "bytes32"
-                        ? "0x..."
-                        : inp.type
+                  inp.type === "tag32"
+                    ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
+                    : inp.type === "address"
+                      ? "fort1... contract address or 64-hex"
+                      : inp.type === "bytes4"
+                        ? "0xb03c3088"
+                        : inp.type === "bytes32"
+                          ? "0x..."
+                          : inp.type
                 }
                 className="fs-input font-mono"
               />
@@ -304,7 +361,13 @@ const WriteMethodCard: React.FC<{
   const [receipt, setReceipt] = useState<{ txHash: string; status: string } | null>(null);
 
   const sig = methodCanonicalSignature(method);
-  const selHex = method.selector || fip4SelectorHex(sig);
+  const computedSelHex = fip4SelectorHex(sig);
+  const selectorMismatch = Boolean(
+    method.selector &&
+      `0x${method.selector.trim().replace(/^0x/i, "").toLowerCase()}` !== computedSelHex
+  );
+  const selHex = computedSelHex;
+  const hasTag32Input = publicInputs.some((i) => i.type === "tag32");
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -312,7 +375,15 @@ const WriteMethodCard: React.FC<{
     setError(null);
     setReceipt(null);
     try {
-      const fullCalldata = encodeMethodCall(method, inputs);
+      if (selectorMismatch) {
+        throw new Error(
+          `Blocked: ABI selector ${method.selector} does not match SHA3-256 selector ${computedSelHex} for ${sig}`
+        );
+      }
+      const allowContractTag32 = await resolveTag32ContractAllowance(chainId, publicInputs, inputs);
+      const fullCalldata = encodeMethodCall(method, inputs, {
+        allowContractAddressHashForTag32: allowContractTag32,
+      });
       const argsOnlyHex = bytesToHex(fullCalldata.slice(4), true);
       const attachedBase = attachedFort.trim()
         ? parseUnits(attachedFort.trim(), 18).toString()
@@ -387,6 +458,13 @@ const WriteMethodCard: React.FC<{
           {method.description && (
             <p className="text-[12px] text-[#71717A] dark:text-[#8B949E]">{method.description}</p>
           )}
+          {hasTag32Input && (
+            <div className="rounded-md border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[11.5px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
+              <strong>Contract-Scoped tag32 Warning:</strong> Enter the recipient&apos;s 64-hex
+              contract-scoped <code>tag32</code> (derived in Honeypot for this exact contract).
+              Never paste a raw user <code>fort1...</code> address — doing so burns tokens permanently.
+            </div>
+          )}
           {publicInputs.map((inp, i) => (
             <div key={inp.name + i}>
               <div className="mb-1 flex items-center justify-between">
@@ -417,7 +495,11 @@ const WriteMethodCard: React.FC<{
                 onChange={(e) =>
                   setInputs((prev) => prev.map((v, idx) => (idx === i ? e.target.value : v)))
                 }
-                placeholder={inp.type}
+                placeholder={
+                  inp.type === "tag32"
+                    ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
+                    : inp.type
+                }
                 className="fs-input font-mono"
               />
             </div>

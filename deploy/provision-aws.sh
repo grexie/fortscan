@@ -102,7 +102,43 @@ aws s3api put-public-access-block \
   --bucket "$BUCKET" \
   --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
 
-echo "==> Ensuring scoped IAM user ${IAM_USER}"
+aws s3api put-bucket-versioning \
+  --bucket "$BUCKET" \
+  --versioning-configuration "Status=Enabled"
+
+aws s3api put-bucket-encryption \
+  --bucket "$BUCKET" \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"},"BucketKeyEnabled":true}]}'
+
+aws s3api put-bucket-lifecycle-configuration \
+  --bucket "$BUCKET" \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-staged-deploy-intents-24h","Status":"Enabled","Filter":{"Prefix":"sources/deploy-intents/"},"Expiration":{"Days":1},"NoncurrentVersionExpiration":{"NoncurrentDays":1}}]}'
+
+# FORTSCAN-017: Enforce TLS-only access to the S3 bucket (matches deploy/terraform/main.tf)
+TLS_POLICY_JSON=$(cat <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}",
+        "arn:aws:s3:::${BUCKET}/*"
+      ],
+      "Condition": {
+        "Bool": { "aws:SecureTransport": "false" }
+      }
+    }
+  ]
+}
+EOF
+)
+aws s3api put-bucket-policy --bucket "$BUCKET" --policy "$TLS_POLICY_JSON"
+
+echo "==> Ensuring scoped IAM user ${IAM_USER} (NOTE: prefer short-lived STS IAM Role from deploy/terraform/main.tf in production)"
 aws iam create-user --user-name "$IAM_USER" >/dev/null 2>&1 || true
 
 POLICY_JSON=$(cat <<EOF
@@ -110,19 +146,56 @@ POLICY_JSON=$(cat <<EOF
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "DynamoDbScopedRead",
       "Effect": "Allow",
       "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
       "Resource": [
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*/index/*"
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*/index/*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*/index/*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_api_keys"
       ]
     },
     {
+      "Sid": "DynamoDbScopedWrite",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Action": ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Resource": [
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_verified_sources",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contracts",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_directory",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_commitments",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_nullifiers",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contract_txs",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_tag_activity",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_verified_sources",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contracts",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_directory",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_commitments",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_nullifiers",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contract_txs",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_tag_activity",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
+      ]
+    },
+    {
+      "Sid": "DynamoDbMetaAtomicConsume",
+      "Effect": "Allow",
+      "Action": ["dynamodb:DeleteItem"],
+      "Resource": [
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
+      ]
+    },
+    {
+      "Sid": "S3SourcesReadWrite",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject", "s3:DeleteObject"],
       "Resource": [
         "arn:aws:s3:::${BUCKET}",
-        "arn:aws:s3:::${BUCKET}/*"
+        "arn:aws:s3:::${BUCKET}/sources/*"
       ]
     }
   ]
@@ -130,7 +203,7 @@ POLICY_JSON=$(cat <<EOF
 EOF
 )
 aws iam put-user-policy --user-name "$IAM_USER" --policy-name "fortscan-runtime-scoped" --policy-document "$POLICY_JSON"
-echo "  ✓ Attached least-privilege DynamoDB + S3 read policy to ${IAM_USER}"
+echo "  ✓ Attached least-privilege DynamoDB + S3 policy (chains 4314 & 4134) to ${IAM_USER}"
 
 echo "==> Ensuring \$15/month AWS Budget guardrail"
 aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name "fortscan-monthly-guardrail" >/dev/null 2>&1 || \

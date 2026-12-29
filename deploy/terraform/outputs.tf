@@ -9,6 +9,6 @@ output "sources_bucket" {
   value = aws_s3_bucket.sources.bucket
 }
 
-output "runtime_iam_user" {
-  value = aws_iam_user.fortscan_runtime.name
+output "runtime_iam_role_arn" {
+  value = aws_iam_role.fortscan_runtime.arn
 }

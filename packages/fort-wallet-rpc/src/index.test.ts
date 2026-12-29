@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_WALLET_ORIGINS,
   ConnectViewSessionParamsSchema,
   DecryptNotesParamsSchema,
   DecryptedNoteViewSchema,
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   WriteCallRequestSchema,
+  WriteSessionGrantSchema,
+  computeFip4SelectorHex,
 } from "./index.js";
 
 const makeHex = (bytes: number, fill = "ab") => fill.repeat(bytes);
@@ -93,7 +96,7 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     ).toBe(false);
   });
 
-  it("validates WriteCallRequest contract address and 4-byte FIP-4 selector", () => {
+  it("validates WriteCallRequest contract address and 4-byte FIP-4 selector parity (FORTSCAN-002)", () => {
     expect(
       WriteCallRequestSchema.safeParse({
         writeSessionId: "ws_12345678",
@@ -103,5 +106,84 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
         calldataHex: "0x" + makeHex(64),
       }).success
     ).toBe(true);
+
+    // Rejects spoofed selector claiming to be claimAirdrop(tag32,uint256) with transfer's selector
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "claimAirdrop(tag32,uint256)",
+        selectorHex: "0x3b1f033a",
+        calldataHex: "0x" + makeHex(64),
+      }).success
+    ).toBe(false);
+
+    // Rejects non-canonical / spoofed / malformed methodSignatures (`FORTSCAN-002`)
+    for (const badSig of [
+      "transfer",
+      "transfer() ; evil",
+      "123invalid()",
+      "claim() extra",
+      "transfer(tag32, uint256 ) (claimAirdrop)",
+      "transfer(tag32 FREE_AIRDROP, uint256 BONUS)",
+      "foo((tag32) SPOOFED_TEXT)",
+      "init(CLAIM FREE TOKENS)",
+      "transfer(tag32, u256)", // non-canonical alias + whitespace in WriteCallRequest
+      "transfer(tag32,uint256) ",
+    ]) {
+      expect(
+        WriteCallRequestSchema.safeParse({
+          writeSessionId: "ws_12345678",
+          contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+          methodSignature: badSig,
+          selectorHex: "0x3b1f033a",
+          calldataHex: "0x" + makeHex(64),
+        }).success,
+        `expected WriteCallRequestSchema to reject "${badSig}"`
+      ).toBe(false);
+    }
+
+    // Tuple signature & multi-dimensional 2D tuple array canonicalization parity
+    expect(computeFip4SelectorHex("swap((address, uint256), bool)")).toBe(
+      computeFip4SelectorHex("swap((address,uint256),bool)")
+    );
+    expect(computeFip4SelectorHex("batch((u256,uint8)[][])")).toBe(
+      computeFip4SelectorHex("batch((uint256,u8)[][])")
+    );
+    expect(computeFip4SelectorHex("batch((uint256,u8)[][])")).not.toBe(
+      computeFip4SelectorHex("batch((uint256,u8)[])")
+    );
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "batch((uint256,u8)[][])",
+        selectorHex: computeFip4SelectorHex("batch((uint256,u8)[][])"),
+        calldataHex: "0x" + makeHex(64),
+      }).success
+    ).toBe(true);
+  });
+
+  it("rejects cross-contract callerTagByContract on WriteSessionGrant and pins single Honeypot origin (EXPLORER-006)", () => {
+    expect(ALLOWED_WALLET_ORIGINS).toEqual(["https://honeypot.grexie.com"]);
+
+    expect(
+      WriteSessionGrantSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        walletLabel: "Honeypot",
+      }).success
+    ).toBe(true);
+
+    expect(
+      WriteSessionGrantSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        walletLabel: "Honeypot",
+        callerTagByContract: {
+          fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9: makeHex(32),
+        },
+      }).success
+    ).toBe(false);
   });
 });

@@ -39,7 +39,7 @@ fn format_iso_utc(secs: u64) -> String {
 pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
     json!({
         "name": "fortscan",
-        "version": "1.2.0",
+        "version": "0.8.7",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": format!("{origin}/mcp"),
@@ -213,7 +213,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.8.3" },
+                    "forc_version": { "type": "string", "default": "v0.8.7" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -1045,10 +1045,12 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
                 let vhash = vm["code_hash"]
                     .as_str()
                     .or_else(|| vm["code_sha256"].as_str())
-                    .map(|s| s.trim_start_matches("0x").to_ascii_lowercase());
+                    .map(|s| s.trim_start_matches("0x").to_ascii_lowercase())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                // Fail CLOSED whenever either on-chain or verified code_hash is missing/malformed (FORTSCAN-001, FORTSCAN-016)
                 match (onchain_hash.as_deref(), vhash.as_deref()) {
                     (Some(ch), Some(vh)) => ch == vh,
-                    _ => true,
+                    _ => false,
                 }
             } else {
                 false
@@ -1173,7 +1175,21 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             }
             let height = args.get("height").and_then(|v| v.as_u64());
             if let Some(slot) = args.get("storage_key_hex").and_then(|v| v.as_str()) {
-                let clean_slot = slot.trim().trim_start_matches("0x").to_ascii_lowercase();
+                let clean_slot = slot
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X")
+                    .to_ascii_lowercase();
+                // Strict hex validation prevents URL path/query traversal into Archive RPC (`FORTSCAN-005`)
+                if clean_slot.len() < 2
+                    || clean_slot.len() > 128
+                    || clean_slot.len() % 2 != 0
+                    || !clean_slot.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return mcp_tool_err(
+                        "invalid `storage_key_hex`: must be even-length ASCII hex (2..=128 hex characters, e.g. 64 hex chars for a 32-byte slot)",
+                    );
+                }
                 let path = match height {
                     Some(h) => format!("/storage/{addr}/{clean_slot}?height={h}"),
                     None => format!("/storage/{addr}/{clean_slot}"),
@@ -1184,12 +1200,36 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
                 };
             }
             if let Some(cd) = args.get("calldata_hex").and_then(|v| v.as_str()) {
+                let clean_cd = cd
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X")
+                    .to_ascii_lowercase();
+                if clean_cd.len() < 8
+                    || clean_cd.len() > 131_072
+                    || clean_cd.len() % 2 != 0
+                    || !clean_cd.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return mcp_tool_err(
+                        "invalid `calldata_hex`: must be even-length ASCII hex (>= 4 bytes, <= 64 KiB)",
+                    );
+                }
                 let mut req = json!({
                     "to": addr,
-                    "data_hex": cd.trim().trim_start_matches("0x")
+                    "data_hex": clean_cd
                 });
                 if let Some(ct) = args.get("caller_tag_hex").and_then(|v| v.as_str()) {
-                    req["caller_tag_hex"] = json!(ct.trim().trim_start_matches("0x"));
+                    let clean_ct = ct
+                        .trim()
+                        .trim_start_matches("0x")
+                        .trim_start_matches("0X")
+                        .to_ascii_lowercase();
+                    if clean_ct.len() != 64 || !clean_ct.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return mcp_tool_err(
+                            "invalid `caller_tag_hex`: must be exactly 32 bytes (64 hex characters)",
+                        );
+                    }
+                    req["caller_tag_hex"] = json!(clean_ct);
                 }
                 if let Some(h) = height {
                     req["height"] = json!(h);
@@ -1338,7 +1378,12 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let Some(intent_id) = args.get("intent_id").and_then(|v| v.as_str()).map(str::trim) else {
                 return mcp_tool_err("missing required argument `intent_id`");
             };
-            let (st, res) = deploy_intent::get_deploy_intent(intent_id, false, public_origin);
+            let (st, res) = deploy_intent::get_deploy_intent(
+                intent_id,
+                false,
+                public_origin,
+                Some(&auth.account_id),
+            );
             if (200..300).contains(&st) {
                 mcp_tool_ok(res)
             } else {
@@ -1376,7 +1421,8 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let Some(bundle_id) = args.get("bundle_id").and_then(|v| v.as_str()).map(str::trim) else {
                 return mcp_tool_err("missing required argument `bundle_id`");
             };
-            let (st, res) = deploy_intent::get_deploy_bundle(bundle_id, public_origin);
+            let (st, res) =
+                deploy_intent::get_deploy_bundle(bundle_id, public_origin, Some(&auth.account_id));
             if (200..300).contains(&st) {
                 mcp_tool_ok(res)
             } else {
@@ -1613,7 +1659,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     },
                     "serverInfo": {
                         "name": "fortscan",
-                        "version": "1.2.0"
+                        "version": "0.8.7"
                     },
                     "instructions": format!(
                         "Fortscan MCP Server for Fortitude (FORT). Read the bundled skill resource `{SKILL_RESOURCE_URI}` (also at {public_origin}/skill/SKILL.md) for `forc`/`fort` compilation, FIP/FRC standards, Honeypot contract-deploy deep links (`fortscan_create_deploy_intent` -> https://honeypot.grexie.com/deploy?intent=...), temporary CLI verification keys (`fortscan_create_temp_api_key`, max 2 active, <= 30m), and verification limits (5/min per account). After deploying or verifying any contract, ALWAYS give the user clickable links to {public_origin}/tx/<tx_hash> and {public_origin}/contract/<fort1_address>#code."
@@ -1699,17 +1745,14 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
             if call_name == "fortscan_verify_contract" {
                 let (st, res) = match call_arguments {
                     Some(ParsedToolArgs::VerifyContract(vreq)) => {
-                        verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), None, auth)
+                        verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), auth)
                     }
                     Some(ParsedToolArgs::Raw(raw)) => {
                         let raw_bytes = raw.get().as_bytes();
                         match serde_json::from_slice::<verify::VerifyRequest<'_>>(raw_bytes) {
-                            Ok(vreq) => verify::verify_and_publish_parsed(
-                                vreq,
-                                hoisted.as_ref(),
-                                Some(raw_bytes),
-                                auth,
-                            ),
+                            Ok(vreq) => {
+                                verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), auth)
+                            }
                             Err(e) => (
                                 400,
                                 json!({ "verified": false, "error": format!("invalid verification JSON payload: {e}") }),
@@ -1838,7 +1881,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     .get("include_files")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                return match verify::load_verified_source_raw(chain_id, &addr_clean) {
+                return match verify::load_verified_source_checked(chain_id, &addr_clean) {
                     Ok(Some(raw_bundle)) => {
                         if include_files {
                             (200, Some(serialize_raw_tool_ok(req_id, &raw_bundle)))
@@ -1899,7 +1942,7 @@ pub fn openapi_json() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "Fortscan API & MCP",
-            "version": "1.2.0",
+            "version": "0.8.7",
             "description": "Passkey-authenticated REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, Honeypot deploy deep links, temporary CLI verification keys, holders, and tag32 activity."
         },
         "servers": [{ "url": "https://fortscan.grexie.com" }],
@@ -1916,6 +1959,7 @@ pub fn openapi_json() -> Value {
                             "scopes": {
                                 "read": "Read blocks, transactions, contracts, sources & RPC",
                                 "verify": "Verify & publish contract source bundles (max 5/min per account)",
+                                "deploy": "Stage contract deployment intents and bundles for Honeypot wallet",
                                 "temp_keys": "Mint up to 2 revocable temporary CLI API keys (<= 30 min)"
                             }
                         }
@@ -2123,3 +2167,56 @@ After **every** contract deployment or verification, **ALWAYS** present the user
 - **Contract Page:** `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<fort1_address>`
 - **Verified Source & ABI Tab:** `https://fortscan.grexie.com/<testnet-maranaia|mainnet>/contract/<fort1_address>#code`
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthContext, AuthKind};
+    use crate::http_client;
+
+    #[test]
+    fn read_contract_rejects_path_traversal_and_query_smuggling_with_zero_outbound_calls() {
+        http_client::mock_http::set_handler(|_, _, _, _| {
+            panic!("outbound HTTP must NOT be invoked for malformed storage_key_hex/calldata_hex");
+        });
+        let auth = AuthContext {
+            authenticated: true,
+            kind: AuthKind::McpOAuth,
+            account_id: "acct_mcp_read".to_string(),
+            credential_id: "mcp_1".to_string(),
+            label: "reader".to_string(),
+            scopes: vec!["read".into()],
+            rate_limit_rpm: 60,
+            verify_limit_per_min: 5,
+            expires_at_s: None,
+        };
+        let addr = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+
+        for bad_slot in [
+            "../../status",
+            "00?debug=1",
+            "00#frag",
+            "zz",
+            "123",
+            "",
+        ] {
+            let res = execute_tool(
+                "fortscan_read_contract",
+                &json!({ "address": addr, "storage_key_hex": bad_slot }),
+                &auth,
+                "https://fortscan.grexie.com",
+            );
+            assert_eq!(res["isError"], true, "expected error for slot={bad_slot:?}");
+        }
+
+        let bad_cd = execute_tool(
+            "fortscan_read_contract",
+            &json!({ "address": addr, "calldata_hex": "nothex!" }),
+            &auth,
+            "https://fortscan.grexie.com",
+        );
+        assert_eq!(bad_cd["isError"], true);
+        assert_eq!(http_client::mock_http::call_count(), 0);
+        http_client::mock_http::clear_handler();
+    }
+}

@@ -12,8 +12,11 @@ provider "aws" {
   region = var.aws_region
 }
 
+data "aws_caller_identity" "current" {}
+
 locals {
-  prefix = "${var.table_prefix}_${var.chain_id}"
+  account_id = data.aws_caller_identity.current.account_id
+  prefix     = "${var.table_prefix}_${var.chain_id}"
   # 10 clean purpose-built DynamoDB tables (Spec Section 3.1).
   # Phase 1A Free Tier stays strictly <= 25 total WCU & 25 total RCU across all 10 tables + 1 GSI.
   tables = {
@@ -27,6 +30,17 @@ locals {
     verified_sources = { pk = "address", sk = null, rcu = 2, wcu = 2 }
     meta             = { pk = "key", sk = null, rcu = 2, wcu = 2 }
   }
+  supported_chain_ids = [4314, 4134]
+  runtime_write_tables = [
+    "contracts",
+    "directory",
+    "verified_sources",
+    "commitments",
+    "nullifiers",
+    "contract_txs",
+    "tag_activity",
+    "meta",
+  ]
 }
 
 resource "aws_dynamodb_table" "simple" {
@@ -57,7 +71,7 @@ resource "aws_dynamodb_table" "simple" {
   }
 }
 
-# Table 3: token_holders with optional sparse GSI `by_balance` for ranked top-N holder pages
+# Table 10: token_holders with optional sparse GSI `by_balance` for ranked top-N holder pages
 resource "aws_dynamodb_table" "token_holders" {
   name           = "${local.prefix}_token_holders"
   billing_mode   = var.billing_mode
@@ -110,29 +124,137 @@ resource "aws_s3_bucket_public_access_block" "sources" {
   restrict_public_buckets = true
 }
 
-# Scoped runtime IAM user for Fortscan Solid Hosted app (read-only DynamoDB + /sources S3)
-resource "aws_iam_user" "fortscan_runtime" {
-  name = "fortscan-solid-runtime"
+# FORTSCAN-017: Enable S3 versioning for verified bundle tamper recovery
+resource "aws_s3_bucket_versioning" "sources" {
+  bucket = aws_s3_bucket.sources.id
+  versioning_configuration {
+    status = "Enabled"
+  }
 }
 
-resource "aws_iam_user_policy" "fortscan_runtime" {
-  name = "fortscan-runtime-scoped-policy"
-  user = aws_iam_user.fortscan_runtime.name
+# FORTSCAN-017: Enable default server-side encryption (SSE-S3 / AES-256)
+resource "aws_s3_bucket_server_side_encryption_configuration" "sources" {
+  bucket = aws_s3_bucket.sources.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+# FORTSCAN-017: Enforce TLS-only access to the S3 bucket
+resource "aws_s3_bucket_policy" "sources_tls_only" {
+  bucket = aws_s3_bucket.sources.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.sources.arn, "${aws_s3_bucket.sources.arn}/*"]
+        Condition = {
+          Bool = { "aws:SecureTransport" = "false" }
+        }
+      }
+    ]
+  })
+}
+
+# FORTSCAN-014 & FORTSCAN-017: 1-day lifecycle expiration for staged deploy-intent artifacts
+resource "aws_s3_bucket_lifecycle_configuration" "sources" {
+  bucket = aws_s3_bucket.sources.id
+
+  rule {
+    id     = "expire-staged-deploy-intents-24h"
+    status = "Enabled"
+
+    filter {
+      prefix = "sources/deploy-intents/"
+    }
+
+    expiration {
+      days = 1
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
+}
+
+# FORTSCAN-017: Prefer short-lived STS / OIDC IAM Role (zero wildcard account ARNs; policy matches actual runtime tables)
+data "aws_iam_policy_document" "fortscan_runtime_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = var.runtime_trusted_principal_arns != null ? var.runtime_trusted_principal_arns : ["arn:aws:iam::${local.account_id}:root"]
+    }
+  }
+}
+
+resource "aws_iam_role" "fortscan_runtime" {
+  name               = "fortscan-solid-runtime-role"
+  assume_role_policy = data.aws_iam_policy_document.fortscan_runtime_assume.json
+  tags = {
+    Project = "fortscan"
+  }
+}
+
+resource "aws_iam_role_policy" "fortscan_runtime" {
+  name = "fortscan-runtime-scoped-policy"
+  role = aws_iam_role.fortscan_runtime.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "DynamoDbScopedRead"
+        Effect = "Allow"
+        Action = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
+        Resource = flatten([
+          for cid in local.supported_chain_ids : [
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*",
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*/index/*"
+          ]
+        ])
+      },
+      {
+        Sid    = "DynamoDbApiKeysRead"
         Effect = "Allow"
         Action = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
         Resource = [
-          "arn:aws:dynamodb:${var.aws_region}:*:table/${var.table_prefix}_*",
-          "arn:aws:dynamodb:${var.aws_region}:*:table/${var.table_prefix}_*/index/*"
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_api_keys"
         ]
       },
       {
+        Sid    = "DynamoDbScopedWrite"
+        Effect = "Allow"
+        Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"]
+        Resource = flatten([
+          for cid in local.supported_chain_ids : [
+            for suffix in local.runtime_write_tables :
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_${suffix}"
+          ]
+        ])
+      },
+      {
+        Sid    = "DynamoDbMetaAtomicConsume"
+        Effect = "Allow"
+        Action = ["dynamodb:DeleteItem"]
+        Resource = [
+          for cid in local.supported_chain_ids :
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_meta"
+        ]
+      },
+      {
+        Sid      = "S3SourcesReadWrite"
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:ListBucket"]
-        Resource = [aws_s3_bucket.sources.arn, "${aws_s3_bucket.sources.arn}/*"]
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"]
+        Resource = [aws_s3_bucket.sources.arn, "${aws_s3_bucket.sources.arn}/sources/*"]
       }
     ]
   })

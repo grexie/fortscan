@@ -13,11 +13,16 @@
 //! 9. fortscan_<id>_verified_sources
 //! 10. fortscan_<id>_meta
 
-use crate::http_client;
+use crate::{db, http_client};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use wasi::clocks::wall_clock;
+
+pub const ERR_CONDITIONAL_CHECK_FAILED: &str = "ConditionalCheckFailed";
+
+/// Process-wide test lock for tests that mutate or depend on `AWS_*` / `VERIFIER_*` env vars.
+#[cfg(test)]
+pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -107,7 +112,7 @@ pub fn dynamodb_call(cfg: &DynamoConfig, target_op: &str, payload: &Value) -> Re
     let url = format!("https://{host}/");
     let target = format!("DynamoDB_20120810.{target_op}");
 
-    let now_secs = wall_clock::now().seconds;
+    let now_secs = db::now_epoch_s();
     let (date_stamp, amz_date) = format_amz_timestamps(now_secs);
     let payload_hash = sha256_hex(&body_bytes);
 
@@ -169,6 +174,13 @@ pub fn dynamodb_call(cfg: &DynamoConfig, target_op: &str, payload: &Value) -> Re
     if (200..300).contains(&status) {
         Ok(parsed)
     } else {
+        let err_type = parsed
+            .get("__type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if err_type.contains("ConditionalCheckFailedException") {
+            return Err(ERR_CONDITIONAL_CHECK_FAILED.to_string());
+        }
         // Never leak raw AWS/DynamoDB table names, ARNs, or internal exception strings to callers.
         if (400..500).contains(&status) {
             Err("index query rejected (invalid parameter or resource)".to_string())
@@ -288,6 +300,76 @@ pub fn put_item(
     Ok(())
 }
 
+pub fn put_item_conditional(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    item: &Value,
+    condition_expression: &str,
+    expr_attr_names: Option<Map<String, Value>>,
+    expr_attr_values: Option<Map<String, Value>>,
+) -> Result<(), String> {
+    let marshaled = marshal_item(item)?;
+    let mut payload = json!({
+        "TableName": cfg.table(chain_id, table_suffix),
+        "Item": marshaled,
+        "ConditionExpression": condition_expression,
+    });
+    if let Some(names) = expr_attr_names {
+        if !names.is_empty() {
+            payload["ExpressionAttributeNames"] = Value::Object(names);
+        }
+    }
+    if let Some(vals) = expr_attr_values {
+        if !vals.is_empty() {
+            let mut m = Map::with_capacity(vals.len());
+            for (k, v) in vals {
+                m.insert(k, marshal_attr(&v));
+            }
+            payload["ExpressionAttributeValues"] = Value::Object(m);
+        }
+    }
+    dynamodb_call(cfg, "PutItem", &payload)?;
+    Ok(())
+}
+
+pub fn update_item(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    key: &Value,
+    update_expression: &str,
+    expr_attr_names: Option<Map<String, Value>>,
+    expr_attr_values: Option<Map<String, Value>>,
+    condition_expression: Option<&str>,
+) -> Result<(), String> {
+    let marshaled_key = marshal_item(key)?;
+    let mut payload = json!({
+        "TableName": cfg.table(chain_id, table_suffix),
+        "Key": marshaled_key,
+        "UpdateExpression": update_expression,
+    });
+    if let Some(names) = expr_attr_names {
+        if !names.is_empty() {
+            payload["ExpressionAttributeNames"] = Value::Object(names);
+        }
+    }
+    if let Some(vals) = expr_attr_values {
+        if !vals.is_empty() {
+            let mut m = Map::with_capacity(vals.len());
+            for (k, v) in vals {
+                m.insert(k, marshal_attr(&v));
+            }
+            payload["ExpressionAttributeValues"] = Value::Object(m);
+        }
+    }
+    if let Some(cond) = condition_expression {
+        payload["ConditionExpression"] = json!(cond);
+    }
+    dynamodb_call(cfg, "UpdateItem", &payload)?;
+    Ok(())
+}
+
 pub fn get_item_pk(
     cfg: &DynamoConfig,
     chain_id: u64,
@@ -336,6 +418,55 @@ pub fn query_pk(
         .map(|arr| arr.iter().filter_map(unmarshal_item).collect())
         .unwrap_or_default();
     Ok(items)
+}
+
+pub fn delete_item_conditional(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    key: &Value,
+    condition_expression: &str,
+    expr_attr_names: Option<Map<String, Value>>,
+) -> Result<(), String> {
+    let marshaled_key = marshal_item(key)?;
+    let mut payload = json!({
+        "TableName": cfg.table(chain_id, table_suffix),
+        "Key": marshaled_key,
+        "ConditionExpression": condition_expression,
+    });
+    if let Some(names) = expr_attr_names {
+        if !names.is_empty() {
+            payload["ExpressionAttributeNames"] = Value::Object(names);
+        }
+    }
+    dynamodb_call(cfg, "DeleteItem", &payload)?;
+    Ok(())
+}
+
+/// Atomically claims a cross-worker single-use tombstone in DynamoDB `fortscan_4314_meta`
+/// (`ConditionExpression: attribute_not_exists(#k)`) when AWS credentials are configured
+/// (`FORTSCAN-004`, `FORTSCAN-010`). Returns `Err(ERR_CONDITIONAL_CHECK_FAILED)` if another
+/// worker already consumed this token/challenge/code. Falls back cleanly to `Ok(())` when
+/// DynamoDB is unconfigured (local dev / unit tests backed by `solid:db`).
+pub fn claim_single_use_tombstone(tombstone_key: &str, expires_at_s: u64) -> Result<(), String> {
+    let Some(cfg) = DynamoConfig::from_env() else {
+        return Ok(());
+    };
+    let mut names = Map::new();
+    names.insert("#k".to_string(), json!("key"));
+    put_item_conditional(
+        &cfg,
+        4314,
+        "meta",
+        &json!({
+            "key": tombstone_key,
+            "expires_at_s": expires_at_s,
+            "ttl_epoch_s": expires_at_s.saturating_add(3600),
+        }),
+        "attribute_not_exists(#k)",
+        Some(names),
+        None,
+    )
 }
 
 pub fn query_token_holders(

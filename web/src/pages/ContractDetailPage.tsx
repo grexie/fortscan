@@ -26,6 +26,8 @@ import {
   fip4Selector,
   formatUnits,
   hexToBytes,
+  isValidFortAddress,
+  normalizeHex,
 } from "../codec/fip4";
 import {
   buildStandardAbi,
@@ -65,10 +67,12 @@ export const ContractDetailPage: React.FC = () => {
   const [nfts, setNfts] = useState<NftItemRecord[]>([]);
   const [logs, setLogs] = useState<DecodedLogRpc[]>([]);
   const [totalSupply, setTotalSupply] = useState<string | null>(null);
+  const [onchainDecimals, setOnchainDecimals] = useState<number | null>(null);
   const [shieldedRoot, setShieldedRoot] = useState<string | null>(null);
   const [noteCount, setNoteCount] = useState<string | null>(null);
   const [selectedSourceFile, setSelectedSourceFile] = useState<string>("");
   const [loading, setLoading] = useState(true);
+  const validAddr = isValidFortAddress(addr);
 
   const [shieldedHoldings, setShieldedHoldings] = useState<DecryptedContractActivityView | null>(
     null
@@ -87,11 +91,16 @@ export const ContractDetailPage: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!validAddr) {
+      setLoading(false);
+      return;
+    }
     let active = true;
     const load = async () => {
       setLoading(true);
       setShieldedHoldings(null);
       setHoldingsErr(null);
+      setOnchainDecimals(null);
 
       const [metaR, codeR, custR, srcR, txsR, holdR, nftR, logsR] = await Promise.allSettled([
         fortscanApi.getContractMeta(chainId, addr),
@@ -158,8 +167,9 @@ export const ContractDetailPage: React.FC = () => {
               : retType;
         return decodeFip4Value(effectiveType, outBytes).formatted;
       };
-      const [tsR, srR, mrR, ncR, nlR] = await Promise.allSettled([
+      const [tsR, decR, srR, mrR, ncR, nlR] = await Promise.allSettled([
         readSimple("totalSupply()", "uint256"),
+        readSimple("decimals()", "u8"),
         readSimple("shieldedRoot()", "bytes32"),
         readSimple("merkleRoot()", "bytes32"),
         readSimple("noteCount()", "u64"),
@@ -167,6 +177,12 @@ export const ContractDetailPage: React.FC = () => {
       ]);
       if (!active) return;
       setTotalSupply(tsR.status === "fulfilled" ? tsR.value : null);
+      if (decR.status === "fulfilled") {
+        const parsedDec = Number(decR.value);
+        if (Number.isInteger(parsedDec) && parsedDec >= 0 && parsedDec <= 36) {
+          setOnchainDecimals(parsedDec);
+        }
+      }
       setShieldedRoot(
         srR.status === "fulfilled"
           ? srR.value
@@ -188,7 +204,7 @@ export const ContractDetailPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [chainId, addr]);
+  }, [chainId, addr, validAddr]);
 
   const interfaces = useMemo(() => {
     const s = new Set([...(meta?.interfaces || []), ...detectedStandards]);
@@ -199,14 +215,50 @@ export const ContractDetailPage: React.FC = () => {
   const publicHolder = isPublicHolderContract(interfaces);
   const isFrc134 = isFrc134Contract(interfaces);
   const isNft = interfaces.some((i) => ["FRC721", "FRC1155"].includes(i.toUpperCase()));
-  const decimals = meta?.decimals ?? 18;
+  const decimals = onchainDecimals ?? meta?.decimals ?? 18;
+  const codeSize = codeInfo?.code_size ?? meta?.code_size ?? 0;
+  const codeSizePct = Math.min(100, (codeSize / MAX_CODE_BYTES) * 100);
+  const onchainCodeHash = codeInfo?.code_hash ? normalizeHex(codeInfo.code_hash, false) : null;
+  const bundleCodeHash = sourceBundle
+    ? normalizeHex(sourceBundle.code_hash || sourceBundle.code_sha256, false) || null
+    : null;
+  const codeHash = onchainCodeHash || meta?.code_hash || bundleCodeHash || null;
+
+  // FORTSCAN-001, FORTSCAN-016 & Codex FORTSCAN-001: fail CLOSED when hash is missing/malformed
+  // and compute `isVerified` BEFORE deriving trusted ABI / L2 circuits!
+  const onchainMatchesBundle =
+    codeInfo?.has_code === true &&
+    Boolean(onchainCodeHash && bundleCodeHash && onchainCodeHash === bundleCodeHash);
+  const isStaleVerification = Boolean(
+    sourceBundle?.stale_verification ||
+      (sourceBundle?.verified &&
+        (codeInfo?.has_code === false ||
+          (onchainCodeHash && bundleCodeHash && onchainCodeHash !== bundleCodeHash)))
+  );
+  const isVerified = Boolean(
+    sourceBundle?.verified && !isStaleVerification && onchainMatchesBundle
+  );
+  const verificationLevel = sourceBundle?.verification_level;
+  const isReproducibleBuild =
+    isVerified && verificationLevel === "reproducible_source_match";
+  const verificationBadgeLabel = isReproducibleBuild
+    ? "Verified Source (Reproducible Build)"
+    : isVerified
+      ? "Bytecode Artifact Matched"
+      : isStaleVerification
+        ? "Stale Verification (Bytecode Changed)"
+        : null;
+
+  // Gate verified ABI & L2 circuits strictly on `isVerified` so stale/unverified bundles never drive writes
+  const trustedAbi = isVerified ? sourceBundle?.abi : undefined;
+  const trustedCircuits = isVerified ? sourceBundle?.l2_circuits : undefined;
   const hasVerifiedAbi = useMemo(
-    () => normalizeVerifiedAbi(sourceBundle?.abi, sourceBundle?.l2_circuits).length > 0,
-    [sourceBundle]
+    () => normalizeVerifiedAbi(trustedAbi, trustedCircuits).length > 0,
+    [trustedAbi, trustedCircuits]
   );
   const abi = useMemo(
-    () => buildStandardAbi(interfaces, sourceBundle?.abi, sourceBundle?.l2_circuits),
-    [interfaces, sourceBundle]
+    () => buildStandardAbi(interfaces, trustedAbi, trustedCircuits),
+    [interfaces, trustedAbi, trustedCircuits]
   );
 
   const onViewMyShieldedHoldings = async () => {
@@ -254,11 +306,23 @@ export const ContractDetailPage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const codeSize = codeInfo?.code_size ?? meta?.code_size ?? 0;
-  const codeSizePct = Math.min(100, (codeSize / MAX_CODE_BYTES) * 100);
-  const codeHash = codeInfo?.code_hash || meta?.code_hash || sourceBundle?.code_sha256 || null;
-  const isVerified = Boolean(sourceBundle?.verified || meta?.verified);
   const totalSupplyBig = totalSupply ? BigInt(totalSupply) : 0n;
+
+  if (!validAddr) {
+    return (
+      <div className="fs-card p-8 text-center">
+        <div className="text-[14px] font-semibold text-[#DC2626] dark:text-[#F87171]">
+          Invalid Fortitude Contract Address
+        </div>
+        <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
+          Expected a valid Bech32m <code>fort1...</code> contract address.
+        </p>
+        <Link to={netPath("/contracts")} className="fs-btn-secondary mt-4 inline-flex">
+          Back to Contracts
+        </Link>
+      </div>
+    );
+  }
 
   const tabs: Array<{ id: ContractTabId; label: string; check?: boolean; count?: number }> = [
     { id: "txs", label: "Transactions", count: txs.length || undefined },
@@ -295,7 +359,12 @@ export const ContractDetailPage: React.FC = () => {
             </span>
           )}
           <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
-          {isVerified && <PrivacyBadge kind="verified" label="Verified Source" />}
+          {verificationBadgeLabel && (
+            <PrivacyBadge
+              kind={isReproducibleBuild ? "verified" : "scoped"}
+              label={verificationBadgeLabel}
+            />
+          )}
           {codeInfo?.proxy?.is_fip1967_proxy && <PrivacyBadge kind="proxy" />}
           {interfaces
             .filter((i) => i !== "FRC165")
@@ -378,7 +447,7 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
             <div>
-              <div className="fs-label">Code SHA-256</div>
+              <div className="fs-label">Code SHA3-256</div>
               <div className="mt-0.5 text-[12.5px]">
                 {codeHash ? (
                   <HashText value={`0x${codeHash.replace(/^0x/i, "")}`} start={14} end={10} />
@@ -759,13 +828,17 @@ export const ContractDetailPage: React.FC = () => {
                 )}
                 <div>
                   <div className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
-                    {isVerified
-                      ? "Contract Source Code Verified (Exact Match)"
-                      : "Contract Bytecode (Source Not Verified)"}
+                    {isReproducibleBuild
+                      ? "Contract Source Code Verified (Reproducible Build Match)"
+                      : isVerified
+                        ? "Bytecode Artifact Matched (Source Not Independently Rebuilt)"
+                        : isStaleVerification
+                          ? "Verification Stale (On-Chain Bytecode Changed)"
+                          : "Contract Bytecode (Source Not Verified)"}
                   </div>
                   <div className="mt-0.5 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                     {sourceBundle
-                      ? `Compiler: forc ${sourceBundle.forc_version}, Target: --storage ${sourceBundle.storage_target}`
+                      ? `Compiler: forc ${sourceBundle.forc_version}, Target: --storage ${sourceBundle.storage_target}${sourceBundle.forc_binary_sha256 ? `, Binary SHA-256: ${sourceBundle.forc_binary_sha256.slice(0, 12)}…` : ""}`
                       : `Storage Mode: ${codeInfo?.storage_mode ?? "slots"}`}
                   </div>
                 </div>
@@ -784,7 +857,7 @@ export const ContractDetailPage: React.FC = () => {
 
             <div className="grid grid-cols-1 gap-3 border-t border-[#E5E5E0] pt-3 sm:grid-cols-2 dark:border-[#20242C]">
               <div>
-                <div className="fs-label">On-Chain Code SHA-256</div>
+                <div className="fs-label">On-Chain Code SHA3-256</div>
                 <div className="mt-1 text-[12.5px]">
                   {codeHash ? <HashText value={`0x${codeHash.replace(/^0x/i, "")}`} full /> : "—"}
                 </div>
@@ -807,7 +880,7 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
 
-            {sourceBundle?.init_args_hex && (
+            {isVerified && sourceBundle?.init_args_hex && (
               <div className="border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
                 <div className="fs-label">Constructor init (0x00000000) Arguments</div>
                 <div className="mt-1 break-all font-mono text-[12px] text-[#374151] dark:text-[#C9D1D9]">
@@ -816,11 +889,11 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             )}
 
-            {sourceBundle?.l2_circuits && sourceBundle.l2_circuits.length > 0 && (
+            {trustedCircuits && trustedCircuits.length > 0 && (
               <div className="border-t border-[#E5E5E0] pt-3 dark:border-[#20242C]">
                 <div className="fs-label">FIP-114 Level 2 Circuit Verifier IDs</div>
                 <div className="mt-1.5 space-y-1">
-                  {sourceBundle.l2_circuits.map((c) => (
+                  {trustedCircuits.map((c) => (
                     <div key={c.verifier_id} className="flex justify-between font-mono text-[12px]">
                       <span>{c.name || c.function_name}</span>
                       <HashText value={c.verifier_id} />
@@ -910,9 +983,9 @@ export const ContractDetailPage: React.FC = () => {
         <ContractStorageTab
           chainId={chainId}
           address={addr}
-          storageMode={codeInfo?.storage_mode ?? sourceBundle?.storage_target ?? null}
+          storageMode={codeInfo?.storage_mode ?? (isVerified ? sourceBundle?.storage_target : null) ?? null}
           custody={custody}
-          sourceBundle={sourceBundle}
+          sourceBundle={isVerified ? sourceBundle : null}
           isFrc134={isFrc134}
         />
       )}

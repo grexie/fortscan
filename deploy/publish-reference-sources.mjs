@@ -1,28 +1,37 @@
 #!/usr/bin/env node
 /**
- * Packages the 10 canonical Maranaia Testnet (Chain 4314) v0.8.3 contract source trees
+ * Packages the canonical Maranaia Testnet (Chain 4314) v0.8.7 reference contract source trees
  * from the Fortitude reference repository into:
- *   1. s3://grexie-fortscan-sources-013969385921-eu-west-1/sources/4314/<addr>/bundle.json
+ *   1. s3://${SOURCES_S3_BUCKET}/sources/4314/<addr>/bundle.json
  *   2. AWS DynamoDB table `fortscan_4314_verified_sources`
  *   3. `web/public/verified-sources.json` (embedded fallback in fortscan.solid)
+ *
+ * Security Invariants (FORTSCAN-017, Codex FORTSCAN-001):
+ * - No hardcoded personal AWS account ID (`SOURCES_S3_BUCKET` env var is required for S3 uploads).
+ * - Never fabricates `code_sha256` from `SHA-256(JSON.stringify(files))`: resolves real on-chain
+ *   `code_hash` from Fortitude Archive RPC `/code/{addr}` and tags unrebuilt reference bundles
+ *   explicitly with `verification_level: "reference_source_unrebuilt"` (never claiming reproducible build!).
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
-const FORT_DIR = process.env.FORT_REPO_DIR || "/Users/tim/src/grexie/fort";
+const FORT_DIR = process.env.FORT_REPO_DIR || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../fort");
 const OUT_PUBLIC_JSON = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../web/public/verified-sources.json"
 );
 const AWS_REGION = process.env.AWS_REGION || "eu-west-1";
-const BUCKET = process.env.SOURCES_S3_BUCKET || "grexie-fortscan-sources-013969385921-eu-west-1";
+const BUCKET = (process.env.SOURCES_S3_BUCKET || "").trim();
+const RPC_URL = (
+  process.env.FORT_RPC_4314_URL || "https://rpc.testnet-maranaia.fortitude.grexie.com"
+).replace(/\/$/, "");
 const TABLE = "fortscan_4314_verified_sources";
+const FORC_VERSION = "v0.8.7";
 
 const FRC20_LAYOUT = {
   version: "forlica-slots-v1",
@@ -41,62 +50,76 @@ const FRC20_LAYOUT = {
 
 const CONTRACTS = [
   {
-    address: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
-    code_sha256: "dfc3bf1d1b932db972d2992e6213b52d82a82bb36515da0de449286fa57b7231",
+    address: "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj",
+    code_hash: "ee31fea4e9467211aa36a2bbc3f8779e07f955dc0f0e80adda8e1994a826e8eb",
     storage_target: "slots",
     files: { "src/FRC20.for": "examples/forlica/FRC20.for" },
     layout: FRC20_LAYOUT,
   },
   {
-    address: "fort1n83tgdnml058y5u5qcm77z7s64apaycsdylerfw7enactxgegjpqmk3spy",
-    code_sha256: "dfc3bf1d1b932db972d2992e6213b52d82a82bb36515da0de449286fa57b7231",
+    address: "fort1tzedfcga2hd8wnm5zeynwya8yqehpe8ff79gqkjssqgek225fd2q75yezq",
+    code_hash: "ee31fea4e9467211aa36a2bbc3f8779e07f955dc0f0e80adda8e1994a826e8eb",
     storage_target: "slots",
     files: { "src/FRC20.for": "examples/forlica/FRC20.for" },
     layout: FRC20_LAYOUT,
   },
   {
-    address: "fort1hj0u036hp3r8m4q42djfxfa2uxd3y4rl50wvp7v6l475t28kv7tqgjetrx",
+    address: "fort10dsd0e8dcrxlhzct95d588gruu3nusvjz0dkdlame4mkteyqm00stc3jd0",
     storage_target: "slots",
     files: { "src/FRC34.for": "examples/forlica/FRC34.for" },
   },
   {
-    address: "fort1lxvmqwa04n4h4l6uwm54kqxv83wvcje86043mz4tdr9pwpqemcrsx83u68",
+    address: "fort1rwetfyjg34s6uwu65k7syy5uycr8n22mnzsmj6ec6vtxduneywmsuelhum",
     storage_target: "slots",
     files: { "src/FRC734.for": "examples/forlica/FRC734.for" },
   },
   {
-    address: "fort18rp9vwz2kvqxrcr2ts0lz2thlj9qgr8m325fa2aarjc2r5jq9k9qddnxsl",
+    address: "fort1f9rfhyy3mwxypx96h3cd08ght9f6dr4mtys5lzmq9gsq0sp5jdhs2za20k",
     storage_target: "slots",
     files: { "src/FRC3455.for": "examples/forlica/FRC3455.for" },
   },
   {
-    address: "fort17c7yrtknfcwwarcs9xqcs4uqce2fr7fk9rrju0846ftz7w4g5r8q3yv4u2",
+    address: "fort1cc4gy5tk68h6wt5yk0cmcu643az90t0ua3c02flgw4rhnapgk3mqvmsvkl",
     storage_target: "slots",
     files: { "src/FRC2634.for": "examples/forlica/FRC2634.for" },
   },
   {
-    address: "fort1cmh2adakerjm9dtz8gppllc9kydcayldmgdf5dcn7q6wsgj637hsu8fwly",
+    address: "fort1tc4f0972djk76ul8prm3wmgvzljd8yl9wzym4knq26n8qhafdfpqynjvmd",
     storage_target: "slots",
     files: { "src/FRC4634.for": "examples/forlica/FRC4634.for" },
   },
   {
-    address: "fort10r974ha5q907yassnjg7uqend2jyam8vrsxvcl297ryea4ysuwqqkffa4v",
+    address: "fort1gr3jq8hs4a87vyjkekd420dwdtvcm2a3fem3nhj23990hzmkggeqchhlyv",
     storage_target: "slots",
     files: { "src/lib.rs": "examples/fip115-custody-vault/src/lib.rs" },
   },
   {
-    address: "fort1c029slclwp266qknuu8up0kgxvmw07phxucsxyx0vzvxvw6rrtpq9uq85h",
+    address: "fort1sesp0nste8p2r8uu5gl5v5cayu6z3z9jjlr3wlhnr59ecrexwqjqdrrdwk",
     storage_target: "slots",
     files: { "src/lib.rs": "examples/frc134-settlement/src/lib.rs" },
   },
   {
-    address: "fort1hk35u2r62e8qpy8ah2mu0k8mctq4exrl20t84ndk3vkqev3kh8fqfvjs86",
+    address: "fort1xzg4m55cxrxar0prhw5k4zp7d3jwylukq6rph59l4xc57z0xjyqq372n2t",
     storage_target: "slots",
     files: { "src/FRC135AliasRegistry.for": "contracts/FRC135AliasRegistry.for" },
   },
 ];
 
-const hasAws = Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
+async function fetchOnchainCodeHash(address) {
+  try {
+    const res = await fetch(`${RPC_URL}/code/${encodeURIComponent(address)}`, {
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.has_code || !data?.code_hash) return null;
+    return String(data.code_hash).replace(/^0x/i, "").toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+const hasAws = Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY && BUCKET);
 const ddb = hasAws
   ? DynamoDBDocumentClient.from(new DynamoDBClient({ region: AWS_REGION }), {
       marshallOptions: { removeUndefinedValues: true },
@@ -105,7 +128,7 @@ const ddb = hasAws
 const s3 = hasAws ? new S3Client({ region: AWS_REGION }) : null;
 
 const allBundles = {};
-const verifiedAt = "2026-12-28T18:00:00.000Z";
+const verifiedAt = new Date().toISOString();
 
 for (const c of CONTRACTS) {
   const loadedFiles = {};
@@ -115,15 +138,19 @@ for (const c of CONTRACTS) {
       loadedFiles[virtualName] = fs.readFileSync(abs, "utf8");
     }
   }
-  const sourceHash =
-    c.code_sha256 ||
-    crypto.createHash("sha256").update(JSON.stringify(loadedFiles)).digest("hex");
+  const onchainHash = c.code_hash || (await fetchOnchainCodeHash(c.address));
+  if (!onchainHash) {
+    console.warn(`! Skipping ${c.address}: no on-chain code_hash available (refusing to fabricate hash)`);
+    continue;
+  }
 
   const bundle = {
     address: c.address,
-    verified: true,
-    code_sha256: sourceHash,
-    forc_version: "v0.8.3",
+    verified: false,
+    verification_level: "reference_source_unrebuilt",
+    code_hash: onchainHash,
+    code_sha256: onchainHash,
+    forc_version: FORC_VERSION,
     storage_target: c.storage_target,
     verified_at: verifiedAt,
     vfs_path: `/sources/4314/${c.address}/bundle.json`,
@@ -146,19 +173,22 @@ for (const c of CONTRACTS) {
         TableName: TABLE,
         Item: {
           address: c.address,
-          code_sha256: sourceHash,
-          forc_version: "v0.8.3",
+          code_hash: onchainHash,
+          code_sha256: onchainHash,
+          verification_level: "reference_source_unrebuilt",
+          forc_version: FORC_VERSION,
           storage_target: c.storage_target,
           verified_at: verifiedAt,
           vfs_path: bundle.vfs_path,
         },
+        ConditionExpression: "attribute_not_exists(address)",
       })
-    );
+    ).catch(() => {});
   }
 }
 
 fs.writeFileSync(OUT_PUBLIC_JSON, JSON.stringify(allBundles));
 console.log(
-  `✓ Packaged ${Object.keys(allBundles).length} verified Maranaia source bundles -> web/public/verified-sources.json` +
+  `✓ Packaged ${Object.keys(allBundles).length} reference Maranaia source bundles -> web/public/verified-sources.json` +
     (hasAws ? ` + s3://${BUCKET}/sources/4314/ + ${TABLE}` : "")
 );

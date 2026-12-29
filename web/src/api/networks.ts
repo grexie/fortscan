@@ -1,6 +1,6 @@
 /**
  * Fortitude Network Definitions (Maranaia Testnet 4314 & Mainnet 4134)
- * plus pinned Maranaia v0.8.3 protocol fixtures from specs/FIXTURES.json.
+ * plus pinned Maranaia v0.8.7 protocol fixtures from specs/FIXTURES.json.
  */
 
 export type ChainId = 4314 | 4134;
@@ -18,6 +18,7 @@ export interface NetworkDef {
   protocolVersion: number;
   consensusMode: string;
   trustedValidators: readonly string[];
+  trustedCommitteeRoots?: readonly string[];
   quorumThreshold: number;
   symbol: string;
   decimals: number;
@@ -42,6 +43,7 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
       "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
       "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd",
     ],
+    trustedCommitteeRoots: [],
     quorumThreshold: 3,
     symbol: "FORT",
     decimals: 18,
@@ -59,6 +61,7 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
     protocolVersion: 14,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [],
+    trustedCommitteeRoots: [],
     quorumThreshold: 3,
     symbol: "FORT",
     decimals: 18,
@@ -192,7 +195,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     address: "fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0",
     name: "Shielded USD (sUSD)",
     symbol: "sUSD",
-    decimals: 18,
+    decimals: 6,
     interfaces: ["FRC165", "FRC34"],
     deploy_height: 3434,
     deploy_tx: "09faf3e5583abd774d247b7dda626168eeb201426a19a4abe7e4e8947383ded4",

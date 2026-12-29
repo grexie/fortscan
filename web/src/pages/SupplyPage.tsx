@@ -1,20 +1,24 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
-import type { SupplyResponse } from "../api/types";
+import type { CommitteeResponse, SupplyResponse } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { formatUnits } from "../codec/fip4";
 import {
   computeVestedSupplyBreakdown,
   MAX_SUPPLY_CAP,
+  selectCommitteeForFinality,
+  verifyFinalityCertificateClientSide,
   verifySupplySnapshotClientSide,
+  type FinalityVerificationResult,
   type SupplyVerificationResult,
 } from "../crypto/verify";
 
 export const SupplyPage: React.FC = () => {
-  const { chainId, supply: ctxSupply, wsState } = useApp();
+  const { chainId, network, supply: ctxSupply, wsState } = useApp();
   const [supply, setSupply] = useState<SupplyResponse | null>(ctxSupply);
+  const [committee, setCommittee] = useState<CommitteeResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(() =>
     ctxSupply
       ? verifySupplySnapshotClientSide(
@@ -25,21 +29,64 @@ export const SupplyPage: React.FC = () => {
         )
       : null
   );
+  const [certResult, setCertResult] = useState<FinalityVerificationResult | null>(null);
   const [loading, setLoading] = useState(!ctxSupply);
+
+  const evaluateSupply = (res: SupplyResponse, comm: CommitteeResponse | null) => {
+    const sv = verifySupplySnapshotClientSide(
+      res.snapshot,
+      res.chain_id,
+      res.supply_root,
+      res.header_supply_root
+    );
+    setVerifyResult(sv);
+    if (res.finality_certificate) {
+      const headerCommitteeRoot = (res as unknown as { header_committee_root?: string | null })
+        .header_committee_root;
+      const committeeOpts = selectCommitteeForFinality(
+        comm,
+        network.trustedValidators,
+        headerCommitteeRoot,
+        network.trustedCommitteeRoots
+      );
+      setCertResult(
+        verifyFinalityCertificateClientSide(
+          res.finality_certificate,
+          res.chain_id,
+          network.trustedValidators,
+          {
+            height: res.finalized_height || res.height,
+            supplyRoot: sv.computedSupplyRoot,
+            ...committeeOpts,
+          }
+        )
+      );
+    } else {
+      setCertResult(null);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    fortscanApi
+      .getCommittee(chainId)
+      .then((c) => {
+        if (active) setCommittee(c);
+      })
+      .catch(() => {
+        if (active) setCommittee(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [chainId]);
 
   useEffect(() => {
     if (!ctxSupply) return;
     setSupply(ctxSupply);
     setLoading(false);
-    setVerifyResult(
-      verifySupplySnapshotClientSide(
-        ctxSupply.snapshot,
-        ctxSupply.chain_id,
-        ctxSupply.supply_root,
-        ctxSupply.header_supply_root
-      )
-    );
-  }, [ctxSupply]);
+    evaluateSupply(ctxSupply, committee);
+  }, [ctxSupply, committee, network.trustedValidators]);
 
   useEffect(() => {
     if (ctxSupply || wsState === "live") return;
@@ -50,14 +97,7 @@ export const SupplyPage: React.FC = () => {
         const res = await fortscanApi.getSupply(chainId);
         if (active) {
           setSupply(res);
-          setVerifyResult(
-            verifySupplySnapshotClientSide(
-              res.snapshot,
-              res.chain_id,
-              res.supply_root,
-              res.header_supply_root
-            )
-          );
+          evaluateSupply(res, committee);
         }
       } catch {
         // retain ctxSupply if present
@@ -69,7 +109,7 @@ export const SupplyPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [chainId, ctxSupply, wsState]);
+  }, [chainId, ctxSupply, wsState, committee, network.trustedValidators]);
 
   const snap = supply?.snapshot;
   const breakdown = computeVestedSupplyBreakdown(snap);
@@ -200,19 +240,36 @@ export const SupplyPage: React.FC = () => {
         <div className="fs-card space-y-3.5 p-5 text-[12.5px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-semibold text-[#111113] dark:text-white">
-              In-Browser <code>supply_root</code> Verification
+              In-Browser <code>supply_root</code> &amp; Quorum Certificate Verification
             </div>
-            <span
-              className={
-                verifyResult.invariantsPassed && verifyResult.matchesReportedRoot
-                  ? "fs-pill-shielded"
-                  : "rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#991B1B]"
-              }
-            >
-              {verifyResult.invariantsPassed && verifyResult.matchesReportedRoot
-                ? "All 5 invariants and root verified"
-                : "Verification mismatch"}
-            </span>
+            {(() => {
+              const rootAndHeaderOk =
+                verifyResult.invariantsPassed &&
+                verifyResult.matchesReportedRoot &&
+                verifyResult.matchesHeaderRoot;
+              const fullyVerified = rootAndHeaderOk && Boolean(certResult?.valid);
+              return (
+                <span
+                  className={
+                    fullyVerified
+                      ? "fs-pill-shielded"
+                      : rootAndHeaderOk
+                        ? "fs-pill-scoped"
+                        : "rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#991B1B]"
+                  }
+                >
+                  {fullyVerified
+                    ? certResult!.quorumMode === "epoch-weighted"
+                      ? `Verified against consensus header & ${certResult!.verifiedWeight}/${certResult!.quorumWeightRequired} weighted ML-DSA-65 quorum (${certResult!.verifiedSigners.length} signers)`
+                      : `Verified against consensus header & ${certResult!.verifiedSigners.length}/${certResult!.quorumRequired} ML-DSA-65 quorum`
+                    : rootAndHeaderOk
+                      ? certResult
+                        ? `Header root matched, but certificate check failed: ${certResult.reason}`
+                        : "Header root matched (no FinalityCertificate attached)"
+                      : "Verification mismatch (root/header/invariants)"}
+                </span>
+              );
+            })()}
           </div>
 
           <div className="space-y-1.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 dark:border-[#262932] dark:bg-[#191C22]">

@@ -10,6 +10,7 @@
  * in display responses) may EVER leave the wallet enclave or enter Fortscan JS memory.
  */
 
+import { sha3_256 } from "@noble/hashes/sha3";
 import { z } from "zod";
 
 export const FORTSCAN_BRIDGE_PROTOCOL = "fortitude-wallet-bridge-v1" as const;
@@ -17,10 +18,199 @@ export const DEFAULT_VIEW_TTL_SECONDS = 1800; // 30 minutes
 export const MAX_VIEW_TTL_SECONDS = 14400; // 4 hours hard ceiling
 export const MAX_NOTES_PER_DECRYPT_REQUEST = 64;
 
+// Single canonical Honeypot wallet origin (EXPLORER-006)
 export const ALLOWED_WALLET_ORIGINS = [
   "https://honeypot.grexie.com",
-  "https://honeypot.solid.grexie.com",
 ] as const;
+
+const te = new TextEncoder();
+
+const CANONICAL_FIP4_PRIMITIVES = new Set([
+  "bool",
+  "u8",
+  "i8",
+  "u16",
+  "i16",
+  "u32",
+  "i32",
+  "u64",
+  "i64",
+  "uint128",
+  "int128",
+  "uint256",
+  "int256",
+  "string",
+  "bytes",
+  "address",
+  "tag32",
+]);
+
+function isValidCanonicalFip4Primitive(t: string): boolean {
+  if (CANONICAL_FIP4_PRIMITIVES.has(t)) return true;
+  const m = t.match(/^bytes(\d+)$/);
+  if (m) {
+    const n = Number(m[1]);
+    return n >= 1 && n <= 32;
+  }
+  return false;
+}
+
+function splitTopLevelCommasStrict(inner: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth < 0) return null;
+    } else if (ch === "," && depth === 0) {
+      const piece = inner.slice(start, i).trim();
+      if (!piece) return null;
+      parts.push(piece);
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  const tail = inner.slice(start).trim();
+  if (!tail) return null;
+  parts.push(tail);
+  return parts;
+}
+
+export function parseCanonicalFip4Type(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+
+  // Strip repeatable array suffixes (`[]` or `[N]`) from the right without truncating multi-dim arrays
+  let base = s;
+  const suffixes: string[] = [];
+  while (base.endsWith("]")) {
+    const openBracket = base.lastIndexOf("[");
+    if (openBracket < 0) return null;
+    const dim = base.slice(openBracket + 1, -1);
+    if (dim !== "" && (!/^[1-9]\d*$/.test(dim) || Number(dim) > 65535)) {
+      return null;
+    }
+    suffixes.push(`[${dim}]`);
+    base = base.slice(0, openBracket);
+    if (!base) return null;
+  }
+  const suffixStr = suffixes.reverse().join("");
+
+  if (base.startsWith("(")) {
+    if (!base.endsWith(")")) return null;
+    // Ensure opening '(' matches the VERY LAST ')' (reject `(tag32) SPOOFED` or `(u8)(u8)`)
+    let depth = 0;
+    for (let i = 0; i < base.length; i++) {
+      if (base[i] === "(") depth++;
+      else if (base[i] === ")") {
+        depth--;
+        if (depth === 0 && i !== base.length - 1) return null;
+        if (depth < 0) return null;
+      }
+    }
+    if (depth !== 0) return null;
+    const elems = splitTopLevelCommasStrict(base.slice(1, -1));
+    if (!elems || elems.length === 0) return null;
+    const canonElems: string[] = [];
+    for (const el of elems) {
+      const c = parseCanonicalFip4Type(el);
+      if (!c) return null;
+      canonElems.push(c);
+    }
+    return `(${canonElems.join(",")})${suffixStr}`;
+  }
+
+  // Primitive/alias token must contain zero whitespace or punctuation (`FORTSCAN-002`)
+  if (!/^[a-z][a-z0-9]*$/.test(base)) {
+    return null;
+  }
+
+  let mapped: string;
+  switch (base) {
+    case "uint8": mapped = "u8"; break;
+    case "int8": mapped = "i8"; break;
+    case "uint16": mapped = "u16"; break;
+    case "int16": mapped = "i16"; break;
+    case "uint32": mapped = "u32"; break;
+    case "int32": mapped = "i32"; break;
+    case "uint64": mapped = "u64"; break;
+    case "int64": mapped = "i64"; break;
+    case "u128": mapped = "uint128"; break;
+    case "i128": mapped = "int128"; break;
+    case "u256":
+    case "uint": mapped = "uint256"; break;
+    case "i256":
+    case "int": mapped = "int256"; break;
+    case "str": mapped = "string"; break;
+    default: mapped = base; break;
+  }
+
+  if (!isValidCanonicalFip4Primitive(mapped)) {
+    return null;
+  }
+  return `${mapped}${suffixStr}`;
+}
+
+export function parseCanonicalFip4Signature(sig: string): string | null {
+  if (typeof sig !== "string") return null;
+  const trimmed = sig.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  const open = trimmed.indexOf("(");
+  if (open <= 0 || !trimmed.endsWith(")")) return null;
+  const name = trimmed.slice(0, open);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return null;
+
+  // Verify the opening '(' matches the VERY LAST ')' with balanced depth throughout!
+  let depth = 0;
+  for (let i = open; i < trimmed.length; i++) {
+    if (trimmed[i] === "(") depth++;
+    else if (trimmed[i] === ")") {
+      depth--;
+      if (depth === 0 && i !== trimmed.length - 1) return null;
+      if (depth < 0) return null;
+    }
+  }
+  if (depth !== 0) return null;
+
+  const rawArgs = trimmed.slice(open + 1, -1);
+  if (rawArgs.trim() === "") {
+    return rawArgs === "" ? `${name}()` : null;
+  }
+  const parts = splitTopLevelCommasStrict(rawArgs);
+  if (!parts) return null;
+  const canonArgs: string[] = [];
+  for (const p of parts) {
+    const c = parseCanonicalFip4Type(p);
+    if (!c) return null;
+    canonArgs.push(c);
+  }
+  return `${name}(${canonArgs.join(",")})`;
+}
+
+export function canonicalizeFip4Signature(sig: string): string {
+  const parsed = parseCanonicalFip4Signature(sig);
+  if (!parsed) {
+    throw new Error(`Invalid FIP-4 signature: "${sig.slice(0, 64)}"`);
+  }
+  return parsed;
+}
+
+export function computeFip4SelectorHex(signature: string): string {
+  const canon = canonicalizeFip4Signature(signature);
+  if (canon === "init" || canon.startsWith("init(")) {
+    return "0x00000000";
+  }
+  const digest = sha3_256(te.encode(canon)).slice(0, 4);
+  let out = "0x";
+  for (let i = 0; i < 4; i++) {
+    out += digest[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
 
 const hexRe = (byteLen?: number) =>
   byteLen !== undefined
@@ -275,30 +465,63 @@ export interface ConnectWriteSessionParams {
   contractAllowlist?: string[]; // Optional fort1... contracts
 }
 
-export const WriteSessionGrantSchema = z.object({
-  writeSessionId: z.string().min(8).max(128),
-  chainId: z.number().int(),
-  walletLabel: z.string().min(1).max(64),
-  callerTagByContract: z.record(FortAddressSchema, Hex32Schema).optional(),
-});
+export const WriteSessionGrantSchema = z
+  .object({
+    writeSessionId: z.string().min(8).max(128),
+    chainId: z.number().int(),
+    walletLabel: z.string().min(1).max(64),
+  })
+  .strict(); // Strictly rejects cross-contract `callerTagByContract` or secret fields (EXPLORER-006)
 
 export interface WriteSessionGrant {
   writeSessionId: string;
   chainId: number;
   walletLabel: string;
-  callerTagByContract?: Record<string, string>; // Optional contract-scoped tag32 preview
 }
 
-export const WriteCallRequestSchema = z.object({
-  writeSessionId: z.string().min(8).max(128),
-  contractAddress: FortAddressSchema,
-  methodSignature: z.string().min(2).max(256),
-  selectorHex: Hex4Schema,
-  calldataHex: HexDynamicSchema,
-  attachedFortBaseUnits: z.string().regex(/^\d+$/).optional(),
-  l2CircuitId: Hex32Schema.optional(),
-  privateWitnessHint: z.record(z.string().max(64), z.string().max(256)).optional(),
-});
+export const MethodSignatureSchema = z
+  .string()
+  .min(3)
+  .max(256)
+  .refine((sig) => {
+    const canon = parseCanonicalFip4Signature(sig);
+    return canon !== null && sig === canon;
+  }, {
+    message:
+      "methodSignature must be a strict canonical FIP-4 signature with zero whitespace, aliases, or parameter names (e.g. transfer(tag32,uint256))",
+  });
+
+export const WriteCallRequestSchema = z
+  .object({
+    writeSessionId: z.string().min(8).max(128),
+    contractAddress: FortAddressSchema,
+    methodSignature: MethodSignatureSchema,
+    selectorHex: Hex4Schema,
+    calldataHex: HexDynamicSchema,
+    attachedFortBaseUnits: z.string().regex(/^\d+$/).optional(),
+    l2CircuitId: Hex32Schema.optional(),
+    privateWitnessHint: z.record(z.string().max(64), z.string().max(256)).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const canon = parseCanonicalFip4Signature(val.methodSignature);
+    if (!canon || val.methodSignature !== canon) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["methodSignature"],
+        message: `non-canonical or invalid FIP-4 methodSignature "${val.methodSignature}"`,
+      });
+      return;
+    }
+    const normSel = `0x${val.selectorHex.trim().replace(/^0x/i, "").toLowerCase()}`;
+    const expectedSel = computeFip4SelectorHex(canon);
+    if (normSel !== expectedSel) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["selectorHex"],
+        message: `selectorHex ${normSel} does not match SHA3-256 FIP-4 selector ${expectedSel} for methodSignature "${val.methodSignature}"`,
+      });
+    }
+  });
 
 export interface WriteCallRequest {
   writeSessionId: string;

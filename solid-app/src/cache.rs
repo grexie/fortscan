@@ -1,9 +1,14 @@
 //! In-process bounded LRU cache and Fortitude Archive RPC Cache-Control policy mapper.
 //!
-//! Implements Spec Section 2.1 edge + LRU caching conventions:
+//! Safety-hardened caching conventions (`FORTSCAN-018`, `EXPLORER-005`):
 //! - Node & Tip (`/status`, `/protocol-params`, `/mempool`, `/finality/latest`): `max-age=1, stale-while-revalidate=3`
 //! - Consensus & Supply (`/validators`, `/committee`, `/supply`, `/storage/*`, `/custody/*`): `max-age=2, stale-while-revalidate=5`
-//! - Finalized Blocks, Txs, Receipts, Finality Certs, Spent Nullifiers, Non-Proxy Code: `max-age=31536000, immutable`
+//! - Contract code (`/code/*`): ALWAYS short-lived `max-age=5, stale-while-revalidate=15` (NEVER `immutable`,
+//!   because FIP-1967 proxies / `proxy.is_fip1967_proxy` / testnet resets can change code at an address!)
+//! - Height-keyed routes (`/block/{h}`, `/block-header/{h}`, `/finality/{h}`): bounded `max-age=60, stale-while-revalidate=300`
+//!   (NEVER `immutable` so resettable testnets never serve stale history for a year!)
+//! - Content-addressed hash routes (`/block/hash/*`, `/tx/*`, `/receipt/*`, spent `/nullifier/*`):
+//!   bounded `max-age=300, stale-while-revalidate=3600`
 //! - Note paths & lists: `max-age=60, stale-while-revalidate=60`
 //! - 404s, errors, and non-idempotent POST routes: `no-store`
 
@@ -98,7 +103,7 @@ pub fn stats() -> (usize, usize, u64, u64) {
     })
 }
 
-/// Computes `(cache_control_header, lru_ttl_ms)` for a Fortitude RPC response per Spec Section 2.1.
+/// Computes `(cache_control_header, lru_ttl_ms)` for a Fortitude RPC response.
 pub fn cache_policy_for_rpc(path: &str, status: u16, body: &[u8]) -> (&'static str, u64) {
     if status != 200 {
         return ("no-store", 0);
@@ -136,37 +141,40 @@ pub fn cache_policy_for_rpc(path: &str, status: u16, body: &[u8]) -> (&'static s
     if path.starts_with("/nullifier/") {
         if let Ok(s) = std::str::from_utf8(body) {
             if s.contains("\"spent\":true") {
-                return ("public, max-age=31536000, immutable", 3_600_000);
+                return ("public, max-age=300, stale-while-revalidate=3600", 300_000);
             }
         }
         return ("public, max-age=2, stale-while-revalidate=5", 2_000);
     }
 
+    // Never mark `/code/*` immutable — upgradeable proxies, storage_root, and testnet resets mutate `/code/*` (`FORTSCAN-018`, `EXPLORER-005`).
     if path.starts_with("/code/") {
+        return ("public, max-age=5, stale-while-revalidate=15", 5_000);
+    }
+
+    if path.starts_with("/block/hash/") || path.starts_with("/tx/") || path.starts_with("/receipt/") {
         if let Ok(s) = std::str::from_utf8(body) {
-            if s.contains("\"has_code\":true") && s.contains("\"is_fip1967_proxy\":false") {
-                return ("public, max-age=31536000, immutable", 3_600_000);
+            if s.contains("\"status\":\"pending\"") || s.contains("\"finalized\":false") {
+                return ("public, max-age=1, stale-while-revalidate=3", 1_000);
             }
         }
-        return ("public, max-age=5, stale-while-revalidate=15", 5_000);
+        return ("public, max-age=300, stale-while-revalidate=3600", 300_000);
     }
 
     if path.starts_with("/block/")
         || path.starts_with("/block-header/")
-        || path.starts_with("/tx/")
-        || path.starts_with("/receipt/")
         || (path.starts_with("/finality/") && path != "/finality/latest" && path != "/finality/list")
     {
         if path.starts_with("/block/latest") || path.starts_with("/block/pending") {
             return ("public, max-age=1, stale-while-revalidate=3", 1_000);
         }
         if let Ok(s) = std::str::from_utf8(body) {
-            // Pending or unfinalized txs/blocks must NOT be cached immutable.
             if s.contains("\"status\":\"pending\"") || s.contains("\"finalized\":false") {
                 return ("public, max-age=1, stale-while-revalidate=3", 1_000);
             }
         }
-        return ("public, max-age=31536000, immutable", 3_600_000);
+        // Height-keyed routes must NEVER be cached immutable for 1 year (`EXPLORER-005`).
+        return ("public, max-age=60, stale-while-revalidate=300", 60_000);
     }
 
     if path == "/blocks" {
@@ -174,4 +182,27 @@ pub fn cache_policy_for_rpc(path: &str, status: u16, body: &[u8]) -> (&'static s
     }
 
     ("no-store", 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_and_height_routes_are_never_immutable() {
+        let non_proxy_code = br#"{"has_code":true,"proxy":{"is_fip1967_proxy":false}}"#;
+        let (cc_code, ttl_code) = cache_policy_for_rpc("/code/fort1abc", 200, non_proxy_code);
+        assert!(!cc_code.contains("immutable"));
+        assert_eq!(ttl_code, 5_000);
+
+        let (cc_blk, ttl_blk) = cache_policy_for_rpc("/block/123", 200, br#"{"finalized":true}"#);
+        assert!(!cc_blk.contains("immutable"));
+        assert_eq!(ttl_blk, 60_000);
+
+        let (cc_fin, _) = cache_policy_for_rpc("/finality/123", 200, br#"{"height":123}"#);
+        assert!(!cc_fin.contains("immutable"));
+
+        let (cc_nf, _) = cache_policy_for_rpc("/nullifier/abc", 200, br#"{"spent":true}"#);
+        assert!(!cc_nf.contains("immutable"));
+    }
 }

@@ -1,30 +1,29 @@
-//! Staged Contract Deployment Intents for Agent -> Honeypot Deep-Link Authorization.
+//! Staged Contract Deployment Intents & Multi-Step Deploy Bundles for Agent -> Honeypot
+//! Deep-Link Authorization.
 //!
-//! Enables AI agents to compile Forlica (`.for`) contracts locally with `forc`, stage the
-//! compiled `.wasm`/`.solid` artifact on Fortscan (stored in `/sources` S3 VFS with a tiny
-//! `<512B` metadata record in `solid:db`, 30-min TTL), and return a direct Honeypot URL:
-//! `https://honeypot.grexie.com/deploy?intent=dep_...`
-//!
-//! The user opens the link, reviews the verified `SHA3-256` `code_hash`, estimated fee, and
-//! target network inside Honeypot, confirms with their Passkey, proves the ZK-STARK locally
-//! in browser memory (zero private keys ever touch Fortscan or the agent!), and broadcasts.
-//! Honeypot then posts `{ tx_hash, contract_address }` back so both the user and agent get
-//! direct Fortscan transaction & contract links.
+//! Security invariants:
+//! - Staging requires `verify` or `deploy` scope (`read`-only keys rejected with 403) and is
+//!   rate-limited per account (`20/hour`) (`FORTSCAN-014`).
+//! - `hoist_large_json_fields` is depth/array-aware and NEVER hoists inside `steps: [...]` (`FORTSCAN-014`).
+//! - `load_staged_intent_wasm` enforces strict `account_id` ownership and TTL expiry (`FORTSCAN-014`).
+//! - Completion/progress callbacks require a 256-bit `callback_secret` (returned once as `#cb=...`
+//!   fragment on `authorize_url`, stored only as SHA-256 hash), are immutable once finalized (`409`),
+//!   and verify the real transaction receipt + on-chain `/code/{addr}` `code_hash` against Archive
+//!   RPC (`422` on forged/mismatched completions) (`FORTSCAN-003`).
 
-use crate::auth::AuthContext;
+use crate::auth::{self, AuthContext};
 use crate::db::{self, TABLE_AUTH};
-use crate::{dynamodb, passkey, s3, verify, vfs};
+use crate::{dynamodb, passkey, rpc_fetch_bytes, s3, verify, vfs};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
 const DEPLOY_INTENT_TTL_SECS: u64 = 1800; // 30 minutes
-const MAX_DEPLOY_INTENT_TTL_SECS: u64 = 86_400; // 24 hours (for deploy bundles & long sessions)
+const MAX_DEPLOY_INTENT_TTL_SECS: u64 = 86_400; // 24 hours
 const MAX_DEPLOY_WASM_BYTES: usize = 256 * 1024;
 const MAX_BUNDLE_STEPS: usize = 20;
 const MAX_BUNDLE_CALLS: usize = 20;
-const DEFAULT_SOURCES_BUCKET: &str = "grexie-fortscan-sources-013969385921-eu-west-1";
 const HONEYPOT_BASE_URL: &str = "https://honeypot.grexie.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +46,8 @@ pub struct DeployIntentMeta {
     pub status: String, // "pending" | "deployed"
     pub created_at_s: u64,
     pub expires_at_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_secret_sha256: Option<String>,
     pub tx_hash: Option<String>,
     pub contract_address: Option<String>,
     pub init_tx_hash: Option<String>,
@@ -57,8 +58,6 @@ pub const FAST_B64_SENTINEL: &str = "__FAST_B64_SENTINEL__";
 pub const FAST_OBJ_SENTINEL: &str = r#"{"__H__":1}"#;
 pub const FAST_ARR_SENTINEL: &str = r#"["__H__"]"#;
 
-/// Large JSON fields hoisted out of incoming MCP / REST requests in a single 64-bit SWAR pass
-/// before `serde_json` parses the tiny remaining envelope (~300 bytes instead of 80–250 KiB).
 #[derive(Default)]
 pub struct HoistedJson<'a> {
     pub patched: Vec<u8>,
@@ -69,15 +68,10 @@ pub struct HoistedJson<'a> {
     pub l2_circuits: Option<&'a [u8]>,
 }
 
-/// Advances past a JSON string literal whose opening `"` is at `json[open_quote]`,
-/// returning the index immediately AFTER the closing `"`.
-/// Fast inline loop for short JSON keys/values (< 16 bytes), seamlessly switching to 64-bit SWAR
-/// for long `.for` sources and base64 blobs.
 #[inline]
 pub fn skip_json_string(json: &[u8], open_quote: usize) -> Option<usize> {
     let mut cur = open_quote + 1;
     let len = json.len();
-    // Fast inline scan for short keys/tokens (avoids SWAR setup overhead on 4–12 byte strings)
     let short_end = (cur + 16).min(len);
     while cur < short_end {
         let b = json[cur];
@@ -101,10 +95,6 @@ pub fn skip_json_string(json: &[u8], open_quote: usize) -> Option<usize> {
     None
 }
 
-/// Scans a balanced JSON object (`{..}`) or array (`[..]`) starting at `json[start] == open`,
-/// returning the index immediately AFTER the matching `close` delimiter.
-/// Uses an inline tight loop outside strings (optimal for dense ABI/circuit JSON) and 64-bit SWAR
-/// inside long strings (optimal for 35 KiB+ `.for` sources).
 pub fn skip_balanced_json(json: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     if json.get(start) != Some(&open) {
         return None;
@@ -157,7 +147,6 @@ fn has_zero_byte_u64(x: u64) -> bool {
     x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
 }
 
-/// 64-bit SWAR scan for `"` (0x22) or `\` (0x5C): checks 8 bytes per loop iteration (~2.5 Wasm ops/byte).
 #[inline]
 fn find_quote_or_backslash(bytes: &[u8]) -> Option<usize> {
     const QMASK: u64 = 0x2222_2222_2222_2222;
@@ -188,7 +177,6 @@ fn find_quote_or_backslash(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// 64-bit SWAR scan for a single target byte: checks 8 bytes per iteration (~2 Wasm ops/byte).
 #[inline]
 pub fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0usize;
@@ -216,14 +204,7 @@ pub fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// 64-bit SWAR scan for `"` (0x22) only: checks 8 bytes per iteration.
-#[inline]
-fn find_quote(bytes: &[u8]) -> Option<usize> {
-    find_byte_swar(bytes, b'"')
-}
-
-/// Scalar-register NIST FIPS 202 SHA3-256 (rate 136 bytes, domain 0x06) keeping all 25 Keccak
-/// lanes in Wasm locals across all 24 rounds — cuts Wasm32 fuel consumption by >2x vs `sha3` crate.
+/// Scalar-register NIST FIPS 202 SHA3-256 (rate 136 bytes, domain 0x06).
 pub fn fast_sha3_256(data: &[u8]) -> [u8; 32] {
     const RC: [u64; 24] = [
         0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
@@ -359,8 +340,6 @@ pub fn fast_sha3_256_hex(data: &[u8]) -> String {
     hex::encode(fast_sha3_256(data))
 }
 
-/// Fast, low-fuel standard base64 decoder (~10 Wasm ops/output byte via 8->6 unrolled chunks).
-/// Falls back cleanly to `base64::STANDARD.decode` on whitespace/unpadded edge cases.
 pub fn fast_base64_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut start = 0usize;
     let mut end = raw.len();
@@ -463,7 +442,6 @@ pub fn fast_base64_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Fast, zero-reallocation standard base64 encoder (~4 Wasm ops/input byte).
 pub fn fast_base64_encode(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -496,14 +474,12 @@ pub fn fast_base64_encode(bytes: &[u8]) -> String {
         out[full_out + 2] = B64_ENC_LUT[(v >> 6) & 63];
         out[full_out + 3] = b'=';
     }
-    // SAFETY: B64_ENC_LUT and '=' are pure ASCII.
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Single-pass 64-bit SWAR hoister for large (>= 1 KiB) fields in MCP & REST JSON requests:
-/// `compiled_wasm_base64` (and aliases), `files`, `abi`, `layout`, and `l2_circuits`/`circuits`.
-/// Replaces their bodies with tiny sentinels so `serde_json` parses ~300 bytes instead of 80–250 KiB,
-/// while callers verify `serde_json` bound each exact field to its sentinel (zero parser differential).
+/// Depth- and structure-aware single-pass hoister for large (>= 1 KiB) fields in REST (`depth == 1`)
+/// and MCP JSON-RPC `params.arguments` (`depth == 3`). NEVER hoists inside arrays (e.g. `steps: [...]`)
+/// or unrelated nested objects (`FORTSCAN-014`).
 pub fn hoist_large_json_fields(json: &[u8]) -> Option<HoistedJson<'_>> {
     if json.len() < 1024 {
         return None;
@@ -536,121 +512,218 @@ pub fn hoist_large_json_fields(json: &[u8]) -> Option<HoistedJson<'_>> {
     let mut layout: Option<&[u8]> = None;
     let mut l2_circuits: Option<&[u8]> = None;
 
+    // Track structural nesting: container kind stack (`true` = object, `false` = array)
+    // and whether we entered `params` at depth 1 and `arguments` at depth 2.
+    let mut obj_depth = 0usize;
+    let mut arr_depth = 0usize;
+    let mut in_params = false;
+    let mut in_arguments = false;
+    let mut pending_params = false;
+    let mut pending_arguments = false;
+    let mut seen_slots: u8 = 0;
+
     let mut pos = 0usize;
-    while pos < json.len() {
-        let Some(rel) = find_quote(&json[pos..]) else {
-            break;
-        };
-        let quote_pos = pos + rel;
-        let key_start = quote_pos + 1;
-        if key_start >= json.len() {
-            break;
-        }
-        // Fast O(1) first-byte filter: c, b, f, a, l
-        let first = json[key_start];
-        let mut matched: Option<(usize, FieldSlot)> = None;
-        if matches!(first, b'c' | b'b' | b'f' | b'a' | b'l') {
-            for &(k, slot) in KEYS {
-                if json.len() > key_start + k.len()
-                    && &json[key_start..key_start + k.len()] == k
-                    && json[key_start + k.len()] == b'"'
-                {
-                    matched = Some((key_start + k.len() + 1, slot));
-                    break;
+    let len = json.len();
+    while pos < len {
+        let b = json[pos];
+        match b {
+            b'{' => {
+                obj_depth += 1;
+                if arr_depth == 0 && obj_depth == 2 && pending_params {
+                    in_params = true;
+                } else if arr_depth == 0 && obj_depth == 3 && in_params && pending_arguments {
+                    in_arguments = true;
+                }
+                pending_params = false;
+                pending_arguments = false;
+                pos += 1;
+            }
+            b'}' => {
+                if arr_depth == 0 {
+                    if obj_depth == 3 {
+                        in_arguments = false;
+                    } else if obj_depth == 2 {
+                        in_params = false;
+                    }
+                }
+                obj_depth = obj_depth.saturating_sub(1);
+                pending_params = false;
+                pending_arguments = false;
+                pos += 1;
+            }
+            b'[' => {
+                pending_params = false;
+                pending_arguments = false;
+                // Fast-skip entire arrays that aren't eligible (e.g. `steps: [...]`)!
+                if let Some(end) = skip_balanced_json(json, pos, b'[', b']') {
+                    pos = end;
+                } else {
+                    arr_depth += 1;
+                    pos += 1;
                 }
             }
-        }
-        let Some((mut cur, slot)) = matched else {
-            // Skip past the entire JSON string literal so embedded quotes/keys inside string values
-            // (like `.for` source code or descriptions) are never mistaken for outer object keys!
-            pos = match skip_json_string(json, quote_pos) {
-                Some(next) => next,
-                None => break,
-            };
-            continue;
-        };
-        while cur < json.len() && json[cur].is_ascii_whitespace() {
-            cur += 1;
-        }
-        if cur >= json.len() || json[cur] != b':' {
-            pos = cur;
-            continue;
-        }
-        cur += 1;
-        while cur < json.len() && json[cur].is_ascii_whitespace() {
-            cur += 1;
-        }
-        if cur >= json.len() {
-            break;
-        }
-        match slot {
-            FieldSlot::WasmB64 if wasm_b64.is_none() && json[cur] == b'"' => {
-                let val_start = cur + 1;
-                let Some(vrel) = find_quote_or_backslash(&json[val_start..]) else {
+            b']' => {
+                arr_depth = arr_depth.saturating_sub(1);
+                pending_params = false;
+                pending_arguments = false;
+                pos += 1;
+            }
+            b'"' => {
+                pending_params = false;
+                pending_arguments = false;
+                let quote_pos = pos;
+                let Some(key_end) = skip_json_string(json, quote_pos) else {
                     break;
                 };
-                if json[val_start + vrel] == b'"' {
-                    let val_end = val_start + vrel;
-                    if val_end - val_start >= 1024 {
-                        wasm_b64 = Some(&json[val_start..val_end]);
-                        replacements.push((val_start, val_end, FAST_B64_SENTINEL.as_bytes()));
-                    }
-                    pos = val_end + 1;
-                } else {
-                    pos = skip_json_string(json, cur).unwrap_or(json.len());
+                let key_slice = &json[quote_pos + 1..key_end - 1];
+                let mut cur = key_end;
+                while cur < len && json[cur].is_ascii_whitespace() {
+                    cur += 1;
                 }
-            }
-            FieldSlot::Files if files.is_none() && json[cur] == b'{' => {
-                if let Some(end) = skip_balanced_json(json, cur, b'{', b'}') {
-                    if end - cur >= 1024 {
-                        files = Some(&json[cur..end]);
-                        replacements.push((cur, end, FAST_OBJ_SENTINEL.as_bytes()));
-                    }
-                    pos = end;
-                } else {
-                    pos = cur + 1;
+                if cur >= len || json[cur] != b':' {
+                    pos = cur;
+                    continue;
                 }
-            }
-            FieldSlot::Abi if abi.is_none() && json[cur] == b'[' => {
-                if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
-                    if end - cur >= 1024 {
-                        abi = Some(&json[cur..end]);
-                        replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
-                    }
-                    pos = end;
-                } else {
-                    pos = cur + 1;
+                cur += 1;
+                while cur < len && json[cur].is_ascii_whitespace() {
+                    cur += 1;
                 }
-            }
-            FieldSlot::Layout if layout.is_none() && (json[cur] == b'{' || json[cur] == b'[') => {
-                let (o, c, sent) = if json[cur] == b'{' {
-                    (b'{', b'}', FAST_OBJ_SENTINEL.as_bytes())
-                } else {
-                    (b'[', b']', FAST_ARR_SENTINEL.as_bytes())
+                if cur >= len {
+                    break;
+                }
+
+                // Track `params` -> `arguments` path for MCP JSON-RPC 2.0 ONLY when the immediate
+                // value begins with `{` so primitive values like `"params": 123` never leak state (`FORTSCAN-014`)!
+                if arr_depth == 0 && obj_depth == 1 && key_slice == b"params" {
+                    pending_params = json[cur] == b'{';
+                    pos = cur;
+                    continue;
+                }
+                if arr_depth == 0 && obj_depth == 2 && in_params && key_slice == b"arguments" {
+                    pending_arguments = json[cur] == b'{';
+                    pos = cur;
+                    continue;
+                }
+
+                let hoist_eligible =
+                    arr_depth == 0 && (obj_depth == 1 || (obj_depth == 3 && in_arguments));
+                if !hoist_eligible {
+                    pos = cur;
+                    continue;
+                }
+
+                let mut matched: Option<FieldSlot> = None;
+                if let Some(&first) = key_slice.first() {
+                    if matches!(first, b'c' | b'b' | b'f' | b'a' | b'l') {
+                        for &(k, slot) in KEYS {
+                            if key_slice == k {
+                                matched = Some(slot);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some(slot) = matched else {
+                    pos = cur;
+                    continue;
                 };
-                if let Some(end) = skip_balanced_json(json, cur, o, c) {
-                    if end - cur >= 1024 {
-                        layout = Some(&json[cur..end]);
-                        replacements.push((cur, end, sent));
-                    }
-                    pos = end;
-                } else {
-                    pos = cur + 1;
+
+                // Reject duplicate hoisted keys at the eligible level by aborting hoisting (`FORTSCAN-014`)
+                let slot_bit: u8 = match slot {
+                    FieldSlot::WasmB64 => 1 << 0,
+                    FieldSlot::Files => 1 << 1,
+                    FieldSlot::Abi => 1 << 2,
+                    FieldSlot::Layout => 1 << 3,
+                    FieldSlot::L2Circuits => 1 << 4,
+                };
+                if (seen_slots & slot_bit) != 0 {
+                    return None;
                 }
-            }
-            FieldSlot::L2Circuits if l2_circuits.is_none() && json[cur] == b'[' => {
-                if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
-                    if end - cur >= 1024 {
-                        l2_circuits = Some(&json[cur..end]);
-                        replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
+                seen_slots |= slot_bit;
+
+                match slot {
+                    FieldSlot::WasmB64 if wasm_b64.is_none() && json[cur] == b'"' => {
+                        let val_start = cur + 1;
+                        let Some(vrel) = find_quote_or_backslash(&json[val_start..]) else {
+                            break;
+                        };
+                        if json[val_start + vrel] == b'"' {
+                            let val_end = val_start + vrel;
+                            if val_end - val_start >= 1024 {
+                                wasm_b64 = Some(&json[val_start..val_end]);
+                                replacements.push((
+                                    val_start,
+                                    val_end,
+                                    FAST_B64_SENTINEL.as_bytes(),
+                                ));
+                            }
+                            pos = val_end + 1;
+                        } else {
+                            pos = skip_json_string(json, cur).unwrap_or(len);
+                        }
                     }
-                    pos = end;
-                } else {
-                    pos = cur + 1;
+                    FieldSlot::Files if files.is_none() && json[cur] == b'{' => {
+                        if let Some(end) = skip_balanced_json(json, cur, b'{', b'}') {
+                            if end - cur >= 1024 {
+                                files = Some(&json[cur..end]);
+                                replacements.push((cur, end, FAST_OBJ_SENTINEL.as_bytes()));
+                            }
+                            pos = end;
+                        } else {
+                            pos = cur + 1;
+                        }
+                    }
+                    FieldSlot::Abi if abi.is_none() && json[cur] == b'[' => {
+                        if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
+                            if end - cur >= 1024 {
+                                abi = Some(&json[cur..end]);
+                                replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
+                            }
+                            pos = end;
+                        } else {
+                            pos = cur + 1;
+                        }
+                    }
+                    FieldSlot::Layout
+                        if layout.is_none() && (json[cur] == b'{' || json[cur] == b'[') =>
+                    {
+                        let (o, c, sent) = if json[cur] == b'{' {
+                            (b'{', b'}', FAST_OBJ_SENTINEL.as_bytes())
+                        } else {
+                            (b'[', b']', FAST_ARR_SENTINEL.as_bytes())
+                        };
+                        if let Some(end) = skip_balanced_json(json, cur, o, c) {
+                            if end - cur >= 1024 {
+                                layout = Some(&json[cur..end]);
+                                replacements.push((cur, end, sent));
+                            }
+                            pos = end;
+                        } else {
+                            pos = cur + 1;
+                        }
+                    }
+                    FieldSlot::L2Circuits if l2_circuits.is_none() && json[cur] == b'[' => {
+                        if let Some(end) = skip_balanced_json(json, cur, b'[', b']') {
+                            if end - cur >= 1024 {
+                                l2_circuits = Some(&json[cur..end]);
+                                replacements.push((cur, end, FAST_ARR_SENTINEL.as_bytes()));
+                            }
+                            pos = end;
+                        } else {
+                            pos = cur + 1;
+                        }
+                    }
+                    _ => {
+                        pos = cur;
+                    }
                 }
             }
             _ => {
-                pos = cur;
+                if !b.is_ascii_whitespace() {
+                    pending_params = false;
+                    pending_arguments = false;
+                }
+                pos += 1;
             }
         }
     }
@@ -722,6 +795,8 @@ struct CompleteDeployIntentReq {
     contract_address: String,
     #[serde(default)]
     init_tx_hash: Option<String>,
+    #[serde(default)]
+    callback_secret: Option<String>,
 }
 
 fn is_valid_intent_id(id: &str) -> bool {
@@ -761,8 +836,6 @@ fn clean_hex_var(raw: &str, max_bytes: usize) -> Option<String> {
     }
 }
 
-/// FIP-100 fixed resource base fee for `Operation::ContractDeploy { code_bytes }`:
-/// `250_000_000_000 + code_bytes * 1_000_000` base units (10^-18 FORT).
 pub fn estimate_deploy_base_fee(code_bytes: u64) -> u128 {
     250_000_000_000u128.saturating_add((code_bytes as u128).saturating_mul(1_000_000u128))
 }
@@ -780,18 +853,142 @@ fn format_iso_utc(secs: u64) -> String {
     )
 }
 
-/// Validates that `bytes` is either a standard WebAssembly module/component (`\0asm` + v1 or component v0x0d000100)
-/// or a portable `.solid` envelope (`SOLID01\0`).
 pub fn is_valid_wasm_or_solid_artifact(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 {
+    verify::extract_component_bytes(bytes).is_ok()
+}
+
+fn verify_callback_secret(
+    expected_sha256: Option<&str>,
+    hdr_secret: Option<&str>,
+    body_secret: Option<&str>,
+) -> bool {
+    let Some(expected) = expected_sha256.filter(|s| s.len() == 64) else {
         return false;
+    };
+    let supplied = hdr_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| body_secret.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = supplied else {
+        return false;
+    };
+    let computed = passkey::sha256_hex(raw.as_bytes());
+    passkey::ct_eq(computed.as_bytes(), expected.as_bytes())
+}
+
+#[derive(Deserialize)]
+struct TxVerifyReceipt {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    deployed_contract: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TxVerifyShielded {
+    #[serde(default)]
+    target_contract: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TxVerifyKind {
+    #[serde(rename = "Shielded", default)]
+    shielded: Option<TxVerifyShielded>,
+}
+
+#[derive(Deserialize)]
+struct TxVerifyBody {
+    #[serde(default)]
+    kind: Option<TxVerifyKind>,
+}
+
+#[derive(Deserialize)]
+struct TxVerifyResp {
+    #[serde(default)]
+    body: Option<TxVerifyBody>,
+    #[serde(default)]
+    receipt: Option<TxVerifyReceipt>,
+}
+
+/// Verifies against Fortitude Archive RPC that `tx_hash` succeeded on-chain, deployed
+/// `contract_address`, and `/code/{contract_address}` matches `expected_code_hash` (`FORTSCAN-003`).
+fn verify_deploy_onchain(
+    chain_id: u64,
+    tx_hash: &str,
+    contract_address: &str,
+    expected_code_hash: &str,
+) -> Result<(), String> {
+    let tx_bytes = rpc_fetch_bytes(chain_id, &format!("/tx/{tx_hash}?include_witness=false"))
+        .map_err(|_| format!("deployment transaction 0x{tx_hash} not found on chain {chain_id}"))?;
+    let tx: TxVerifyResp = serde_json::from_slice(&tx_bytes)
+        .map_err(|_| "malformed transaction receipt from Archive RPC".to_string())?;
+    let Some(rcpt) = tx.receipt else {
+        return Err(format!("transaction 0x{tx_hash} has no finalized receipt yet"));
+    };
+    if !rcpt.success {
+        return Err(format!("transaction 0x{tx_hash} failed on-chain"));
     }
-    if &bytes[0..4] == b"\0asm" {
-        let ver = &bytes[4..8];
-        // Core WebAssembly 1.0 module OR WebAssembly Component Model (WASI P2)
-        return ver == [0x01, 0x00, 0x00, 0x00] || ver == [0x0d, 0x00, 0x01, 0x00];
+    let deployed = rcpt
+        .deployed_contract
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if deployed != contract_address {
+        return Err(format!(
+            "transaction 0x{tx_hash} did not deploy contract {contract_address}"
+        ));
     }
-    bytes.starts_with(b"SOLID01\0")
+    let Some(code_meta) = verify::fetch_onchain_code_meta(chain_id, contract_address) else {
+        return Err(format!(
+            "unable to verify on-chain bytecode at {contract_address}"
+        ));
+    };
+    let onchain_hash = code_meta
+        .code_hash
+        .as_deref()
+        .or(code_meta.code_sha256.as_deref())
+        .map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .unwrap_or_default();
+    if !code_meta.has_code || onchain_hash != expected_code_hash {
+        return Err(format!(
+            "on-chain bytecode hash at {contract_address} does not match staged intent code_hash"
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies against Fortitude Archive RPC that an init or follow-up call `tx_hash` succeeded
+/// on-chain AND targeted `expected_target` when provided (`FORTSCAN-003`, `FORTSCAN-014`).
+fn verify_tx_succeeded_onchain(
+    chain_id: u64,
+    tx_hash: &str,
+    expected_target: Option<&str>,
+) -> Result<(), String> {
+    let tx_bytes = rpc_fetch_bytes(chain_id, &format!("/tx/{tx_hash}?include_witness=false"))
+        .map_err(|_| format!("transaction 0x{tx_hash} not found on chain {chain_id}"))?;
+    let tx: TxVerifyResp = serde_json::from_slice(&tx_bytes)
+        .map_err(|_| "malformed transaction receipt from Archive RPC".to_string())?;
+    let Some(rcpt) = tx.receipt else {
+        return Err(format!("transaction 0x{tx_hash} has no finalized receipt yet"));
+    };
+    if !rcpt.success {
+        return Err(format!("transaction 0x{tx_hash} failed on-chain"));
+    }
+    if let Some(exp) = expected_target.map(|s| s.trim().to_ascii_lowercase()) {
+        let actual_target = tx
+            .body
+            .and_then(|b| b.kind)
+            .and_then(|k| k.shielded)
+            .and_then(|s| s.target_contract)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if actual_target != exp {
+            return Err(format!(
+                "transaction 0x{tx_hash} targeted `{actual_target}` instead of expected contract `{exp}`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: &str) -> (u16, Value) {
@@ -799,6 +996,12 @@ pub fn create_deploy_intent(raw_body: &[u8], auth: &AuthContext, public_origin: 
         return (
             401,
             json!({ "error": "Authentication required to create a Honeypot deploy authorization link." }),
+        );
+    }
+    if !(auth.has_scope("verify") || auth.has_scope("deploy")) {
+        return (
+            403,
+            json!({ "error": "Insufficient scope: staging deploy artifacts requires `verify` or `deploy` scope." }),
         );
     }
 
@@ -830,11 +1033,39 @@ pub(crate) fn create_deploy_intent_parsed(
     auth: &AuthContext,
     public_origin: &str,
 ) -> (u16, Value) {
+    create_deploy_intent_internal(req, hoisted_b64, auth, public_origin, true)
+}
+
+fn create_deploy_intent_internal(
+    req: CreateDeployIntentReq<'_>,
+    hoisted_b64: Option<&[u8]>,
+    auth: &AuthContext,
+    public_origin: &str,
+    enforce_stage_rl: bool,
+) -> (u16, Value) {
     if !auth.authenticated {
         return (
             401,
             json!({ "error": "Authentication required to create a Honeypot deploy authorization link." }),
         );
+    }
+    if !(auth.has_scope("verify") || auth.has_scope("deploy")) {
+        return (
+            403,
+            json!({ "error": "Insufficient scope: staging deploy artifacts requires `verify` or `deploy` scope." }),
+        );
+    }
+    if enforce_stage_rl {
+        let rl = auth::check_deploy_stage_rate_limit(&auth.account_id);
+        if !rl.allowed {
+            return (
+                429,
+                json!({
+                    "error": format!("Deploy staging rate limit exceeded ({}/hour per account). Retry after {}s.", rl.limit, rl.retry_after_s),
+                    "retry_after_seconds": rl.retry_after_s
+                }),
+            );
+        }
     }
 
     let chain_id = req.chain_id.unwrap_or(4314);
@@ -880,14 +1111,22 @@ pub(crate) fn create_deploy_intent_parsed(
             json!({ "error": format!("compiled contract bytecode must be 1..={MAX_DEPLOY_WASM_BYTES} bytes") }),
         );
     }
-    if !is_valid_wasm_or_solid_artifact(&raw_wasm) {
-        return (
-            400,
-            json!({ "error": "compiled_wasm_base64 must decode to a valid WebAssembly (.wasm component/module with \\0asm header) or .solid (SOLID01) artifact" }),
-        );
-    }
+    let component_bytes = match verify::extract_component_bytes(&raw_wasm) {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                400,
+                json!({ "error": "compiled_wasm_base64 must decode to a valid WebAssembly (.wasm component/module with \\0asm header) or .solid (SOLID01) artifact" }),
+            );
+        }
+    };
 
-    let deploy_salt_hex = match req.deploy_salt_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let deploy_salt_hex = match req
+        .deploy_salt_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => match clean_hex_exact(s, 32) {
             Some(clean) => Some(clean),
             None => {
@@ -900,7 +1139,12 @@ pub(crate) fn create_deploy_intent_parsed(
         None => None,
     };
 
-    let init_calldata_hex = match req.init_calldata_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let init_calldata_hex = match req
+        .init_calldata_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => match clean_hex_var(s, 65_536) {
             Some(clean) => {
                 if !clean.starts_with("00000000") {
@@ -934,8 +1178,8 @@ pub(crate) fn create_deploy_intent_parsed(
         }
     };
 
-    let code_hash = fast_sha3_256_hex(&raw_wasm);
-    let code_size = raw_wasm.len() as u64;
+    let code_hash = fast_sha3_256_hex(component_bytes);
+    let code_size = component_bytes.len() as u64;
     let est_fee = estimate_deploy_base_fee(code_size);
     let gas_limit = match req.gas_limit {
         None => 5_000_000,
@@ -960,6 +1204,9 @@ pub(crate) fn create_deploy_intent_parsed(
     let now_s = db::now_epoch_s();
     let expires_at_s = now_s.saturating_add(ttl_secs);
     let intent_id = format!("dep_{}", db::random_hex(12));
+    let callback_secret = format!("cb_{}", db::random_hex(24));
+    let callback_secret_sha256 = passkey::sha256_hex(callback_secret.as_bytes());
+
     let name = passkey::sanitize_label(req.name.as_deref(), "Forlica Contract");
     let symbol = req
         .symbol
@@ -993,32 +1240,27 @@ pub(crate) fn create_deploy_intent_parsed(
         status: "pending".to_string(),
         created_at_s: now_s,
         expires_at_s,
+        callback_secret_sha256: Some(callback_secret_sha256),
         tx_hash: None,
         contract_address: None,
         init_tx_hash: None,
         completed_at_s: None,
     };
 
-    // Store raw `.wasm` / `.solid` binary directly in `/sources` S3 VFS (single-shot write,
-    // zero 78 KiB JSON re-serialization or escaping, 33% smaller, keeps solid:db item < 512 B!)
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
     if let Err(vfs_err) = vfs::write_vfs_file("sources", &wasm_rel_path, &raw_wasm) {
-        if let Some(ddb) = dynamodb::DynamoConfig::from_env() {
-            let bucket =
-                s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        if let (Some(ddb), Some(bucket)) =
+            (dynamodb::DynamoConfig::from_env(), s3::sources_bucket_from_env())
+        {
             let s3_key = format!("sources/{wasm_rel_path}");
-            if let Err(_s3_err) =
-                s3::put_bytes_object(&ddb, &bucket, &s3_key, &raw_wasm, "application/wasm")
+            if s3::put_bytes_object(&ddb, &bucket, &s3_key, &raw_wasm, "application/wasm").is_err()
             {
                 return (
                     502,
-                    json!({
-                        "error": "failed to persist staged contract bytecode to storage"
-                    }),
+                    json!({ "error": "failed to persist staged contract bytecode to storage" }),
                 );
             }
         } else {
-            // Local dev fallback when no S3 mount is attached
             let fallback_b64 = std::str::from_utf8(b64_bytes)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| fast_base64_encode(&raw_wasm));
@@ -1049,11 +1291,12 @@ pub(crate) fn create_deploy_intent_parsed(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| HONEYPOT_BASE_URL.to_string());
 
+    // Callback secret is passed ONLY once inside the URL fragment `#cb=...` (never in HTTP Referer/logs or GET responses)
     let authorize_url = if public_origin == "https://fortscan.grexie.com" {
-        format!("{honeypot_base}/deploy?intent={intent_id}")
+        format!("{honeypot_base}/deploy?intent={intent_id}#cb={callback_secret}")
     } else {
         format!(
-            "{honeypot_base}/deploy?intent={intent_id}&source={}",
+            "{honeypot_base}/deploy?intent={intent_id}&source={}#cb={callback_secret}",
             crate::oauth::url_encode(public_origin)
         )
     };
@@ -1085,10 +1328,12 @@ pub(crate) fn create_deploy_intent_parsed(
     )
 }
 
-/// Loads `(code_hash, code_size, raw_wasm_bytes)` for a previously staged deploy intent so
-/// `fortscan_verify_contract` can reuse the already-verified bytecode & SHA3-256 hash without
-/// re-decoding base64 or re-hashing 64 KiB of WASM inside a single 10M-fuel verification call.
-pub fn load_staged_intent_wasm(intent_id: &str) -> Option<(String, u64, Vec<u8>)> {
+/// Loads `(code_hash, code_size, raw_wasm_bytes)` for a previously staged deploy intent,
+/// strictly verifying `meta.account_id == caller_account_id` AND non-expiry (`FORTSCAN-014`).
+pub fn load_staged_intent_wasm(
+    intent_id: &str,
+    caller_account_id: &str,
+) -> Option<(String, u64, Vec<u8>)> {
     if !is_valid_intent_id(intent_id) {
         return None;
     }
@@ -1100,11 +1345,13 @@ pub fn load_staged_intent_wasm(intent_id: &str) -> Option<(String, u64, Vec<u8>)
     )
     .ok()
     .flatten()?;
+    if meta.account_id != caller_account_id || db::now_epoch_s() > meta.expires_at_s {
+        return None;
+    }
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
     let raw_wasm = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
         let ddb = dynamodb::DynamoConfig::from_env()?;
-        let bucket =
-            s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        let bucket = s3::sources_bucket_from_env()?;
         s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
             .ok()
             .flatten()
@@ -1112,19 +1359,16 @@ pub fn load_staged_intent_wasm(intent_id: &str) -> Option<(String, u64, Vec<u8>)
     Some((meta.code_hash, meta.code_size, raw_wasm))
 }
 
-/// Low-fuel serializer for `GET /api/v1/deploy-intents/{id}` that splices the pure-ASCII
-/// base64 WASM payload directly into the serialized JSON object without running `serde_json`
-/// escape scanning over 87–350 KiB of base64 text.
 pub fn get_deploy_intent_bytes(
     intent_id: &str,
     include_payload: bool,
     public_origin: &str,
 ) -> (u16, Vec<u8>) {
     if !include_payload {
-        let (st, val) = get_deploy_intent(intent_id, false, public_origin);
+        let (st, val) = get_deploy_intent(intent_id, false, public_origin, None);
         return (st, serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()));
     }
-    let (st, meta_val) = get_deploy_intent(intent_id, false, public_origin);
+    let (st, meta_val) = get_deploy_intent(intent_id, false, public_origin, None);
     if st != 200 {
         return (
             st,
@@ -1134,8 +1378,7 @@ pub fn get_deploy_intent_bytes(
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
     let wasm_bytes_opt = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
         let ddb = dynamodb::DynamoConfig::from_env()?;
-        let bucket =
-            s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+        let bucket = s3::sources_bucket_from_env()?;
         s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
             .ok()
             .flatten()
@@ -1152,14 +1395,19 @@ pub fn get_deploy_intent_bytes(
             return (200, bytes);
         }
     }
-    let (st_full, val_full) = get_deploy_intent(intent_id, true, public_origin);
+    let (st_full, val_full) = get_deploy_intent(intent_id, true, public_origin, None);
     (
         st_full,
         serde_json::to_vec(&val_full).unwrap_or_else(|_| b"{}".to_vec()),
     )
 }
 
-pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: &str) -> (u16, Value) {
+pub fn get_deploy_intent(
+    intent_id: &str,
+    include_payload: bool,
+    public_origin: &str,
+    require_owner_account: Option<&str>,
+) -> (u16, Value) {
     if !is_valid_intent_id(intent_id) {
         return (400, json!({ "error": "invalid deploy intent ID" }));
     }
@@ -1175,10 +1423,23 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         Err(e) => return (500, json!({ "error": format!("deploy intent lookup failed: {e}") })),
     };
 
+    if let Some(owner) = require_owner_account {
+        if meta.account_id != owner {
+            return (
+                403,
+                json!({ "error": "deploy intent belongs to a different account" }),
+            );
+        }
+    }
+
     let now_s = db::now_epoch_s();
     let expired = meta.status == "pending" && now_s > meta.expires_at_s;
 
-    let net_slug = if meta.chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
+    let net_slug = if meta.chain_id == 4134 {
+        "mainnet"
+    } else {
+        "testnet-maranaia"
+    };
     let mut out = json!({
         "intent_id": meta.intent_id,
         "status": if expired { "expired" } else { meta.status.as_str() },
@@ -1213,8 +1474,7 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
         let wasm_bytes_opt = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
             let ddb = dynamodb::DynamoConfig::from_env()?;
-            let bucket =
-                s3::sources_bucket_from_env().unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+            let bucket = s3::sources_bucket_from_env()?;
             s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
                 .ok()
                 .flatten()
@@ -1223,13 +1483,11 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
         if let Some(raw_wasm) = wasm_bytes_opt {
             out["compiled_wasm_base64"] = json!(fast_base64_encode(&raw_wasm));
         } else {
-            // Legacy JSON payload fallback
             let rel_path = format!("deploy-intents/{intent_id}.json");
             let raw_opt = vfs::read_vfs_file("sources", &rel_path)
                 .or_else(|| {
                     let ddb = dynamodb::DynamoConfig::from_env()?;
-                    let bucket = s3::sources_bucket_from_env()
-                        .unwrap_or_else(|| DEFAULT_SOURCES_BUCKET.to_string());
+                    let bucket = s3::sources_bucket_from_env()?;
                     s3::get_object(&ddb, &bucket, &format!("sources/{rel_path}"))
                         .ok()
                         .flatten()
@@ -1259,7 +1517,17 @@ pub fn get_deploy_intent(intent_id: &str, include_payload: bool, public_origin: 
     (200, out)
 }
 
-pub fn complete_deploy_intent(intent_id: &str, raw_body: &[u8], public_origin: &str) -> (u16, Value) {
+/// Completes a staged deploy intent ONLY when:
+/// 1. `callback_secret` matches `meta.callback_secret_sha256` (401 otherwise)
+/// 2. Intent is not already finalized with different tx/address (409 otherwise)
+/// 3. Archive RPC confirms `tx_hash` succeeded, deployed `contract_address`, and on-chain `code_hash`
+///    equals `meta.code_hash` (422 otherwise) (`FORTSCAN-003`).
+pub fn complete_deploy_intent(
+    intent_id: &str,
+    raw_body: &[u8],
+    callback_secret_hdr: Option<&str>,
+    public_origin: &str,
+) -> (u16, Value) {
     if !is_valid_intent_id(intent_id) {
         return (400, json!({ "error": "invalid deploy intent ID" }));
     }
@@ -1291,12 +1559,50 @@ pub fn complete_deploy_intent(intent_id: &str, raw_body: &[u8], public_origin: &
         Err(e) => return (500, json!({ "error": format!("deploy intent lookup error: {e}") })),
     };
 
+    if !verify_callback_secret(
+        meta.callback_secret_sha256.as_deref(),
+        callback_secret_hdr,
+        req.callback_secret.as_deref(),
+    ) {
+        return (
+            401,
+            json!({ "error": "unauthorized: valid callback_secret is required to complete deploy intent" }),
+        );
+    }
+
     let now_s = db::now_epoch_s();
     if meta.status == "pending" && now_s > meta.expires_at_s {
         return (410, json!({ "error": "deploy intent expired" }));
     }
-    if meta.status == "deployed" && meta.tx_hash.as_deref() != Some(tx_hash.as_str()) {
-        return (409, json!({ "error": "deploy intent was already completed with a different transaction" }));
+    if meta.status == "deployed" {
+        if meta.tx_hash.as_deref() != Some(tx_hash.as_str())
+            || meta.contract_address.as_deref() != Some(addr.as_str())
+        {
+            return (
+                409,
+                json!({ "error": "deploy intent was already completed and is immutable" }),
+            );
+        }
+        if let Some(ref new_init) = init_tx_hash {
+            if let Some(ref existing_init) = meta.init_tx_hash {
+                if existing_init != new_init {
+                    return (
+                        409,
+                        json!({ "error": "deploy intent init_tx_hash is already recorded and immutable" }),
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify deployment & bytecode hash against live Fortitude Archive RPC (`FORTSCAN-003`)
+    if let Err(msg) = verify_deploy_onchain(meta.chain_id, &tx_hash, &addr, &meta.code_hash) {
+        return (422, json!({ "error": msg }));
+    }
+    if let Some(ref init_h) = init_tx_hash {
+        if let Err(msg) = verify_tx_succeeded_onchain(meta.chain_id, init_h, Some(&addr)) {
+            return (422, json!({ "error": msg }));
+        }
     }
 
     meta.status = "deployed".to_string();
@@ -1311,7 +1617,11 @@ pub fn complete_deploy_intent(intent_id: &str, raw_body: &[u8], public_origin: &
         return (500, json!({ "error": format!("failed to update deploy intent: {e}") }));
     }
 
-    let net_slug = if meta.chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
+    let net_slug = if meta.chain_id == 4134 {
+        "mainnet"
+    } else {
+        "testnet-maranaia"
+    };
     let tx_url = format!("{public_origin}/{net_slug}/tx/{tx_hash}");
     let contract_url = format!("{public_origin}/{net_slug}/contract/{addr}");
     (
@@ -1401,6 +1711,8 @@ pub struct DeployBundleMeta {
     pub status: String, // "pending" | "in_progress" | "completed"
     pub created_at_s: u64,
     pub expires_at_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_secret_sha256: Option<String>,
     pub steps: Vec<DeployBundleStepMeta>,
     #[serde(default)]
     pub calls: Vec<DeployBundleCallMeta>,
@@ -1477,6 +1789,8 @@ struct BundleProgressReq {
     tx_hash: Option<String>,
     contract_address: Option<String>,
     init_tx_hash: Option<String>,
+    #[serde(default)]
+    callback_secret: Option<String>,
 }
 
 fn is_valid_bundle_id(id: &str) -> bool {
@@ -1494,7 +1808,12 @@ fn is_valid_step_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn bundle_json(meta: &DeployBundleMeta, public_origin: &str, expired: bool) -> Value {
+fn bundle_json(
+    meta: &DeployBundleMeta,
+    public_origin: &str,
+    expired: bool,
+    creation_cb_secret: Option<&str>,
+) -> Value {
     let net_slug = if meta.chain_id == 4134 {
         "mainnet"
     } else {
@@ -1505,11 +1824,14 @@ fn bundle_json(meta: &DeployBundleMeta, public_origin: &str, expired: bool) -> V
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| HONEYPOT_BASE_URL.to_string());
+    let cb_frag = creation_cb_secret
+        .map(|s| format!("#cb={s}"))
+        .unwrap_or_default();
     let authorize_url = if public_origin == "https://fortscan.grexie.com" {
-        format!("{honeypot_base}/deploy?bundle={}", meta.bundle_id)
+        format!("{honeypot_base}/deploy?bundle={}{cb_frag}", meta.bundle_id)
     } else {
         format!(
-            "{honeypot_base}/deploy?bundle={}&source={}",
+            "{honeypot_base}/deploy?bundle={}&source={}{cb_frag}",
             meta.bundle_id,
             crate::oauth::url_encode(public_origin)
         )
@@ -1592,6 +1914,23 @@ pub fn create_deploy_bundle(
             json!({ "error": "Authentication required to create a Honeypot deploy bundle." }),
         );
     }
+    if !(auth.has_scope("verify") || auth.has_scope("deploy")) {
+        return (
+            403,
+            json!({ "error": "Insufficient scope: staging deploy bundles requires `verify` or `deploy` scope." }),
+        );
+    }
+    let rl = auth::check_deploy_stage_rate_limit(&auth.account_id);
+    if !rl.allowed {
+        return (
+            429,
+            json!({
+                "error": format!("Deploy staging rate limit exceeded ({}/hour per account). Retry after {}s.", rl.limit, rl.retry_after_s),
+                "retry_after_seconds": rl.retry_after_s
+            }),
+        );
+    }
+
     let req: CreateDeployBundleReq = match serde_json::from_slice(raw_body) {
         Ok(v) => v,
         Err(e) => return (400, json!({ "error": format!("invalid deploy bundle JSON: {e}") })),
@@ -1623,7 +1962,7 @@ pub fn create_deploy_bundle(
         );
     }
     let ttl_secs = match req.ttl_seconds {
-        None => MAX_DEPLOY_INTENT_TTL_SECS, // Default 24 hours for multi-step bundles
+        None => MAX_DEPLOY_INTENT_TTL_SECS,
         Some(t) if (300..=MAX_DEPLOY_INTENT_TTL_SECS).contains(&t) => t,
         Some(t) => {
             return (
@@ -1653,7 +1992,6 @@ pub fn create_deploy_bundle(
             );
         }
 
-        // Resolve step bytecode/intent: either pre-staged `intent_id` OR inline `compiled_wasm_base64`
         let mut sub_meta: DeployIntentMeta = if let Some(ref existing_id) = sreq.intent_id {
             let clean_id = existing_id.trim();
             if !is_valid_intent_id(clean_id) {
@@ -1690,7 +2028,6 @@ pub fn create_deploy_bundle(
                     json!({ "error": format!("step `{sid}` intent chain_id ({}) != bundle chain_id ({chain_id})", m.chain_id) }),
                 );
             }
-            // Extend sub-intent expiry to cover the full bundle TTL
             if m.expires_at_s < expires_at_s {
                 m.expires_at_s = expires_at_s;
                 let _ = db::put_json(TABLE_AUTH, &pk, None, &m);
@@ -1710,7 +2047,8 @@ pub fn create_deploy_bundle(
                 creator_only_init: sreq.creator_only_init,
                 ttl_seconds: Some(ttl_secs),
             };
-            let (st, val) = create_deploy_intent_parsed(sub_req, None, auth, public_origin);
+            let (st, val) =
+                create_deploy_intent_internal(sub_req, None, auth, public_origin, false);
             if !(200..300).contains(&st) {
                 return (
                     st,
@@ -1739,7 +2077,6 @@ pub fn create_deploy_bundle(
             );
         };
 
-        // Allow bundle-level override of init_calldata_hex / gas_limit / init_gas_limit / name when referencing pre-staged intent_id
         if let Some(ref ic) = sreq.init_calldata_hex {
             let t = ic.trim();
             if !t.is_empty() {
@@ -1756,13 +2093,19 @@ pub fn create_deploy_bundle(
         }
         if let Some(g) = sreq.gas_limit {
             if !(500_000..=50_000_000).contains(&g) {
-                return (400, json!({ "error": format!("step `{sid}` gas_limit out of range") }));
+                return (
+                    400,
+                    json!({ "error": format!("step `{sid}` gas_limit out of range") }),
+                );
             }
             sub_meta.gas_limit = g;
         }
         if let Some(ig) = sreq.init_gas_limit {
             if !(100_000..=10_000_000).contains(&ig) {
-                return (400, json!({ "error": format!("step `{sid}` init_gas_limit out of range") }));
+                return (
+                    400,
+                    json!({ "error": format!("step `{sid}` init_gas_limit out of range") }),
+                );
             }
             sub_meta.init_gas_limit = Some(ig);
         }
@@ -1772,7 +2115,6 @@ pub fn create_deploy_bundle(
             }
         }
 
-        // Validate init_refs against strictly earlier steps and init_calldata_hex bounds
         if !sreq.init_refs.is_empty() {
             let Some(ref ic) = sub_meta.init_calldata_hex else {
                 return (
@@ -1830,7 +2172,6 @@ pub fn create_deploy_bundle(
         });
     }
 
-    // Validate optional follow-up calls
     let mut seen_call_ids: Vec<String> = Vec::with_capacity(req.calls.len());
     let mut calls_out: Vec<DeployBundleCallMeta> = Vec::with_capacity(req.calls.len());
     for creq in req.calls {
@@ -1946,7 +2287,12 @@ pub fn create_deploy_bundle(
                 );
             }
         };
-        let attached = match creq.attached_value_base_units.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let attached = match creq
+            .attached_value_base_units
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             None => None,
             Some(s) if s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u128>().is_ok() => {
                 Some(s.to_string())
@@ -1981,6 +2327,8 @@ pub fn create_deploy_bundle(
     }
 
     let bundle_id = format!("bun_{}", db::random_hex(12));
+    let callback_secret = format!("cb_{}", db::random_hex(24));
+    let callback_secret_sha256 = passkey::sha256_hex(callback_secret.as_bytes());
     let meta = DeployBundleMeta {
         bundle_id: bundle_id.clone(),
         account_id: auth.account_id.clone(),
@@ -1995,6 +2343,7 @@ pub fn create_deploy_bundle(
         status: "pending".to_string(),
         created_at_s: now_s,
         expires_at_s,
+        callback_secret_sha256: Some(callback_secret_sha256),
         steps: steps_out,
         calls: calls_out,
     };
@@ -2011,10 +2360,14 @@ pub fn create_deploy_bundle(
         );
     }
 
-    (201, bundle_json(&meta, public_origin, false))
+    (201, bundle_json(&meta, public_origin, false, Some(&callback_secret)))
 }
 
-pub fn get_deploy_bundle(bundle_id: &str, public_origin: &str) -> (u16, Value) {
+pub fn get_deploy_bundle(
+    bundle_id: &str,
+    public_origin: &str,
+    require_owner_account: Option<&str>,
+) -> (u16, Value) {
     if !is_valid_bundle_id(bundle_id) {
         return (400, json!({ "error": "invalid deploy bundle ID (expected bun_...)" }));
     }
@@ -2028,17 +2381,31 @@ pub fn get_deploy_bundle(bundle_id: &str, public_origin: &str) -> (u16, Value) {
         Ok(None) => return (404, json!({ "error": "deploy bundle not found" })),
         Err(e) => return (500, json!({ "error": format!("deploy bundle lookup failed: {e}") })),
     };
+    if let Some(owner) = require_owner_account {
+        if meta.account_id != owner {
+            return (
+                403,
+                json!({ "error": "deploy bundle belongs to a different account" }),
+            );
+        }
+    }
     let expired = meta.status != "completed" && db::now_epoch_s() > meta.expires_at_s;
     if expired {
-        (410, bundle_json(&meta, public_origin, true))
+        (410, bundle_json(&meta, public_origin, true, None))
     } else {
-        (200, bundle_json(&meta, public_origin, false))
+        (200, bundle_json(&meta, public_origin, false, None))
     }
 }
 
+/// Records deploy bundle step/call progress ONLY when:
+/// 1. `callback_secret` matches `meta.callback_secret_sha256` (401 otherwise)
+/// 2. Already-deployed steps / completed calls cannot be overwritten (409 otherwise)
+/// 3. Archive RPC confirms every submitted `tx_hash`, `contract_address`, `code_hash`, and `init_tx_hash`
+///    on-chain (422 otherwise) (`FORTSCAN-003`).
 pub fn record_deploy_bundle_progress(
     bundle_id: &str,
     raw_body: &[u8],
+    callback_secret_hdr: Option<&str>,
     public_origin: &str,
 ) -> (u16, Value) {
     if !is_valid_bundle_id(bundle_id) {
@@ -2054,54 +2421,158 @@ pub fn record_deploy_bundle_progress(
         Ok(None) => return (404, json!({ "error": "deploy bundle not found" })),
         Err(e) => return (500, json!({ "error": format!("deploy bundle lookup failed: {e}") })),
     };
+
+    if !verify_callback_secret(
+        meta.callback_secret_sha256.as_deref(),
+        callback_secret_hdr,
+        req.callback_secret.as_deref(),
+    ) {
+        return (
+            401,
+            json!({ "error": "unauthorized: valid callback_secret is required to update deploy bundle progress" }),
+        );
+    }
+
     if meta.status != "completed" && db::now_epoch_s() > meta.expires_at_s {
         return (410, json!({ "error": "deploy bundle expired" }));
     }
+
+    let chain_id = meta.chain_id;
 
     if let Some(ref sid) = req.step_id {
         let Some(step) = meta.steps.iter_mut().find(|s| s.id == *sid) else {
             return (404, json!({ "error": format!("bundle step `{sid}` not found") }));
         };
-        if let Some(ref raw_tx) = req.tx_hash {
-            let Some(clean_tx) = clean_hex_exact(raw_tx, 32) else {
-                return (400, json!({ "error": "tx_hash must be 64-character hex" }));
-            };
-            step.tx_hash = Some(clean_tx);
-        }
-        if let Some(ref raw_addr) = req.contract_address {
-            let addr = raw_addr.trim().to_ascii_lowercase();
-            if !verify::is_valid_fort_address(&addr) {
-                return (400, json!({ "error": "contract_address must be valid fort1..." }));
+
+        let next_tx = match req.tx_hash.as_deref() {
+            Some(raw_tx) => match clean_hex_exact(raw_tx, 32) {
+                Some(clean) => Some(clean),
+                None => return (400, json!({ "error": "tx_hash must be 64-character hex" })),
+            },
+            None => None,
+        };
+        let next_addr = match req.contract_address.as_deref() {
+            Some(raw_addr) => {
+                let addr = raw_addr.trim().to_ascii_lowercase();
+                if !verify::is_valid_fort_address(&addr) {
+                    return (400, json!({ "error": "contract_address must be valid fort1..." }));
+                }
+                Some(addr)
             }
-            step.contract_address = Some(addr);
+            None => None,
+        };
+        let next_init = match req.init_tx_hash.as_deref() {
+            Some(raw_init) => match clean_hex_exact(raw_init, 32) {
+                Some(clean) => Some(clean),
+                None => return (400, json!({ "error": "init_tx_hash must be 64-character hex" })),
+            },
+            None => None,
+        };
+
+        // Immutability checks (`FORTSCAN-003`)
+        if let (Some(ref prev), Some(ref new_tx)) = (&step.tx_hash, &next_tx) {
+            if prev != new_tx {
+                return (
+                    409,
+                    json!({ "error": format!("bundle step `{sid}` tx_hash is already recorded and immutable") }),
+                );
+            }
         }
-        if let Some(ref raw_init) = req.init_tx_hash {
-            let Some(clean_init) = clean_hex_exact(raw_init, 32) else {
-                return (400, json!({ "error": "init_tx_hash must be 64-character hex" }));
+        if let (Some(ref prev), Some(ref new_addr)) = (&step.contract_address, &next_addr) {
+            if prev != new_addr {
+                return (
+                    409,
+                    json!({ "error": format!("bundle step `{sid}` contract_address is already recorded and immutable") }),
+                );
+            }
+        }
+        if let (Some(ref prev), Some(ref new_init)) = (&step.init_tx_hash, &next_init) {
+            if prev != new_init {
+                return (
+                    409,
+                    json!({ "error": format!("bundle step `{sid}` init_tx_hash is already recorded and immutable") }),
+                );
+            }
+        }
+
+        // Verify on-chain before mutating state
+        let eff_tx = next_tx.as_ref().or(step.tx_hash.as_ref());
+        let eff_addr = next_addr.as_ref().or(step.contract_address.as_ref());
+        if next_tx.is_some() || next_addr.is_some() {
+            let (Some(txh), Some(ca)) = (eff_tx, eff_addr) else {
+                return (
+                    400,
+                    json!({ "error": "step deployment progress requires both `tx_hash` and `contract_address`" }),
+                );
             };
-            step.init_tx_hash = Some(clean_init);
+            if let Err(msg) = verify_deploy_onchain(chain_id, txh, ca, &step.code_hash) {
+                return (422, json!({ "error": msg }));
+            }
         }
+        if let Some(ref init_h) = next_init {
+            let Some(ca) = eff_addr else {
+                return (
+                    400,
+                    json!({ "error": "step `init_tx_hash` requires the step's deployed `contract_address`" }),
+                );
+            };
+            if let Err(msg) = verify_tx_succeeded_onchain(chain_id, init_h, Some(ca.as_str())) {
+                return (422, json!({ "error": msg }));
+            }
+        }
+
+        if let Some(txh) = next_tx {
+            step.tx_hash = Some(txh);
+        }
+        if let Some(ca) = next_addr {
+            step.contract_address = Some(ca);
+        }
+        if let Some(ih) = next_init {
+            step.init_tx_hash = Some(ih);
+        }
+
         if step.contract_address.is_some() && step.tx_hash.is_some() {
             if step.init_calldata_hex.is_some() && step.init_tx_hash.is_none() {
                 step.status = "deployed".to_string();
             } else {
                 step.status = "initialized".to_string();
             }
-            // Mirror progress to underlying DEPLOY_INTENT so single-intent queries stay consistent
-            if let (Some(txh), Some(ca)) = (&step.tx_hash, &step.contract_address) {
-                let comp = json!({
-                    "tx_hash": txh,
-                    "contract_address": ca,
-                    "init_tx_hash": step.init_tx_hash,
-                });
-                let _ = complete_deploy_intent(
-                    &step.intent_id,
-                    &serde_json::to_vec(&comp).unwrap_or_default(),
-                    public_origin,
-                );
+            // Mirror verified progress directly to underlying DEPLOY_INTENT record
+            let sub_pk = format!("DEPLOY_INTENT#{}", step.intent_id);
+            if let Ok(Some(mut sub)) = db::get_json::<DeployIntentMeta>(TABLE_AUTH, &sub_pk, None, true) {
+                sub.status = "deployed".to_string();
+                sub.tx_hash = step.tx_hash.clone();
+                sub.contract_address = step.contract_address.clone();
+                if step.init_tx_hash.is_some() {
+                    sub.init_tx_hash = step.init_tx_hash.clone();
+                }
+                sub.completed_at_s = Some(db::now_epoch_s());
+                let _ = db::put_json(TABLE_AUTH, &sub_pk, None, &sub);
             }
         }
     } else if let Some(ref cid) = req.call_id {
+        // Resolve expected target contract for this bundle call before mutating
+        let expected_call_target: Option<String> = {
+            let Some(call_ro) = meta.calls.iter().find(|c| c.id == *cid) else {
+                return (404, json!({ "error": format!("bundle call `{cid}` not found") }));
+            };
+            if let Some(ref addr) = call_ro.target_address {
+                Some(addr.clone())
+            } else if let Some(ref tref) = call_ro.target_ref {
+                meta.steps
+                    .iter()
+                    .find(|s| s.id == *tref)
+                    .and_then(|s| s.contract_address.clone())
+            } else {
+                None
+            }
+        };
+        let Some(ref expected_target) = expected_call_target else {
+            return (
+                400,
+                json!({ "error": format!("bundle call `{cid}` target step has not been deployed yet") }),
+            );
+        };
         let Some(call) = meta.calls.iter_mut().find(|c| c.id == *cid) else {
             return (404, json!({ "error": format!("bundle call `{cid}` not found") }));
         };
@@ -2111,6 +2582,20 @@ pub fn record_deploy_bundle_progress(
         let Some(clean_tx) = clean_hex_exact(raw_tx, 32) else {
             return (400, json!({ "error": "tx_hash must be 64-character hex" }));
         };
+        if call.status == "completed" {
+            if call.tx_hash.as_deref() != Some(clean_tx.as_str()) {
+                return (
+                    409,
+                    json!({ "error": format!("bundle call `{cid}` is already completed and immutable") }),
+                );
+            }
+            return (200, bundle_json(&meta, public_origin, false, None));
+        }
+        if let Err(msg) =
+            verify_tx_succeeded_onchain(chain_id, &clean_tx, Some(expected_target.as_str()))
+        {
+            return (422, json!({ "error": msg }));
+        }
         call.tx_hash = Some(clean_tx);
         call.status = "completed".to_string();
     } else {
@@ -2132,5 +2617,240 @@ pub fn record_deploy_bundle_progress(
     if let Err(e) = db::put_json(TABLE_AUTH, &pk, None, &meta) {
         return (500, json!({ "error": format!("failed to update deploy bundle: {e}") }));
     }
-    (200, bundle_json(&meta, public_origin, false))
+    (200, bundle_json(&meta, public_origin, false, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthKind;
+    use crate::http_client;
+
+    fn make_wasm_b64(extra_byte: u8) -> (String, Vec<u8>, String) {
+        let mut wasm = vec![0x00, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00];
+        wasm.extend_from_slice(&vec![extra_byte; 1200]);
+        let h = fast_sha3_256_hex(&wasm);
+        (fast_base64_encode(&wasm), wasm, h)
+    }
+
+    fn make_auth(account_id: &str, scopes: Vec<&str>) -> AuthContext {
+        AuthContext {
+            authenticated: true,
+            kind: AuthKind::McpOAuth,
+            account_id: account_id.to_string(),
+            credential_id: "cred_di".to_string(),
+            label: "deployer".to_string(),
+            scopes: scopes.into_iter().map(str::to_string).collect(),
+            rate_limit_rpm: 120,
+            verify_limit_per_min: 5,
+            expires_at_s: None,
+        }
+    }
+
+    #[test]
+    fn hoist_ignores_nested_steps_array_in_deploy_bundle() {
+        let (b64, _, _) = make_wasm_b64(0x42);
+        let bundle_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_create_deploy_bundle",
+                "arguments": {
+                    "name": "Multi",
+                    "steps": [
+                        { "id": "tok", "compiled_wasm_base64": b64 }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        // Must NOT hoist `compiled_wasm_base64` inside `steps[0]` (FORTSCAN-014)!
+        assert!(hoist_large_json_fields(&bundle_req).is_none());
+
+        // Top-level MCP `params.arguments.compiled_wasm_base64` SHOULD still hoist cleanly
+        let intent_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_create_deploy_intent",
+                "arguments": {
+                    "name": "Single",
+                    "compiled_wasm_base64": b64
+                }
+            }
+        }))
+        .unwrap();
+        let hoisted = hoist_large_json_fields(&intent_req).expect("should hoist arguments field");
+        assert!(hoisted.wasm_b64.is_some());
+
+        // Primitive `"params": 123` MUST NOT leak `pending_params` into subsequent sibling object (`FORTSCAN-014`)!
+        let leaked_params = format!(
+            r#"{{"params": 123, "other": {{ "arguments": {{ "compiled_wasm_base64": "{b64}" }} }}}}"#
+        );
+        assert!(
+            hoist_large_json_fields(leaked_params.as_bytes()).is_none(),
+            "primitive params must reset pending_params and never hoist nested sibling"
+        );
+
+        // Duplicate hoisted key MUST abort hoisting so strict serde_json handles it cleanly (`FORTSCAN-014`)
+        let dup_keys = format!(
+            r#"{{"compiled_wasm_base64": "{b64}", "compiled_wasm_base64": "{b64}"}}"#
+        );
+        assert!(
+            hoist_large_json_fields(dup_keys.as_bytes()).is_none(),
+            "duplicate hoisted keys must abort hoisting"
+        );
+    }
+
+    #[test]
+    fn verify_tx_succeeded_onchain_enforces_expected_target_contract() {
+        let target_a = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let target_b = "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9";
+        let tx_h = "ee".repeat(32);
+
+        http_client::mock_http::set_handler(move |_, _, _, _| {
+            Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "body": { "kind": { "Shielded": { "target_contract": target_a } } },
+                    "receipt": { "success": true }
+                }))
+                .unwrap(),
+            ))
+        });
+
+        assert!(verify_tx_succeeded_onchain(4314, &tx_h, Some(target_a)).is_ok());
+        assert!(
+            verify_tx_succeeded_onchain(4314, &tx_h, Some(target_b)).is_err(),
+            "mismatched target_contract must be rejected"
+        );
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn read_only_key_blocked_and_cross_account_load_blocked() {
+        let (b64, _, _) = make_wasm_b64(0x11);
+        let body = serde_json::to_vec(&json!({
+            "chain_id": 4314,
+            "name": "ReadOnlyTest",
+            "compiled_wasm_base64": b64
+        }))
+        .unwrap();
+
+        // Read-only key gets 403 (FORTSCAN-014)
+        let ro = make_auth("acct_ro_di", vec!["read"]);
+        let (st_ro, _) = create_deploy_intent(&body, &ro, "https://fortscan.grexie.com");
+        assert_eq!(st_ro, 403);
+
+        // Authorized user stages intent
+        let owner = make_auth("acct_owner_di", vec!["read", "verify"]);
+        let (st_ok, val) = create_deploy_intent(&body, &owner, "https://fortscan.grexie.com");
+        assert_eq!(st_ok, 201);
+        let iid = val["intent_id"].as_str().unwrap();
+
+        // Owner can load staged wasm; another account gets None (IDOR blocked, FORTSCAN-014)
+        assert!(load_staged_intent_wasm(iid, "acct_owner_di").is_some());
+        assert!(load_staged_intent_wasm(iid, "acct_attacker_di").is_none());
+    }
+
+    #[test]
+    fn deploy_completion_requires_callback_secret_onchain_proof_and_immutability() {
+        let (b64, _, code_hash) = make_wasm_b64(0x77);
+        let owner = make_auth("acct_cb_sec", vec!["read", "deploy"]);
+        let body = serde_json::to_vec(&json!({
+            "chain_id": 4314,
+            "name": "SecureDeploy",
+            "compiled_wasm_base64": b64
+        }))
+        .unwrap();
+        let (st, created) = create_deploy_intent(&body, &owner, "https://fortscan.grexie.com");
+        assert_eq!(st, 201);
+        let iid = created["intent_id"].as_str().unwrap().to_string();
+        let auth_url = created["authorize_url"].as_str().unwrap();
+        let cb_secret = auth_url.split("#cb=").nth(1).expect("fragment #cb= secret").to_string();
+
+        // GET must NEVER expose callback_secret
+        let (_, fetched) = get_deploy_intent(&iid, false, "https://fortscan.grexie.com", None);
+        assert!(!fetched.to_string().contains(&cb_secret));
+
+        let addr = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let real_tx = "aa".repeat(32);
+        let fake_tx = "bb".repeat(32);
+
+        // 1. Missing/wrong callback_secret returns 401 (FORTSCAN-003)
+        let comp_body = serde_json::to_vec(&json!({
+            "tx_hash": real_tx,
+            "contract_address": addr
+        }))
+        .unwrap();
+        let (st_unauth, _) = complete_deploy_intent(&iid, &comp_body, None, "https://fortscan.grexie.com");
+        assert_eq!(st_unauth, 401);
+        let (st_wrong, _) = complete_deploy_intent(&iid, &comp_body, Some("cb_wrong"), "https://fortscan.grexie.com");
+        assert_eq!(st_wrong, 401);
+
+        // 2. Valid callback_secret but forged tx/code_hash returns 422 (FORTSCAN-003)
+        let ch_mismatch = "cc".repeat(32);
+        let addr_clone = addr.to_string();
+        http_client::mock_http::set_handler(move |_, url, _, _| {
+            if url.contains("/tx/") {
+                Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "receipt": { "success": true, "deployed_contract": addr_clone }
+                    }))
+                    .unwrap(),
+                ))
+            } else {
+                Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "has_code": true,
+                        "code_hash": ch_mismatch
+                    }))
+                    .unwrap(),
+                ))
+            }
+        });
+        let (st_forged, _) = complete_deploy_intent(&iid, &comp_body, Some(&cb_secret), "https://fortscan.grexie.com");
+        assert_eq!(st_forged, 422);
+
+        // 3. Valid callback_secret + verified Archive RPC tx & matching code_hash succeeds 200
+        let addr_clone2 = addr.to_string();
+        let ch_ok = code_hash.clone();
+        http_client::mock_http::set_handler(move |_, url, _, _| {
+            if url.contains("/tx/") {
+                Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "receipt": { "success": true, "deployed_contract": addr_clone2 }
+                    }))
+                    .unwrap(),
+                ))
+            } else {
+                Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "has_code": true,
+                        "code_hash": ch_ok
+                    }))
+                    .unwrap(),
+                ))
+            }
+        });
+        let (st_ok, _) = complete_deploy_intent(&iid, &comp_body, Some(&cb_secret), "https://fortscan.grexie.com");
+        assert_eq!(st_ok, 200);
+
+        // 4. Attempting to overwrite completed intent with a different tx returns 409 Conflict!
+        let overwrite_body = serde_json::to_vec(&json!({
+            "tx_hash": fake_tx,
+            "contract_address": addr
+        }))
+        .unwrap();
+        let (st_dup, _) = complete_deploy_intent(&iid, &overwrite_body, Some(&cb_secret), "https://fortscan.grexie.com");
+        assert_eq!(st_dup, 409);
+
+        http_client::mock_http::clear_handler();
+    }
 }

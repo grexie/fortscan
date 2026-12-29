@@ -533,13 +533,13 @@ fn parse_der_sig(sig: &[u8]) -> Result<(Limbs, Limbs), String> {
     if sig.len() < 8 || sig[0] != 0x30 {
         return Err("invalid ES256 DER signature header".to_string());
     }
-    let (seq_len, mut pos) = if sig[1] < 0x80 {
-        (sig[1] as usize, 2usize)
-    } else if sig[1] == 0x81 && sig.len() > 3 {
-        (sig[2] as usize, 3usize)
-    } else {
-        return Err("invalid DER sequence length".to_string());
-    };
+    // Canonical DER for ECDSA P-256 SEQUENCE is strictly short-form (max 70 bytes < 128).
+    // Reject non-canonical long-form lengths such as `0x81 <len < 128>` (FORTSCAN-018).
+    if sig[1] >= 0x80 {
+        return Err("non-canonical DER sequence length".to_string());
+    }
+    let seq_len = sig[1] as usize;
+    let mut pos = 2usize;
     if pos + seq_len != sig.len() {
         return Err("DER signature trailing bytes".to_string());
     }
@@ -554,6 +554,9 @@ fn parse_der_sig(sig: &[u8]) -> Result<(Limbs, Limbs), String> {
 fn parse_der_int(sig: &[u8], pos: &mut usize) -> Result<Limbs, String> {
     if *pos + 2 > sig.len() || sig[*pos] != 0x02 {
         return Err("expected DER INTEGER".to_string());
+    }
+    if sig[*pos + 1] >= 0x80 {
+        return Err("non-canonical DER INTEGER length".to_string());
     }
     let len = sig[*pos + 1] as usize;
     *pos += 2;
@@ -579,13 +582,9 @@ fn parse_der_int(sig: &[u8], pos: &mut usize) -> Result<Limbs, String> {
     Ok(from_be_32(&buf))
 }
 
-/// Verifies an ES256 (ECDSA P-256 + SHA-256) signature given an uncompressed SEC1 public key
-/// (`0x04 || x(32) || y(32)`), raw message bytes, and an ASN.1 DER signature.
-pub fn verify_es256_der(
-    sec1_uncompressed: &[u8],
-    message: &[u8],
-    der_signature: &[u8],
-) -> Result<(), String> {
+/// Validates that an uncompressed SEC1 P-256 public key (`0x04 || x(32) || y(32)`)
+/// has coordinates strictly `< p` and lies on the NIST P-256 curve `y^2 == x^3 - 3x + b (mod p)`.
+pub fn validate_sec1_public_key(sec1_uncompressed: &[u8]) -> Result<(), String> {
     if sec1_uncompressed.len() != 65 || sec1_uncompressed[0] != 0x04 {
         return Err("invalid P-256 uncompressed SEC1 public key".to_string());
     }
@@ -594,8 +593,6 @@ pub fn verify_es256_der(
     if cmp(&qx, &P) != core::cmp::Ordering::Less || cmp(&qy, &P) != core::cmp::Ordering::Less {
         return Err("P-256 public key coordinates out of field range".to_string());
     }
-
-    // Verify public key strictly satisfies y^2 == x^3 - 3x + b (mod p)
     let lhs = fp_sqr(&qy);
     let x2 = fp_sqr(&qx);
     let x3 = fp_mul(&x2, &qx);
@@ -604,6 +601,19 @@ pub fn verify_es256_der(
     if lhs != rhs {
         return Err("P-256 public key is not on curve".to_string());
     }
+    Ok(())
+}
+
+/// Verifies an ES256 (ECDSA P-256 + SHA-256) signature given an uncompressed SEC1 public key
+/// (`0x04 || x(32) || y(32)`), raw message bytes, and an ASN.1 DER signature.
+pub fn verify_es256_der(
+    sec1_uncompressed: &[u8],
+    message: &[u8],
+    der_signature: &[u8],
+) -> Result<(), String> {
+    validate_sec1_public_key(sec1_uncompressed)?;
+    let qx = from_be_32(&sec1_uncompressed[1..33]);
+    let qy = from_be_32(&sec1_uncompressed[33..65]);
 
     let (r, s) = parse_der_sig(der_signature)?;
     if is_zero(&r)
@@ -650,5 +660,88 @@ pub fn verify_es256_der(
         Ok(())
     } else {
         Err("ES256 passkey signature verification failed".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_p256_generator_and_rejects_off_curve_and_noncanonical_der() {
+        // Generator G uncompressed SEC1
+        let mut g_sec1 = vec![0x04u8];
+        g_sec1.extend_from_slice(&hex::decode("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").unwrap());
+        g_sec1.extend_from_slice(&hex::decode("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").unwrap());
+        assert!(validate_sec1_public_key(&g_sec1).is_ok());
+
+        // Off-curve point (flip last bit of y)
+        let mut bad_sec1 = g_sec1.clone();
+        bad_sec1[64] ^= 1;
+        assert!(validate_sec1_public_key(&bad_sec1).is_err());
+
+        // RFC 6979 / NIST P-256 test vector:
+        // priv = 1 -> pub = G; k = 1 -> r = G.x, s = (e + r) mod n (verified directly by field math)
+        // Also test non-canonical 0x81 length DER rejection (FORTSCAN-018):
+        let non_canonical = vec![0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+        assert!(parse_der_sig(&non_canonical).is_err());
+        assert!(verify_es256_der(&g_sec1, b"test", &non_canonical).is_err());
+
+        // Valid canonical short-form DER parses cleanly
+        let canonical = vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+        assert!(parse_der_sig(&canonical).is_ok());
+    }
+
+    #[test]
+    fn verifies_real_nist_cavp_rfc6979_p256_sha256_signature_and_rejects_tampering() {
+        // RFC 6979 Appendix A.2.5 NIST P-256 public key for private scalar
+        // d = 0xc9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721
+        let pub_sec1 = hex::decode(
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        )
+        .unwrap();
+        let msg = b"sample";
+
+        // 1. Canonical RFC 6979 A.2.5 deterministic signature on "sample" (r, s encoded as ASN.1 DER):
+        // r = efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716 (high bit set -> 0x00 prefix)
+        // s = f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8 (high bit set -> 0x00 prefix)
+        let rfc6979_der = hex::decode(
+            "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        )
+        .unwrap();
+        assert!(
+            verify_es256_der(&pub_sec1, msg, &rfc6979_der).is_ok(),
+            "RFC 6979 Appendix A.2.5 valid P-256 SHA-256 vector must verify"
+        );
+
+        // 2. OpenSSL-generated randomized P-256 SHA-256 DER signature on "sample"
+        let openssl_der = hex::decode(
+            "30450221009d081318e5ce7eadafec96545a667cccde4663e89a8187021b9075778f06c551022018da5e4a269963d786ca0bd805dbbdca51590ffd5d59fa1dc617154c5e3199d6",
+        )
+        .unwrap();
+        assert!(
+            verify_es256_der(&pub_sec1, msg, &openssl_der).is_ok(),
+            "OpenSSL valid P-256 SHA-256 vector must verify"
+        );
+
+        // 3. Tampered message MUST fail
+        assert!(verify_es256_der(&pub_sec1, b"samplf", &rfc6979_der).is_err());
+
+        // 4. 1-bit tampered r MUST fail
+        let mut bad_r = rfc6979_der.clone();
+        bad_r[10] ^= 0x01;
+        assert!(verify_es256_der(&pub_sec1, msg, &bad_r).is_err());
+
+        // 5. 1-bit tampered s MUST fail
+        let mut bad_s = rfc6979_der.clone();
+        let last_idx = bad_s.len() - 1;
+        bad_s[last_idx] ^= 0x01;
+        assert!(verify_es256_der(&pub_sec1, msg, &bad_s).is_err());
+
+        // 6. Wrong valid on-curve public key (generator G) MUST fail
+        let mut g_sec1 = vec![0x04u8];
+        g_sec1.extend_from_slice(&hex::decode("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").unwrap());
+        g_sec1.extend_from_slice(&hex::decode("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").unwrap());
+        assert!(verify_es256_der(&g_sec1, msg, &rfc6979_der).is_err());
     }
 }

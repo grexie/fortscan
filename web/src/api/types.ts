@@ -291,6 +291,7 @@ export interface ContractRecord {
   symbol?: string;
   decimals?: number;
   verified: boolean;
+  verification_level?: "reproducible_source_match" | "bytecode_artifact_match" | "reference_source_unrebuilt";
   description?: string;
   code_size?: number;
 }
@@ -374,8 +375,13 @@ export interface VerifiedLayoutField {
 export interface VerifiedSourceBundle {
   address: string;
   verified: boolean;
+  verification_level?: "reproducible_source_match" | "bytecode_artifact_match" | "reference_source_unrebuilt";
+  onchain_matched?: boolean;
+  stale_verification?: boolean;
+  code_hash?: string;
   code_sha256: string;
   forc_version: string;
+  forc_binary_sha256?: string;
   storage_target: "slots" | "legacy";
   init_args_hex?: string;
   verified_at: string;

@@ -3,15 +3,34 @@
  *
  * Consumes Fortitude Archive RPC (`newBlocks` WebSocket + historical backfill)
  * and writes compact (<1 KB) secondary records into Fortscan's 10 clean AWS DynamoDB
- * tables (`fortscan_<chainId>_*`) using `BatchWriteCommand`.
+ * tables (`fortscan_<chainId>_*`).
  *
- * Cost Guardrail Invariant:
- * - Full blocks, txs, encrypted notes, and STARK proofs are NEVER duplicated in DynamoDB.
- * - Empty BFT blocks (0 txs) emit ZERO DynamoDB writes!
+ * Integrity & Cost Guardrail Invariants (FORTSCAN-016, FORTSCAN-018, Astra FORTSCAN-004, EXPLORER-003):
+ * 1. `batchPut` deduplicates items by primary key and FAILS CLOSED (throws) if `UnprocessedItems`
+ *    remain after retries — never silently dropping rows.
+ * 2. Contract/directory writes use conditional `UpdateCommand` with `if_not_exists(verified, :false)`
+ *    so indexing NEVER overwrites `verified: true` or clobbers verified metadata.
+ * 3. `name` (<= 64 chars) and `symbol` (<= 16 chars) are bounded before DynamoDB persistence.
+ * 4. Failed transactions never pollute `commitments` or `nullifiers`.
+ * 5. Serialized contiguous cursor (`indexer_cursor` stores `{ height, block_hash, genesis_hash }`):
+ *    - Live WS frames never leapfrog gaps (`height > cursor + 1` triggers contiguous `catchUp`).
+ *    - Chain resets (`genesis_hash` mismatch, `tip < cursor`, or `block_hash` mismatch at cursor)
+ *      reset the cursor cleanly to 0.
+ *    - Empty blocks advance the watermark in batches (every 50 blocks or at tip) so 30s backfill
+ *      never loops re-fetching empty blocks while keeping empty-block writes near-zero.
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { BatchWriteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  BatchWriteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  ScanCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { sha3_256 } from "@noble/hashes/sha3";
 import WebSocket from "ws";
 
@@ -24,11 +43,14 @@ const AWS_REGION = process.env.AWS_REGION || "eu-west-1";
 const TABLE_PREFIX = process.env.DYNAMODB_TABLE_PREFIX || "fortscan";
 const RPC_API_KEY = process.env.FORT_RPC_API_KEY || "";
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: AWS_REGION }), {
+const MAX_NAME_LEN = 64;
+const MAX_SYMBOL_LEN = 16;
+const EMPTY_BLOCK_FLUSH_INTERVAL = 50;
+
+const defaultDdb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: AWS_REGION }), {
   marshallOptions: { removeUndefinedValues: true },
 });
 
-const tbl = (suffix: string) => `${TABLE_PREFIX}_${CHAIN_ID}_${suffix}`;
 const MAX_H = 999_999_999_999n;
 const te = new TextEncoder();
 
@@ -46,6 +68,13 @@ export function deployRankKey(height: number, address: string): string {
 
 export function balanceRankHex(balanceStr: string): string {
   return BigInt(balanceStr || "0").toString(16).padStart(64, "0");
+}
+
+export function sanitizeMetadataString(raw: string | undefined, maxLen: number): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, maxLen);
 }
 
 function normHex(v: unknown): string {
@@ -78,50 +107,93 @@ const FRC_PROBES: Array<{ id: string; hex: string }> = [
 ];
 
 const PUBLIC_HOLDER_STANDARDS = new Set(["FRC20", "FRC721", "FRC1155", "FRC4626"]);
+const NFT_STANDARDS = new Set(["FRC721", "FRC1155"]);
 
-async function rpcFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {
-    accept: "application/json",
-    ...(init?.body ? { "content-type": "application/json" } : {}),
-    ...(RPC_API_KEY ? { "x-api-key": RPC_API_KEY } : {}),
-  };
-  const res = await fetch(`${RPC_HTTP}${path}`, { ...init, headers });
-  if (!res.ok) throw new Error(`RPC ${path} HTTP ${res.status}`);
-  return (await res.json()) as T;
+const SEL_TRANSFER = `0x${selectorHex("transfer(tag32,uint256)")}`;
+const SEL_TRANSFER_FROM = `0x${selectorHex("transferFrom(tag32,tag32,uint256)")}`;
+const SEL_MINT_2 = `0x${selectorHex("mint(tag32,uint256)")}`;
+const SEL_MINT_NFT = `0x${selectorHex("mint(tag32,uint256,string)")}`;
+const SEL_SAFE_TRANSFER_1155 = `0x${selectorHex("safeTransferFrom(tag32,tag32,uint256,uint256,bytes)")}`;
+
+export interface IndexerCursor {
+  height: number;
+  block_hash: string;
+  genesis_hash: string;
 }
 
-export async function batchPut(tableName: string, items: Record<string, unknown>[]): Promise<void> {
-  if (items.length === 0) return;
-  // Deduplicate by primary key within batch to avoid DynamoDB ValidationException
-  for (let i = 0; i < items.length; i += 25) {
-    const chunk = items.slice(i, i + 25);
+export interface DdbLike {
+  send(command: any): Promise<any>;
+}
+
+export interface IndexerConfig {
+  chainId: number;
+  tablePrefix: string;
+  ddb: DdbLike;
+  rpcFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
+  retryBaseDelayMs?: number;
+}
+
+export function dedupeByKeys(
+  items: Record<string, unknown>[],
+  keyFields?: string[]
+): Record<string, unknown>[] {
+  if (!keyFields || keyFields.length === 0) return items;
+  const seen = new Map<string, Record<string, unknown>>();
+  for (const item of items) {
+    const k = keyFields.map((f) => String(item[f] ?? "")).join("\0");
+    seen.set(k, item);
+  }
+  return Array.from(seen.values());
+}
+
+/**
+ * Deduplicates by primary key and writes in 25-item DynamoDB batches.
+ * THROWS if any `UnprocessedItems` remain after exponential backoff retries (Astra FORTSCAN-004).
+ */
+export async function batchPutWithClient(
+  ddbClient: DdbLike,
+  tableName: string,
+  items: Record<string, unknown>[],
+  keyFields?: string[],
+  retryBaseDelayMs = 150
+): Promise<void> {
+  const deduped = dedupeByKeys(items, keyFields);
+  if (deduped.length === 0) return;
+  for (let i = 0; i < deduped.length; i += 25) {
+    const chunk = deduped.slice(i, i + 25);
     let unprocessed: Record<string, any[]> | undefined = {
       [tableName]: chunk.map((Item) => ({ PutRequest: { Item } })),
     };
     let attempt = 0;
     while (unprocessed && Object.keys(unprocessed).length > 0 && attempt < 6) {
-      const resp: { UnprocessedItems?: Record<string, any[]> } = await ddb.send(
+      const resp: { UnprocessedItems?: Record<string, any[]> } = await ddbClient.send(
         new BatchWriteCommand({ RequestItems: unprocessed })
       );
-      unprocessed = resp.UnprocessedItems;
+      unprocessed = resp?.UnprocessedItems;
       if (unprocessed && Object.keys(unprocessed).length > 0) {
         attempt++;
-        await new Promise((r) => setTimeout(r, 150 * (1 << attempt)));
+        if (attempt < 6 && retryBaseDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryBaseDelayMs * (1 << attempt)));
+        }
       }
+    }
+    const remaining = unprocessed
+      ? Object.values(unprocessed).reduce((acc, arr) => acc + (arr?.length ?? 0), 0)
+      : 0;
+    if (remaining > 0) {
+      throw new Error(
+        `DynamoDB BatchWrite failed: ${remaining} unprocessed item(s) remained for ${tableName} after retries`
+      );
     }
   }
 }
 
-async function callContractRead(address: string, dataHex: string): Promise<Buffer | null> {
-  try {
-    const res = await rpcFetch<{ output_hex: string }>("/call", {
-      method: "POST",
-      body: JSON.stringify({ to: address, data_hex: dataHex }),
-    });
-    return Buffer.from((res.output_hex || "").replace(/^0x/i, ""), "hex");
-  } catch {
-    return null;
-  }
+export async function batchPut(
+  tableName: string,
+  items: Record<string, unknown>[],
+  keyFields?: string[]
+): Promise<void> {
+  return batchPutWithClient(defaultDdb, tableName, items, keyFields);
 }
 
 function decodeFip4String(buf: Buffer | null): string | undefined {
@@ -140,187 +212,446 @@ function decodeU256Le(buf: Buffer | null): bigint | undefined {
   return v;
 }
 
-async function detectAndIndexContract(
-  address: string,
-  deployHeight: number,
-  deployTx: string
-): Promise<string[]> {
-  const addrLower = address.toLowerCase();
-  const code = await rpcFetch<any>(`/code/${encodeURIComponent(addrLower)}`).catch(() => null);
-  const interfaces: string[] = [];
+function u256LeHexToBigInt(hex64: string): bigint {
+  const buf = Buffer.from(hex64, "hex");
+  return decodeU256Le(buf) ?? 0n;
+}
 
-  for (const probe of FRC_PROBES) {
-    const out = await callContractRead(addrLower, `80ada41b${probe.hex}`);
-    if (out && out.length > 0 && out[0] === 1) {
-      interfaces.push(probe.id);
+export function createIndexer(cfg: IndexerConfig) {
+  const tbl = (suffix: string) => `${cfg.tablePrefix}_${cfg.chainId}_${suffix}`;
+  const retryDelay = cfg.retryBaseDelayMs ?? 150;
+  const contractInterfacesCache = new Map<string, string[]>();
+  let cursorState: IndexerCursor | null = null;
+  let emptyBlocksSincePersist = 0;
+  let serializedQueue: Promise<void> = Promise.resolve();
+  let catchUpInFlight: Promise<number> | null = null;
+
+  async function callContractRead(address: string, dataHex: string): Promise<Buffer | null> {
+    try {
+      const res = await cfg.rpcFetch<{ output_hex: string }>("/call", {
+        method: "POST",
+        body: JSON.stringify({ to: address, data_hex: dataHex }),
+      });
+      return Buffer.from((res.output_hex || "").replace(/^0x/i, ""), "hex");
+    } catch {
+      return null;
     }
   }
 
-  const name = decodeFip4String(await callContractRead(addrLower, selectorHex("name()")));
-  const symbol = decodeFip4String(await callContractRead(addrLower, selectorHex("symbol()")));
-  const decBuf = await callContractRead(addrLower, selectorHex("decimals()"));
-  const decimals = decBuf && decBuf.length >= 1 ? decBuf[0] : undefined;
+  async function detectAndIndexContract(
+    address: string,
+    deployHeight: number,
+    deployTx: string
+  ): Promise<string[]> {
+    const addrLower = address.toLowerCase();
+    const code = await cfg.rpcFetch<any>(`/code/${encodeURIComponent(addrLower)}`).catch(() => null);
+    const interfaces: string[] = [];
 
-  const contractItem = {
-    address: addrLower,
-    deploy_height: deployHeight,
-    deploy_tx: deployTx,
-    code_hash: code?.code_hash ?? undefined,
-    code_size: code?.code_size ?? undefined,
-    interfaces,
-    name,
-    symbol,
-    decimals,
-    verified: false,
-  };
-
-  await ddb.send(new PutCommand({ TableName: tbl("contracts"), Item: contractItem }));
-
-  const categories = ["ALL", ...interfaces.filter((i) => i !== "FRC165")];
-  const dirItems = categories.map((category) => ({
-    category,
-    deploy_rank: deployRankKey(deployHeight, addrLower),
-    address: addrLower,
-    name,
-    symbol,
-    decimals,
-    interfaces,
-    verified: false,
-    deploy_height: deployHeight,
-  }));
-  await batchPut(tbl("directory"), dirItems);
-  return interfaces;
-}
-
-const contractInterfacesCache = new Map<string, string[]>();
-
-async function getContractInterfaces(addr: string): Promise<string[]> {
-  const lower = addr.toLowerCase();
-  const cached = contractInterfacesCache.get(lower);
-  if (cached) return cached;
-  const res = await ddb.send(new GetCommand({ TableName: tbl("contracts"), Key: { address: lower } }));
-  const ifaces = (res.Item?.interfaces as string[] | undefined) || [];
-  contractInterfacesCache.set(lower, ifaces);
-  return ifaces;
-}
-
-async function refreshPublicHolderBalance(
-  contractAddr: string,
-  holderTag32Hex: string,
-  height: number
-): Promise<Record<string, unknown> | null> {
-  const tagClean = holderTag32Hex.replace(/^0x/i, "").toLowerCase();
-  if (tagClean.length !== 64 || /^0+$/.test(tagClean)) return null;
-  const out = await callContractRead(contractAddr, `${selectorHex("balanceOf(tag32)")}${tagClean}`);
-  const bal = decodeU256Le(out);
-  if (bal === undefined) return null;
-  const balStr = bal.toString();
-  return {
-    contract_address: contractAddr.toLowerCase(),
-    holder_tag32: tagClean,
-    balance_u256: balStr,
-    balance_rank: balanceRankHex(balStr),
-    last_height: height,
-  };
-}
-
-export async function indexBlock(block: any): Promise<{ writes: number }> {
-  const height: number = block?.header?.height ?? 0;
-  const timestampMs: number = block?.header?.timestamp_ms ?? Date.now();
-  const txs: any[] = block?.txs || [];
-  const receipts: any[] = block?.receipts || [];
-
-  // CRITICAL COST GUARDRAIL: 0 DynamoDB writes on empty BFT blocks!
-  if (txs.length === 0) {
-    return { writes: 0 };
-  }
-
-  const commitments: Record<string, unknown>[] = [];
-  const nullifiers: Record<string, unknown>[] = [];
-  const contractTxs: Record<string, unknown>[] = [];
-  const tagActivities: Record<string, unknown>[] = [];
-  const holdersMap = new Map<string, Record<string, unknown>>();
-
-  for (let i = 0; i < txs.length; i++) {
-    const tx = txs[i];
-    const rcpt = receipts[i];
-    const txHash = normHex(rcpt?.tx_hash);
-    const success = Boolean(rcpt?.success);
-    const fuel = Number(rcpt?.fuel_consumed ?? 0);
-    const order = txOrderKey(height, i);
-
-    if (rcpt?.deployed_contract) {
-      const ifaces = await detectAndIndexContract(rcpt.deployed_contract, height, txHash);
-      contractInterfacesCache.set(String(rcpt.deployed_contract).toLowerCase(), ifaces);
+    for (const probe of FRC_PROBES) {
+      const out = await callContractRead(addrLower, `80ada41b${probe.hex}`);
+      if (out && out.length > 0 && out[0] === 1) {
+        interfaces.push(probe.id);
+      }
     }
 
-    if (tx?.kind?.Shielded) {
-      const s = tx.kind.Shielded;
-      const cms: unknown[] = s.output_commitments || [];
-      cms.forEach((cm, idx) => {
-        const cmHex = normHex(cm);
-        if (cmHex.length === 64) {
-          commitments.push({
-            commitment: cmHex,
-            block_height: height,
-            tx_hash: txHash,
-            output_index: idx,
+    const name = sanitizeMetadataString(
+      decodeFip4String(await callContractRead(addrLower, selectorHex("name()"))),
+      MAX_NAME_LEN
+    );
+    const symbol = sanitizeMetadataString(
+      decodeFip4String(await callContractRead(addrLower, selectorHex("symbol()"))),
+      MAX_SYMBOL_LEN
+    );
+    const decBuf = await callContractRead(addrLower, selectorHex("decimals()"));
+    const decimals = decBuf && decBuf.length >= 1 ? decBuf[0] : undefined;
+
+    // Preserve verified=true and verified metadata using UpdateCommand + if_not_exists (FORTSCAN-016)!
+    const setClauses = [
+      "deploy_height = if_not_exists(deploy_height, :dh)",
+      "deploy_tx = if_not_exists(deploy_tx, :dt)",
+      "interfaces = :ifaces",
+      "verified = if_not_exists(verified, :vfalse)",
+    ];
+    const exprNames: Record<string, string> = {};
+    const exprVals: Record<string, unknown> = {
+      ":dh": deployHeight,
+      ":dt": deployTx,
+      ":ifaces": interfaces,
+      ":vfalse": false,
+    };
+    if (code?.code_hash) {
+      setClauses.push("code_hash = :ch");
+      exprVals[":ch"] = code.code_hash;
+    }
+    if (code?.code_size !== undefined) {
+      setClauses.push("code_size = :cs");
+      exprVals[":cs"] = code.code_size;
+    }
+    if (name !== undefined) {
+      setClauses.push("#n = if_not_exists(#n, :n)");
+      exprNames["#n"] = "name";
+      exprVals[":n"] = name;
+    }
+    if (symbol !== undefined) {
+      setClauses.push("symbol = if_not_exists(symbol, :sym)");
+      exprVals[":sym"] = symbol;
+    }
+    if (decimals !== undefined) {
+      setClauses.push("decimals = if_not_exists(decimals, :dec)");
+      exprVals[":dec"] = decimals;
+    }
+
+    await cfg.ddb.send(
+      new UpdateCommand({
+        TableName: tbl("contracts"),
+        Key: { address: addrLower },
+        UpdateExpression: `SET ${setClauses.join(", ")}`,
+        ...(Object.keys(exprNames).length > 0 ? { ExpressionAttributeNames: exprNames } : {}),
+        ExpressionAttributeValues: exprVals,
+      })
+    );
+
+    const categories = ["ALL", ...interfaces.filter((i) => i !== "FRC165")];
+    const deployRank = deployRankKey(deployHeight, addrLower);
+    for (const category of categories) {
+      const dirSet = [
+        "address = :addr",
+        "interfaces = :ifaces",
+        "deploy_height = if_not_exists(deploy_height, :dh)",
+        "verified = if_not_exists(verified, :vfalse)",
+      ];
+      const dirNames: Record<string, string> = {};
+      const dirVals: Record<string, unknown> = {
+        ":addr": addrLower,
+        ":ifaces": interfaces,
+        ":dh": deployHeight,
+        ":vfalse": false,
+      };
+      if (name !== undefined) {
+        dirSet.push("#n = if_not_exists(#n, :n)");
+        dirNames["#n"] = "name";
+        dirVals[":n"] = name;
+      }
+      if (symbol !== undefined) {
+        dirSet.push("symbol = if_not_exists(symbol, :sym)");
+        dirVals[":sym"] = symbol;
+      }
+      if (decimals !== undefined) {
+        dirSet.push("decimals = if_not_exists(decimals, :dec)");
+        dirVals[":dec"] = decimals;
+      }
+      await cfg.ddb.send(
+        new UpdateCommand({
+          TableName: tbl("directory"),
+          Key: { category, deploy_rank: deployRank },
+          UpdateExpression: `SET ${dirSet.join(", ")}`,
+          ...(Object.keys(dirNames).length > 0 ? { ExpressionAttributeNames: dirNames } : {}),
+          ExpressionAttributeValues: dirVals,
+        })
+      );
+    }
+
+    return interfaces;
+  }
+
+  async function getContractInterfaces(addr: string): Promise<string[]> {
+    const lower = addr.toLowerCase();
+    const cached = contractInterfacesCache.get(lower);
+    if (cached) return cached;
+    const res = await cfg.ddb.send(
+      new GetCommand({ TableName: tbl("contracts"), Key: { address: lower } })
+    );
+    const ifaces = (res?.Item?.interfaces as string[] | undefined) || [];
+    contractInterfacesCache.set(lower, ifaces);
+    return ifaces;
+  }
+
+  async function refreshPublicHolderBalance(
+    contractAddr: string,
+    holderTag32Hex: string,
+    height: number
+  ): Promise<Record<string, unknown> | null> {
+    const tagClean = holderTag32Hex.replace(/^0x/i, "").toLowerCase();
+    if (tagClean.length !== 64 || /^0+$/.test(tagClean)) return null;
+    const out = await callContractRead(contractAddr, `${selectorHex("balanceOf(tag32)")}${tagClean}`);
+    const bal = decodeU256Le(out);
+    if (bal === undefined) return null;
+    const balStr = bal.toString();
+    return {
+      contract_address: contractAddr.toLowerCase(),
+      holder_tag32: tagClean,
+      balance_u256: balStr,
+      balance_rank: balanceRankHex(balStr),
+      last_height: height,
+    };
+  }
+
+  async function persistCursor(cursor: IndexerCursor): Promise<void> {
+    await cfg.ddb.send(
+      new PutCommand({
+        TableName: tbl("meta"),
+        Item: {
+          key: "indexer_cursor",
+          height: cursor.height,
+          block_hash: cursor.block_hash,
+          genesis_hash: cursor.genesis_hash,
+          updated_at: new Date().toISOString(),
+        },
+      })
+    );
+    cursorState = { ...cursor };
+    emptyBlocksSincePersist = 0;
+  }
+
+  async function loadCursor(): Promise<IndexerCursor> {
+    if (cursorState) return cursorState;
+    const res = await cfg.ddb.send(
+      new GetCommand({ TableName: tbl("meta"), Key: { key: "indexer_cursor" } })
+    );
+    cursorState = {
+      height: Number(res?.Item?.height ?? 0),
+      block_hash: String(res?.Item?.block_hash ?? ""),
+      genesis_hash: String(res?.Item?.genesis_hash ?? ""),
+    };
+    return cursorState;
+  }
+
+  /**
+   * Purges stale rows across chain-scoped secondary tables upon a `genesis_hash` reset so old
+   * commitments, nullifiers, txs, contracts, and directory records from a wiped testnet never
+   * bleed into the new genesis chain (`EXPLORER-003`).
+   */
+  async function purgeStaleTablesOnReset(): Promise<void> {
+    const tablesToPurge: Array<{ suffix: string; keys: string[] }> = [
+      { suffix: "commitments", keys: ["commitment"] },
+      { suffix: "nullifiers", keys: ["nullifier"] },
+      { suffix: "contract_txs", keys: ["contract_address", "tx_order"] },
+      { suffix: "tag_activity", keys: ["caller_tag", "tx_order"] },
+      { suffix: "token_holders", keys: ["contract_address", "holder_tag32"] },
+      { suffix: "nft_items", keys: ["contract_address", "token_id_hex"] },
+      { suffix: "contracts", keys: ["address"] },
+      { suffix: "directory", keys: ["category", "deploy_rank"] },
+    ];
+
+    for (const { suffix, keys } of tablesToPurge) {
+      const tableName = tbl(suffix);
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+      do {
+        const scanResp = await cfg.ddb.send(
+          new ScanCommand({
+            TableName: tableName,
+            ExclusiveStartKey: exclusiveStartKey,
+            Limit: 100,
+          })
+        );
+        const items: Record<string, unknown>[] = scanResp?.Items || [];
+        for (let i = 0; i < items.length; i += 25) {
+          const chunk = items.slice(i, i + 25);
+          let unprocessed: Record<string, any[]> | undefined = {
+            [tableName]: chunk.map((it) => {
+              const Key: Record<string, unknown> = {};
+              for (const k of keys) Key[k] = it[k];
+              return { DeleteRequest: { Key } };
+            }),
+          };
+          let attempt = 0;
+          while (unprocessed && Object.keys(unprocessed).length > 0 && attempt < 6) {
+            const resp: { UnprocessedItems?: Record<string, any[]> } = await cfg.ddb.send(
+              new BatchWriteCommand({ RequestItems: unprocessed })
+            );
+            unprocessed = resp?.UnprocessedItems;
+            if (unprocessed && Object.keys(unprocessed).length > 0) {
+              attempt++;
+              if (attempt < 6 && retryDelay > 0) {
+                await new Promise((r) => setTimeout(r, retryDelay * (1 << attempt)));
+              }
+            }
+          }
+          const remaining = unprocessed
+            ? Object.values(unprocessed).reduce((acc, arr) => acc + (arr?.length ?? 0), 0)
+            : 0;
+          if (remaining > 0) {
+            throw new Error(
+              `DynamoDB chain-reset purge failed: ${remaining} unprocessed delete(s) on ${tableName}`
+            );
+          }
+        }
+        exclusiveStartKey = scanResp?.LastEvaluatedKey;
+      } while (exclusiveStartKey);
+    }
+  }
+
+  /**
+   * Detects chain resets by comparing stored `genesis_hash` and stored `block_hash` at `cursor.height`
+   * against live RPC `/status` and `/block-header/{cursor.height}` (EXPLORER-003).
+   */
+  async function ensureChainContinuity(): Promise<{ cursor: IndexerCursor; tip: number; genesisHash: string }> {
+    const status = await cfg.rpcFetch<any>("/status");
+    const tip = Number(status.finalized_height ?? status.height ?? 0);
+    const liveGenesis = normHex(status.genesis_hash || "");
+    let cur = await loadCursor();
+
+    let resetNeeded = false;
+    let genesisChanged = false;
+    if (cur.height > tip) {
+      resetNeeded = true;
+    } else if (cur.genesis_hash && liveGenesis && cur.genesis_hash !== liveGenesis) {
+      resetNeeded = true;
+      genesisChanged = true;
+    } else if (cur.height > 0 && cur.block_hash) {
+      try {
+        const hdr = await cfg.rpcFetch<any>(`/block-header/${cur.height}`);
+        const liveHash = normHex(hdr?.block_hash || hdr?.hash || "");
+        if (liveHash && liveHash !== cur.block_hash) {
+          resetNeeded = true;
+        }
+      } catch {
+        // Ignore transient header lookup error unless genesis changed
+      }
+    }
+
+    if (resetNeeded) {
+      console.warn(
+        `[index-worker] Chain reset detected on chain ${cfg.chainId} (cursor=#${cur.height}, tip=#${tip}, genesisChanged=${genesisChanged}). Purging stale rows and resetting cursor.`
+      );
+      contractInterfacesCache.clear();
+      await purgeStaleTablesOnReset();
+      cur = { height: 0, block_hash: "", genesis_hash: liveGenesis };
+      await persistCursor(cur);
+      // Also clear on_demand_cursor so the Solid app restarts cleanly on the new genesis
+      await cfg.ddb.send(
+        new PutCommand({
+          TableName: tbl("meta"),
+          Item: {
+            key: "on_demand_cursor",
+            height: 0,
+            block_hash: "",
+            genesis_hash: liveGenesis,
+            updated_at: new Date().toISOString(),
+          },
+        })
+      );
+    } else if (!cur.genesis_hash && liveGenesis) {
+      cur = { ...cur, genesis_hash: liveGenesis };
+      cursorState = cur;
+    }
+
+    return { cursor: cur, tip, genesisHash: liveGenesis };
+  }
+
+  /**
+   * Indexes a single block's secondary tables (DOES NOT advance cursor on its own —
+   * caller advances the contiguous cursor ONLY after every write succeeds!).
+   */
+  async function indexBlockRows(block: any): Promise<{ writes: number }> {
+    const height: number = block?.header?.height ?? 0;
+    const timestampMs: number = block?.header?.timestamp_ms ?? Date.now();
+    const txs: any[] = block?.txs || [];
+    const receipts: any[] = block?.receipts || [];
+
+    if (txs.length === 0) {
+      return { writes: 0 };
+    }
+
+    const commitments: Record<string, unknown>[] = [];
+    const nullifiers: Record<string, unknown>[] = [];
+    const contractTxs: Record<string, unknown>[] = [];
+    const tagActivities: Record<string, unknown>[] = [];
+    const holdersMap = new Map<string, Record<string, unknown>>();
+    const nftItemsMap = new Map<string, Record<string, unknown>>();
+
+    for (let i = 0; i < txs.length; i++) {
+      const tx = txs[i];
+      const rcpt = receipts[i];
+      const txHash = normHex(rcpt?.tx_hash);
+      const success = Boolean(rcpt?.success);
+      const fuel = Number(rcpt?.fuel_consumed ?? 0);
+      const order = txOrderKey(height, i);
+
+      if (success && rcpt?.deployed_contract) {
+        const ifaces = await detectAndIndexContract(rcpt.deployed_contract, height, txHash);
+        contractInterfacesCache.set(String(rcpt.deployed_contract).toLowerCase(), ifaces);
+      }
+
+      if (tx?.kind?.Shielded) {
+        const s = tx.kind.Shielded;
+        // Only index output commitments & spent nullifiers for SUCCEEDED transactions (EXPLORER-003)
+        if (success) {
+          const cms: unknown[] = s.output_commitments || [];
+          cms.forEach((cm, idx) => {
+            const cmHex = normHex(cm);
+            if (cmHex.length === 64) {
+              commitments.push({
+                commitment: cmHex,
+                block_height: height,
+                tx_hash: txHash,
+                output_index: idx,
+              });
+            }
+          });
+
+          const nfs: unknown[] = s.nullifiers || [];
+          nfs.forEach((nf, idx) => {
+            const nfHex = normHex(nf);
+            if (nfHex.length === 64) {
+              nullifiers.push({
+                nullifier: nfHex,
+                block_height: height,
+                tx_hash: txHash,
+                nf_index: idx,
+              });
+            }
           });
         }
-      });
 
-      const nfs: unknown[] = s.nullifiers || [];
-      nfs.forEach((nf, idx) => {
-        const nfHex = normHex(nf);
-        if (nfHex.length === 64) {
-          nullifiers.push({
-            nullifier: nfHex,
-            block_height: height,
-            tx_hash: txHash,
-            nf_index: idx,
-          });
-        }
-      });
+        const payloadHex = normHex(s.payload);
+        const sel = payloadHex.length >= 8 ? `0x${payloadHex.slice(0, 8)}` : undefined;
+        const target = (s.target_contract || rcpt?.deployed_contract || "").toLowerCase();
+        const callerTag = normHex(s.caller_tag);
 
-      const payloadHex = normHex(s.payload);
-      const sel = payloadHex.length >= 8 ? `0x${payloadHex.slice(0, 8)}` : undefined;
-      const target = (s.target_contract || rcpt?.deployed_contract || "").toLowerCase();
-      const callerTag = normHex(s.caller_tag);
-
-      if (target) {
-        contractTxs.push({
-          contract_address: target,
-          tx_order: order,
-          tx_hash: txHash,
-          block_height: height,
-          selector: sel,
-          caller_tag: callerTag && !/^0+$/.test(callerTag) ? callerTag : undefined,
-          success,
-          fuel,
-          timestamp_ms: timestampMs,
-          kind: rcpt?.deployed_contract ? "deploy" : "call",
-        });
-
-        if (callerTag && !/^0+$/.test(callerTag)) {
-          tagActivities.push({
-            caller_tag: callerTag,
+        if (target) {
+          contractTxs.push({
+            contract_address: target,
             tx_order: order,
             tx_hash: txHash,
-            contract_address: target,
+            block_height: height,
             selector: sel,
+            caller_tag: callerTag && !/^0+$/.test(callerTag) ? callerTag : undefined,
             success,
+            fuel,
             timestamp_ms: timestampMs,
-            event_kind: rcpt?.deployed_contract ? "deploy" : "call",
+            kind: rcpt?.deployed_contract ? "deploy" : "call",
           });
 
-          // Public-holder FRC balance refresh on successful contract calls
+          if (callerTag && !/^0+$/.test(callerTag)) {
+            tagActivities.push({
+              caller_tag: callerTag,
+              tx_order: order,
+              tx_hash: txHash,
+              contract_address: target,
+              selector: sel,
+              success,
+              timestamp_ms: timestampMs,
+              event_kind: rcpt?.deployed_contract ? "deploy" : "call",
+            });
+          }
+
           if (success) {
             const ifaces = await getContractInterfaces(target);
             if (ifaces.some((std) => PUBLIC_HOLDER_STANDARDS.has(std))) {
-              const candidateTags = new Set<string>([callerTag]);
-              // Extract tag32 recipient on FRC-20 transfer(tag32,uint256) (selector 0x3b1f033a)
-              if (sel === "0x3b1f033a" && payloadHex.length >= 8 + 64) {
+              const candidateTags = new Set<string>();
+              if (callerTag && !/^0+$/.test(callerTag)) candidateTags.add(callerTag);
+              // Extract tag32 participants from transfer / transferFrom / mint / safeTransferFrom
+              if (sel === SEL_TRANSFER && payloadHex.length >= 8 + 64) {
                 candidateTags.add(payloadHex.slice(8, 72));
+              } else if (sel === SEL_TRANSFER_FROM && payloadHex.length >= 8 + 128) {
+                candidateTags.add(payloadHex.slice(8, 72));
+                candidateTags.add(payloadHex.slice(72, 136));
+              } else if ((sel === SEL_MINT_2 || sel === SEL_MINT_NFT) && payloadHex.length >= 8 + 64) {
+                candidateTags.add(payloadHex.slice(8, 72));
+              } else if (sel === SEL_SAFE_TRANSFER_1155 && payloadHex.length >= 8 + 128) {
+                candidateTags.add(payloadHex.slice(8, 72));
+                candidateTags.add(payloadHex.slice(72, 136));
               }
               for (const tag of candidateTags) {
                 const holderRow = await refreshPublicHolderBalance(target, tag, height);
@@ -329,72 +660,229 @@ export async function indexBlock(block: any): Promise<{ writes: number }> {
                 }
               }
             }
+
+            // Populate nft_items for FRC-721 / FRC-1155 transfers & mints (EXPLORER-003)
+            if (ifaces.some((std) => NFT_STANDARDS.has(std))) {
+              let tokenIdHex: string | null = null;
+              let ownerTag: string | null = null;
+              let supply = "1";
+              if (sel === SEL_TRANSFER_FROM && payloadHex.length >= 8 + 192) {
+                ownerTag = payloadHex.slice(72, 136);
+                tokenIdHex = payloadHex.slice(136, 200);
+              } else if ((sel === SEL_MINT_2 || sel === SEL_MINT_NFT) && payloadHex.length >= 8 + 128) {
+                ownerTag = payloadHex.slice(8, 72);
+                tokenIdHex = payloadHex.slice(72, 136);
+              } else if (sel === SEL_SAFE_TRANSFER_1155 && payloadHex.length >= 8 + 256) {
+                ownerTag = payloadHex.slice(72, 136);
+                tokenIdHex = payloadHex.slice(136, 200);
+                supply = u256LeHexToBigInt(payloadHex.slice(200, 264)).toString();
+              }
+              if (tokenIdHex && ownerTag && !/^0+$/.test(ownerTag)) {
+                nftItemsMap.set(`${target}:${tokenIdHex}`, {
+                  contract_address: target,
+                  token_id_hex: tokenIdHex,
+                  owner_tag32: ownerTag,
+                  supply,
+                  last_height: height,
+                });
+              }
+            }
           }
         }
       }
     }
+
+    // All secondary table writes MUST succeed before caller advances the contiguous cursor!
+    await Promise.all([
+      batchPutWithClient(cfg.ddb, tbl("commitments"), commitments, ["commitment"], retryDelay),
+      batchPutWithClient(cfg.ddb, tbl("nullifiers"), nullifiers, ["nullifier"], retryDelay),
+      batchPutWithClient(
+        cfg.ddb,
+        tbl("contract_txs"),
+        contractTxs,
+        ["contract_address", "tx_order"],
+        retryDelay
+      ),
+      batchPutWithClient(
+        cfg.ddb,
+        tbl("tag_activity"),
+        tagActivities,
+        ["caller_tag", "tx_order"],
+        retryDelay
+      ),
+      batchPutWithClient(
+        cfg.ddb,
+        tbl("token_holders"),
+        Array.from(holdersMap.values()),
+        ["contract_address", "holder_tag32"],
+        retryDelay
+      ),
+      batchPutWithClient(
+        cfg.ddb,
+        tbl("nft_items"),
+        Array.from(nftItemsMap.values()),
+        ["contract_address", "token_id_hex"],
+        retryDelay
+      ),
+    ]);
+
+    return {
+      writes:
+        commitments.length +
+        nullifiers.length +
+        contractTxs.length +
+        tagActivities.length +
+        holdersMap.size +
+        nftItemsMap.size,
+    };
   }
 
-  await Promise.all([
-    batchPut(tbl("commitments"), commitments),
-    batchPut(tbl("nullifiers"), nullifiers),
-    batchPut(tbl("contract_txs"), contractTxs),
-    batchPut(tbl("tag_activity"), tagActivities),
-    batchPut(tbl("token_holders"), Array.from(holdersMap.values())),
-  ]);
+  /**
+   * Processes one block strictly in contiguous order. Rejects out-of-order leaps AND parent-hash
+   * mismatches so `indexer_cursor` NEVER skips a missed block or appends onto a forked chain
+   * (`Astra FORTSCAN-004`, `EXPLORER-003`).
+   */
+  async function processContiguousBlock(
+    block: any,
+    genesisHash: string,
+    forceFlushEmpty = false
+  ): Promise<{ indexed: boolean; gapDetected: boolean; parentMismatch: boolean; writes: number }> {
+    const height = Number(block?.header?.height ?? 0);
+    const cur = await loadCursor();
 
-  // Update crash-safe cursor watermark ONLY when non-empty block indexed
-  const blockHash = normHex(block.block_hash || "");
-  await ddb.send(
-    new PutCommand({
-      TableName: tbl("meta"),
-      Item: {
-        key: "indexer_cursor",
-        height,
-        block_hash: blockHash,
-        updated_at: new Date().toISOString(),
-      },
-    })
-  );
-
-  const totalWrites =
-    commitments.length +
-    nullifiers.length +
-    contractTxs.length +
-    tagActivities.length +
-    holdersMap.size +
-    1;
-  return { writes: totalWrites };
-}
-
-async function loadCursor(): Promise<number> {
-  const res = await ddb.send(
-    new GetCommand({ TableName: tbl("meta"), Key: { key: "indexer_cursor" } })
-  );
-  return Number(res.Item?.height ?? 0);
-}
-
-async function catchUp(): Promise<number> {
-  let cursor = await loadCursor();
-  const status = await rpcFetch<any>("/status");
-  const tip = Number(status.finalized_height ?? status.height ?? 0);
-  console.log(`[index-worker] Chain ${CHAIN_ID}: cursor=#${cursor}, tip=#${tip}`);
-
-  while (cursor < tip) {
-    const from = cursor + 1;
-    const to = Math.min(tip, from + 19);
-    const batch = await rpcFetch<{ blocks: any[] }>(`/blocks?from=${from}&to=${to}&witnesses=false`);
-    for (const blk of batch.blocks || []) {
-      const { writes } = await indexBlock(blk);
-      if (writes > 0) {
-        console.log(`[index-worker] Indexed block #${blk.header.height} (${writes} writes)`);
-      }
-      cursor = Math.max(cursor, Number(blk.header.height));
+    if (height <= cur.height) {
+      return { indexed: false, gapDetected: false, parentMismatch: false, writes: 0 };
     }
-    if ((batch.blocks || []).length === 0) break;
+    if (height > cur.height + 1) {
+      return { indexed: false, gapDetected: true, parentMismatch: false, writes: 0 };
+    }
+    const parentHash = normHex(block?.header?.parent_hash || "");
+    if (cur.height > 0 && cur.block_hash && parentHash && parentHash !== cur.block_hash) {
+      return { indexed: false, gapDetected: false, parentMismatch: true, writes: 0 };
+    }
+
+    const { writes } = await indexBlockRows(block);
+    const blockHash = normHex(block?.block_hash || "");
+    const nextCursor: IndexerCursor = {
+      height,
+      block_hash: blockHash,
+      genesis_hash: genesisHash || cur.genesis_hash,
+    };
+
+    if (writes > 0) {
+      await persistCursor(nextCursor);
+      return { indexed: true, gapDetected: false, parentMismatch: false, writes: writes + 1 };
+    }
+
+    // Empty block: advance in-memory cursor immediately and flush periodically to stop infinite 30s re-fetch!
+    cursorState = nextCursor;
+    emptyBlocksSincePersist++;
+    if (forceFlushEmpty || emptyBlocksSincePersist >= EMPTY_BLOCK_FLUSH_INTERVAL) {
+      await persistCursor(nextCursor);
+      return { indexed: true, gapDetected: false, parentMismatch: false, writes: 1 };
+    }
+    return { indexed: true, gapDetected: false, parentMismatch: false, writes: 0 };
   }
-  return cursor;
+
+  function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const p = serializedQueue.then(fn, fn);
+    serializedQueue = p.then(
+      () => undefined,
+      () => undefined
+    );
+    return p;
+  }
+
+  async function catchUp(): Promise<number> {
+    if (catchUpInFlight) return catchUpInFlight;
+    catchUpInFlight = enqueue(async () => {
+      const { cursor, tip, genesisHash } = await ensureChainContinuity();
+      let curH = cursor.height;
+      console.log(`[index-worker] Chain ${cfg.chainId}: cursor=#${curH}, tip=#${tip}`);
+
+      while (curH < tip) {
+        const from = curH + 1;
+        const to = Math.min(tip, from + 19);
+        const batch = await cfg.rpcFetch<{ blocks: any[] }>(
+          `/blocks?from=${from}&to=${to}&witnesses=false`
+        );
+        const blocks = (batch.blocks || []).sort(
+          (a, b) => Number(a?.header?.height ?? 0) - Number(b?.header?.height ?? 0)
+        );
+        if (blocks.length === 0) break;
+
+        for (const blk of blocks) {
+          const blkH = Number(blk?.header?.height ?? 0);
+          const isAtTip = blkH >= tip;
+          const res = await processContiguousBlock(blk, genesisHash, isAtTip);
+          if (res.gapDetected) {
+            throw new Error(
+              `RPC /blocks gap detected: expected height ${curH + 1}, received ${blkH}`
+            );
+          }
+          if (res.parentMismatch) {
+            throw new Error(
+              `RPC /blocks parent_hash mismatch at height ${blkH}; chain continuity check required`
+            );
+          }
+          if (res.indexed) {
+            curH = blkH;
+            if (res.writes > 1) {
+              console.log(`[index-worker] Indexed block #${blkH} (${res.writes} writes)`);
+            }
+          }
+        }
+      }
+      return curH;
+    }).finally(() => {
+      catchUpInFlight = null;
+    });
+    return catchUpInFlight;
+  }
+
+  async function handleLiveBlock(
+    block: any
+  ): Promise<{ indexed: boolean; gapDetected: boolean; parentMismatch: boolean; writes: number }> {
+    const res = await enqueue(async () => {
+      const cur = await loadCursor();
+      return processContiguousBlock(block, cur.genesis_hash, false);
+    });
+    if (res.gapDetected || res.parentMismatch) {
+      await catchUp();
+    }
+    return res;
+  }
+
+  return {
+    indexBlock: indexBlockRows,
+    detectAndIndexContract,
+    loadCursor,
+    ensureChainContinuity,
+    processContiguousBlock,
+    catchUp,
+    handleLiveBlock,
+  };
 }
+
+async function defaultRpcFetch<T>(rpcPath: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    ...(init?.body ? { "content-type": "application/json" } : {}),
+    ...(RPC_API_KEY ? { "x-api-key": RPC_API_KEY } : {}),
+  };
+  const res = await fetch(`${RPC_HTTP}${rpcPath}`, { ...init, headers });
+  if (!res.ok) throw new Error(`RPC ${rpcPath} HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+const defaultIndexer = createIndexer({
+  chainId: CHAIN_ID,
+  tablePrefix: TABLE_PREFIX,
+  ddb: defaultDdb,
+  rpcFetch: defaultRpcFetch,
+});
+
+export const indexBlock = defaultIndexer.indexBlock;
 
 function startWsLoop() {
   let ws: WebSocket | null = null;
@@ -411,10 +899,10 @@ function startWsLoop() {
       try {
         const msg = JSON.parse(raw.toString());
         if (msg?.method === "fort_subscription" && msg.params?.result?.header) {
-          const { writes } = await indexBlock(msg.params.result);
-          if (writes > 0) {
+          const res = await defaultIndexer.handleLiveBlock(msg.params.result);
+          if (res.indexed && res.writes > 1) {
             console.log(
-              `[index-worker] Live indexed block #${msg.params.result.header.height} (${writes} writes)`
+              `[index-worker] Live indexed block #${msg.params.result.header.height} (${res.writes} writes)`
             );
           }
         }
@@ -432,14 +920,20 @@ function startWsLoop() {
   };
   connect();
 
-  // Safety backfill poll every 30s in case WS dropped a frame
+  // Serialized safety backfill poll every 30s
   setInterval(() => {
-    catchUp().catch((err) => console.warn("[index-worker] backfill poll:", err.message));
+    defaultIndexer
+      .catchUp()
+      .catch((err) => console.warn("[index-worker] backfill poll:", err.message));
   }, 30_000);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  catchUp()
+const isMain =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  defaultIndexer
+    .catchUp()
     .catch((err) => console.warn("[index-worker] initial catchUp warning:", err.message))
     .finally(() => startWsLoop());
 }

@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 //! Fortscan (`fortscan.grexie.com`) — Solid Hosted WASI Preview 2 HTTP Server.
 //!
 //! Single portable multi-VFS `.solid` Base App providing:
@@ -27,26 +28,106 @@ mod tx_index;
 mod verify;
 mod vfs;
 
-use auth::{AuthContext, AuthResult, RateLimitStatus};
+use auth::AuthContext;
+#[cfg(target_arch = "wasm32")]
+use auth::{AuthResult, RateLimitStatus};
+#[cfg(target_arch = "wasm32")]
 use passkey::ApiKeyKind;
 use serde_json::{json, Value};
+#[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
 use wasi::clocks::wall_clock;
+#[cfg(target_arch = "wasm32")]
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
 };
+#[cfg(target_arch = "wasm32")]
 use wasi::io::streams::StreamError;
 
 const DEFAULT_RPC_4314: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
+#[cfg(target_arch = "wasm32")]
 const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(target_arch = "wasm32")]
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+#[cfg(target_arch = "wasm32")]
 thread_local! {
     static CURRENT_META: RefCell<Option<(AuthContext, RateLimitStatus)>> = const { RefCell::new(None) };
 }
 
+/// Strictly validates the request `Origin` against the allowlisted Honeypot wallet origin
+/// for deploy-intent & deploy-bundle CORS responses (never emits wildcard `*`) (`FORTSCAN-003`).
+pub fn allowed_honeypot_cors_origin(origin_hdr: Option<&str>) -> Option<String> {
+    let origin = origin_hdr?.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return None;
+    }
+    if origin == "https://honeypot.grexie.com" {
+        return Some(origin.to_string());
+    }
+    if let Ok(custom) = std::env::var("HONEYPOT_PUBLIC_URL") {
+        let clean = custom.trim().trim_end_matches('/');
+        if !clean.is_empty() && origin == clean {
+            return Some(origin.to_string());
+        }
+    }
+    None
+}
+
+/// Strict same-origin CSRF defense for cookie-authenticated mutations (`FORTSCAN-013`):
+/// 1. If `Sec-Fetch-Site` is present, requires exact `"same-origin"` (blocks `"same-site"`, `"cross-site"`).
+/// 2. Requires `Origin` header matching `public_origin` exactly.
+/// 3. When `require_json_ct` is true, requires `Content-Type: application/json` (blocks simple form/text/plain POSTs).
+pub fn verify_cookie_csrf_headers(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    content_type: Option<&str>,
+    public_origin: &str,
+    require_json_ct: bool,
+) -> Result<(), &'static str> {
+    if let Some(sfs) = sec_fetch_site.map(str::trim).filter(|s| !s.is_empty()) {
+        if !sfs.eq_ignore_ascii_case("same-origin") {
+            return Err("cross-site or same-site cookie mutation rejected (Sec-Fetch-Site must be same-origin)");
+        }
+    }
+    let Some(orig) = origin.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()) else {
+        return Err("missing Origin header on cookie-authenticated mutation");
+    };
+    if orig != public_origin.trim_end_matches('/') {
+        return Err("Origin header does not match Fortscan public origin");
+    }
+    if require_json_ct {
+        let ct = content_type.map(str::trim).unwrap_or("");
+        let media = ct.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Err("Content-Type must be application/json for cookie-authenticated mutations");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn verify_cookie_csrf(
+    request: &IncomingRequest,
+    public_origin: &str,
+    require_json_ct: bool,
+) -> Result<(), &'static str> {
+    let origin = auth::first_header(request, "origin");
+    let sfs = auth::first_header(request, "sec-fetch-site");
+    let ct = auth::first_header(request, "content-type");
+    verify_cookie_csrf_headers(
+        origin.as_deref(),
+        sfs.as_deref(),
+        ct.as_deref(),
+        public_origin,
+        require_json_ct,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
 fn resolve_request_host(request: &IncomingRequest) -> Option<String> {
     let candidates = [
         auth::first_header(request, "x-forwarded-host"),
@@ -66,7 +147,7 @@ fn resolve_request_host(request: &IncomingRequest) -> Option<String> {
             .trim()
             .to_ascii_lowercase();
         let host_only = lower.split_once(':').map(|(h, _)| h).unwrap_or(&lower);
-        if matches!(host_only, "fortscan.grexie.com" | "fortscan.grexie.dev") {
+        if matches!(host_only, "fortscan.grexie.com" | "fortscan.solid.grexie.com") {
             return Some(host_only.to_string());
         }
         if let Some(ref rp) = env_rp {
@@ -101,10 +182,13 @@ fn resolve_request_host(request: &IncomingRequest) -> Option<String> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
 struct FortscanServer;
 
+#[cfg(target_arch = "wasm32")]
 wasi::http::proxy::export!(FortscanServer);
 
+#[cfg(target_arch = "wasm32")]
 impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
         CURRENT_META.with(|m| *m.borrow_mut() = None);
@@ -120,7 +204,8 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
         let rp_id = passkey::resolve_rp_id(host_hdr.as_deref());
 
         if matches!(method, Method::Options) {
-            send_cors_preflight(response_out);
+            let origin_hdr = auth::first_header(&request, "origin");
+            send_cors_preflight(response_out, path, origin_hdr.as_deref());
             return;
         }
 
@@ -135,7 +220,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "1.2.0",
+                    "version": "0.8.7",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
@@ -207,28 +292,27 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             || path == "/oauth/token"
             || path.starts_with("/api/v1/oauth/")
         {
-            handle_oauth_route(&method, path, query, &request, response_out);
+            handle_oauth_route(&method, path, query, &request, &public_origin, response_out);
             return;
         }
 
         // Passkey Developer Portal Endpoints (/api/v1/dev/*) — separate anti-abuse auth bucket
         if path.starts_with("/api/v1/dev/") {
-            handle_dev_passkey_api(&method, path, &request, &rp_id, response_out);
+            handle_dev_passkey_api(&method, path, &request, &rp_id, &public_origin, response_out);
             return;
         }
 
-        // Public Honeypot Deploy-Bundle Read & Step-Progress Callback (CORS-enabled for honeypot.grexie.com)
+        // Honeypot Deploy-Bundle Read & Authenticated Step-Progress Callback (CORS restricted strictly to Honeypot origin, `FORTSCAN-003`)
         if let Some(rest) = path.strip_prefix("/api/v1/deploy-bundles/") {
+            let origin_hdr = auth::first_header(&request, "origin");
+            let allowed_cors = allowed_honeypot_cors_origin(origin_hdr.as_deref());
+            let mut cors_hdrs: Vec<(&str, &str)> = vec![("vary", "Origin")];
+            if let Some(ref o) = allowed_cors {
+                cors_hdrs.push(("access-control-allow-origin", o.as_str()));
+            }
             if matches!(method, Method::Get) && !rest.contains('/') {
-                let (st, res) = deploy_intent::get_deploy_bundle(rest, &public_origin);
-                send_json_with_headers(
-                    response_out,
-                    st,
-                    "no-store",
-                    &res,
-                    false,
-                    &[("access-control-allow-origin", "*")],
-                );
+                let (st, res) = deploy_intent::get_deploy_bundle(rest, &public_origin, None);
+                send_json_with_headers(response_out, st, "no-store", &res, false, &cors_hdrs);
                 return;
             }
             if let Some(bundle_id) = rest
@@ -245,7 +329,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                             "no-store",
                             &json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
                             false,
-                            &[("access-control-allow-origin", "*")],
+                            &cors_hdrs,
                         );
                         return;
                     }
@@ -258,28 +342,32 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                                 "no-store",
                                 &json!({ "error": e }),
                                 false,
-                                &[("access-control-allow-origin", "*")],
+                                &cors_hdrs,
                             );
                             return;
                         }
                     };
-                    let (st, res) =
-                        deploy_intent::record_deploy_bundle_progress(bundle_id, &body, &public_origin);
-                    send_json_with_headers(
-                        response_out,
-                        st,
-                        "no-store",
-                        &res,
-                        false,
-                        &[("access-control-allow-origin", "*")],
+                    let cb_secret_hdr = auth::first_header(&request, "x-callback-secret");
+                    let (st, res) = deploy_intent::record_deploy_bundle_progress(
+                        bundle_id,
+                        &body,
+                        cb_secret_hdr.as_deref(),
+                        &public_origin,
                     );
+                    send_json_with_headers(response_out, st, "no-store", &res, false, &cors_hdrs);
                     return;
                 }
             }
         }
 
-        // Public Honeypot Deploy-Intent Read & Completion Callback (CORS-enabled for honeypot.grexie.com)
+        // Honeypot Deploy-Intent Read & Authenticated Completion Callback (CORS restricted strictly to Honeypot origin, `FORTSCAN-003`)
         if let Some(rest) = path.strip_prefix("/api/v1/deploy-intents/") {
+            let origin_hdr = auth::first_header(&request, "origin");
+            let allowed_cors = allowed_honeypot_cors_origin(origin_hdr.as_deref());
+            let mut cors_hdrs: Vec<(&str, &str)> = vec![("vary", "Origin")];
+            if let Some(ref o) = allowed_cors {
+                cors_hdrs.push(("access-control-allow-origin", o.as_str()));
+            }
             if matches!(method, Method::Get) && !rest.contains('/') {
                 let include_payload = parse_query_param(query, "meta") != Some("1");
                 let (st, raw_bytes) =
@@ -292,7 +380,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                     &raw_bytes,
                     false,
                     None,
-                    &[("access-control-allow-origin", "*")],
+                    &cors_hdrs,
                 );
                 return;
             }
@@ -307,7 +395,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                             "no-store",
                             &json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
                             false,
-                            &[("access-control-allow-origin", "*")],
+                            &cors_hdrs,
                         );
                         return;
                     }
@@ -320,20 +408,19 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                                 "no-store",
                                 &json!({ "error": e }),
                                 false,
-                                &[("access-control-allow-origin", "*")],
+                                &cors_hdrs,
                             );
                             return;
                         }
                     };
-                    let (st, res) = deploy_intent::complete_deploy_intent(intent_id, &body, &public_origin);
-                    send_json_with_headers(
-                        response_out,
-                        st,
-                        "no-store",
-                        &res,
-                        false,
-                        &[("access-control-allow-origin", "*")],
+                    let cb_secret_hdr = auth::first_header(&request, "x-callback-secret");
+                    let (st, res) = deploy_intent::complete_deploy_intent(
+                        intent_id,
+                        &body,
+                        cb_secret_hdr.as_deref(),
+                        &public_origin,
                     );
+                    send_json_with_headers(response_out, st, "no-store", &res, false, &cors_hdrs);
                     return;
                 }
             }
@@ -456,6 +543,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_unauthorized_mcp(out: ResponseOutparam, public_origin: &str, message: &str) {
     let www = oauth::www_authenticate_header(public_origin);
     send_json_with_headers(
@@ -475,27 +563,28 @@ fn send_unauthorized_mcp(out: ResponseOutparam, public_origin: &str, message: &s
     );
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_oauth_route(
     method: &Method,
     path: &str,
     query: &str,
     request: &IncomingRequest,
+    public_origin: &str,
     out: ResponseOutparam,
 ) {
     if path == "/oauth/authorize" && matches!(method, Method::Get | Method::Head) {
         let params = oauth::parse_form_or_query(query);
+        let client_id = params.get("client_id").map(|s| s.as_str()).unwrap_or("");
         let redirect_uri = params.get("redirect_uri").map(|s| s.as_str()).unwrap_or("");
-        if !redirect_uri.is_empty() && !oauth::is_allowed_redirect_uri(redirect_uri) {
-            send_json(
-                out,
-                400,
-                "no-store",
-                &json!({ "error": "invalid_request", "error_description": "disallowed redirect_uri" }),
-                false,
-            );
-            return;
+        // Fail closed on unregistered client_id or mismatched redirect_uri (`FORTSCAN-004`)
+        if !client_id.is_empty() || !redirect_uri.is_empty() {
+            if let Err((st, body)) =
+                oauth::validate_registered_client_redirect(client_id, redirect_uri)
+            {
+                send_json(out, st, "no-store", &body, false);
+                return;
+            }
         }
-        // Serve Fortscan's React SPA (strict CSP `script-src 'self'`, zero inline scripts!)
         send_bytes(
             out,
             200,
@@ -571,6 +660,10 @@ fn handle_oauth_route(
     }
 
     if path == "/oauth/approve" && matches!(method, Method::Post) {
+        if let Err(msg) = verify_cookie_csrf(request, public_origin, true) {
+            send_json(out, 403, "no-store", &json!({ "error": msg }), false);
+            return;
+        }
         let Some(sess_tok) = auth::extract_session_token(request) else {
             send_json(
                 out,
@@ -581,7 +674,7 @@ fn handle_oauth_route(
             );
             return;
         };
-        let Some((acct, sess)) = passkey::resolve_session(&sess_tok) else {
+        let Some((_acct, sess)) = passkey::resolve_session(&sess_tok) else {
             send_json(
                 out,
                 401,
@@ -598,7 +691,7 @@ fn handle_oauth_route(
                 return;
             }
         };
-        let (st, res) = oauth::approve_authorization(&acct.account_id, sess.last_passkey_auth_at_s, &body);
+        let (st, res) = oauth::approve_authorization(&sess, &body);
         send_json(out, st, "no-store", &res, false);
         return;
     }
@@ -633,11 +726,13 @@ fn handle_oauth_route(
     send_json(out, 405, "no-store", &json!({ "error": "method not allowed" }), false);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_dev_passkey_api(
     method: &Method,
     path: &str,
     request: &IncomingRequest,
     rp_id: &str,
+    public_origin: &str,
     out: ResponseOutparam,
 ) {
     let ip = auth::extract_client_ip(request);
@@ -657,9 +752,23 @@ fn handle_dev_passkey_api(
     }
 
     if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/register/options" {
+        let reg_rl = auth::check_register_ip_rate_limit(&ip);
+        if !reg_rl.allowed {
+            send_json(
+                out,
+                429,
+                "no-store",
+                &json!({
+                    "error": "too_many_registrations",
+                    "retry_after_seconds": reg_rl.retry_after_s
+                }),
+                false,
+            );
+            return;
+        }
         let body = read_incoming_body(request, 16 * 1024).unwrap_or_default();
         let req: passkey::RegisterOptionsReq =
-            serde_json::from_slice(&body).unwrap_or(passkey::RegisterOptionsReq { handle: None });
+            serde_json::from_slice(&body).unwrap_or_default();
         match passkey::begin_register(rp_id, req) {
             Ok(opts) => send_json(out, 200, "no-store", &opts, false),
             Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
@@ -684,6 +793,7 @@ fn handle_dev_passkey_api(
         };
         match passkey::finish_register(rp_id, req) {
             Ok(ok) => {
+                // HttpOnly SameSite=Strict session cookie ONLY — NEVER leak `session_token` in JSON (`FORTSCAN-013`)
                 let cookie = passkey::build_session_set_cookie(&ok.session_token, rp_id);
                 send_json_with_headers(
                     out,
@@ -691,7 +801,6 @@ fn handle_dev_passkey_api(
                     "no-store",
                     &json!({
                         "ok": true,
-                        "session_token": ok.session_token,
                         "account": ok.account,
                         "credential_label": ok.credential.label,
                         "fresh_passkey_ceremony": true,
@@ -707,7 +816,10 @@ fn handle_dev_passkey_api(
     }
 
     if matches!(method, Method::Post) && path == "/api/v1/dev/passkey/login/options" {
-        match passkey::begin_login(rp_id) {
+        let body = read_incoming_body(request, 16 * 1024).unwrap_or_default();
+        let req: passkey::LoginOptionsReq =
+            serde_json::from_slice(&body).unwrap_or_default();
+        match passkey::begin_login(rp_id, req.purpose.as_deref()) {
             Ok(opts) => send_json(out, 200, "no-store", &opts, false),
             Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
         }
@@ -731,6 +843,7 @@ fn handle_dev_passkey_api(
         };
         match passkey::finish_login(rp_id, req) {
             Ok(ok) => {
+                // HttpOnly SameSite=Strict session cookie ONLY — NEVER leak `session_token` in JSON (`FORTSCAN-013`)
                 let cookie = passkey::build_session_set_cookie(&ok.session_token, rp_id);
                 send_json_with_headers(
                     out,
@@ -738,10 +851,10 @@ fn handle_dev_passkey_api(
                     "no-store",
                     &json!({
                         "ok": true,
-                        "session_token": ok.session_token,
                         "account": ok.account,
                         "credential_label": ok.credential.label,
                         "fresh_passkey_ceremony": true,
+                        "user_verified": ok.session.user_verified,
                         "expires_at_epoch_s": ok.session.expires_at_s
                     }),
                     false,
@@ -754,6 +867,10 @@ fn handle_dev_passkey_api(
     }
 
     if matches!(method, Method::Post) && path == "/api/v1/dev/logout" {
+        if let Err(msg) = verify_cookie_csrf(request, public_origin, false) {
+            send_json(out, 403, "no-store", &json!({ "error": msg }), false);
+            return;
+        }
         if let Some(tok) = auth::extract_session_token(request) {
             passkey::revoke_session(&tok);
         }
@@ -877,6 +994,10 @@ fn handle_dev_passkey_api(
     }
 
     if matches!(method, Method::Post) && path == "/api/v1/dev/keys" {
+        if let Err(msg) = verify_cookie_csrf(request, public_origin, true) {
+            send_json(out, 403, "no-store", &json!({ "error": msg }), false);
+            return;
+        }
         let body = match read_incoming_body(request, 16 * 1024) {
             Ok(b) => b,
             Err(e) => {
@@ -916,6 +1037,10 @@ fn handle_dev_passkey_api(
     }
 
     if matches!(method, Method::Delete) {
+        if let Err(msg) = verify_cookie_csrf(request, public_origin, false) {
+            send_json(out, 403, "no-store", &json!({ "error": msg }), false);
+            return;
+        }
         if let Some(key_id) = path.strip_prefix("/api/v1/dev/keys/") {
             match passkey::revoke_api_key(&acct.account_id, key_id.trim(), false) {
                 Ok(rec) => send_json(
@@ -948,12 +1073,23 @@ fn handle_dev_passkey_api(
 }
 
 pub(crate) fn now_ms() -> u64 {
-    let dt = wall_clock::now();
-    dt.seconds
-        .saturating_mul(1000)
-        .saturating_add((dt.nanoseconds / 1_000_000) as u64)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let dt = wall_clock::now();
+        dt.seconds
+            .saturating_mul(1000)
+            .saturating_add((dt.nanoseconds / 1_000_000) as u64)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -965,6 +1101,7 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
 fn resolve_chain_id(query: &str) -> u64 {
     match parse_query_param(query, "chain").and_then(|s| s.parse::<u64>().ok()) {
         Some(4134) => 4134,
@@ -1072,6 +1209,7 @@ pub fn rpc_post_json(chain_id: u64, subpath: &str, payload: &Value) -> Result<Va
     Err(last_err)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_mcp(
     method: &Method,
     request: &IncomingRequest,
@@ -1117,47 +1255,375 @@ fn handle_mcp(
     }
 }
 
-fn is_allowed_rpc_subpath(subpath: &str) -> bool {
+fn is_hex_64(s: &str) -> bool {
+    let c = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_decimal_u64(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+fn is_even_hex_range(s: &str, min_hex: usize, max_hex: usize) -> bool {
+    let c = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    c.len() >= min_hex
+        && c.len() <= max_hex
+        && c.len() % 2 == 0
+        && c.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strictly validates RPC proxy subpaths, blocking percent-encoding (`%`), query/fragment/semicolon
+/// smuggling (`?`, `#`, `;`), traversal (`..`), and validating every dynamic path parameter (`FORTSCAN-006`).
+pub fn is_allowed_rpc_subpath(subpath: &str) -> bool {
     if !subpath.starts_with('/')
         || subpath.starts_with("//")
         || subpath.contains("..")
+        || subpath.contains("//")
         || subpath.contains('\\')
+        || subpath.contains('%')
+        || subpath.contains('#')
+        || subpath.contains('?')
+        || subpath.contains(';')
         || subpath.bytes().any(|b| b <= 0x20 || b >= 0x7f)
     {
         return false;
     }
-    subpath == "/"
-        || subpath == "/status"
-        || subpath == "/protocol-params"
-        || subpath == "/mempool"
-        || subpath == "/validators"
-        || subpath == "/committee"
-        || subpath == "/supply"
-        || subpath == "/blocks"
-        || subpath == "/logs"
-        || subpath == "/notes"
-        || subpath == "/call"
-        || subpath == "/prover/status"
-        || subpath == "/archive/segments"
-        || subpath == "/storage/status"
-        || subpath == "/storage/sectors"
-        || subpath.starts_with("/block/")
-        || subpath.starts_with("/block-header/")
-        || subpath.starts_with("/finality/")
-        || subpath.starts_with("/tx/")
-        || subpath.starts_with("/receipt/")
-        || subpath.starts_with("/tx-status/")
-        || subpath.starts_with("/nullifier/")
-        || subpath.starts_with("/note-path/")
-        || subpath.starts_with("/notes/epoch/")
-        || subpath.starts_with("/account/")
-        || subpath.starts_with("/code/")
-        || subpath.starts_with("/storage/")
-        || subpath.starts_with("/custody/")
-        || subpath.starts_with("/proof/")
-        || subpath.starts_with("/sponsor/")
+    if matches!(
+        subpath,
+        "/" | "/status"
+            | "/protocol-params"
+            | "/mempool"
+            | "/validators"
+            | "/committee"
+            | "/supply"
+            | "/blocks"
+            | "/logs"
+            | "/notes"
+            | "/call"
+            | "/prover/status"
+            | "/archive/segments"
+            | "/storage/status"
+            | "/storage/sectors"
+            | "/finality/latest"
+            | "/finality/list"
+    ) {
+        return true;
+    }
+
+    let segs: Vec<&str> = subpath.trim_start_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["block", id] => *id == "latest" || *id == "pending" || is_decimal_u64(id),
+        ["block", h, "receipts"] => is_decimal_u64(h),
+        ["block", "hash", h] => is_hex_64(h),
+        ["block-header", h] => is_decimal_u64(h),
+        ["finality", h] => is_decimal_u64(h),
+        ["tx", h] | ["receipt", h] | ["tx-status", h] | ["nullifier", h] | ["proof", h] => {
+            is_hex_64(h)
+        }
+        ["proof", "storage", a, slot] => {
+            verify::is_valid_fort_address(a) && is_even_hex_range(slot, 2, 128)
+        }
+        ["note-path", idx] => is_decimal_u64(idx),
+        ["notes", "epoch", ep] => is_decimal_u64(ep),
+        ["account", a] | ["code", a] | ["custody", a] => verify::is_valid_fort_address(a),
+        ["custody", a, "bucket", b] => {
+            verify::is_valid_fort_address(a) && is_even_hex_range(b, 2, 128)
+        }
+        ["storage", a, slot] => {
+            verify::is_valid_fort_address(a) && is_even_hex_range(slot, 2, 128)
+        }
+        ["sponsor", id] => verify::is_valid_fort_address(id) || is_hex_64(id),
+        _ => false,
+    }
 }
 
+/// Strictly allowlists read-only JSON-RPC methods on `POST /rpc` and rejects batch arrays (`FORTSCAN-006`).
+pub fn validate_jsonrpc_readonly_request(body: &[u8]) -> Result<(), (u16, Value)> {
+    const ALLOWED_READ_METHODS: &[&str] = &[
+        "fort_status",
+        "fort_chainId",
+        "fort_blockNumber",
+        "fort_getBlockByNumber",
+        "fort_getBlockByHash",
+        "fort_getTransactionByHash",
+        "fort_getTransactionReceipt",
+        "fort_call",
+        "fort_getCode",
+        "fort_getStorageAt",
+        "fort_getLogs",
+        "fort_getSupply",
+        "fort_getValidators",
+        "fort_getCommittee",
+        "fort_getFinalityCertificate",
+        "fort_getNullifierStatus",
+        "fort_getProtocolParams",
+        "fort_estimateFee",
+        "eth_chainId",
+        "eth_blockNumber",
+        "net_version",
+        "web3_clientVersion",
+    ];
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+        (
+            400,
+            json!({ "error": "JSON-RPC body must be a valid single JSON object" }),
+        )
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err((
+            403,
+            json!({ "error": "JSON-RPC batch arrays and non-object payloads are forbidden on the explorer proxy" }),
+        ));
+    };
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()).map(str::trim) else {
+        return Err((400, json!({ "error": "missing JSON-RPC `method` field" })));
+    };
+    if !ALLOWED_READ_METHODS.iter().any(|m| *m == method) {
+        return Err((
+            403,
+            json!({
+                "error": format!("JSON-RPC method `{method}` is not permitted on the read-only explorer proxy")
+            }),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `POST /rpc/call` read-only contract call payload (`FORTSCAN-006`).
+pub fn validate_rpc_call_body(body: &[u8]) -> Result<(), (u16, Value)> {
+    let parsed: Value = serde_json::from_slice(body)
+        .map_err(|_| (400, json!({ "error": "/rpc/call body must be a valid JSON object" })))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err((400, json!({ "error": "/rpc/call body must be a JSON object" })));
+    };
+    let to = obj
+        .get("to")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !verify::is_valid_fort_address(&to) {
+        return Err((400, json!({ "error": "/rpc/call `to` must be a valid fort1... address" })));
+    }
+    let data = obj
+        .get("data_hex")
+        .or_else(|| obj.get("data"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !is_even_hex_range(data.trim(), 8, 131_072) {
+        return Err((
+            400,
+            json!({ "error": "/rpc/call `data_hex` must be even-length hex (4..=65536 bytes)" }),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly allowlists query parameters per `/rpc/*` route and rejects `#`, `%`, control chars,
+/// duplicate keys, unknown parameters, or unbounded scan ranges (`FORTSCAN-006`, `EXPLORER-005`).
+pub fn validate_rpc_query(subpath: &str, clean_q: &str) -> Result<(), &'static str> {
+    if clean_q.is_empty() {
+        return Ok(());
+    }
+    if clean_q.len() > 512
+        || clean_q
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'#' | b'%' | b'\\' | b';'))
+    {
+        return Err("disallowed characters in RPC query string");
+    }
+
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for raw_pair in clean_q.split('&') {
+        if raw_pair.is_empty() {
+            return Err("empty query parameter");
+        }
+        let Some((k, v)) = raw_pair.split_once('=') else {
+            return Err("malformed query parameter (expected key=value)");
+        };
+        if k.is_empty() || v.is_empty() || pairs.iter().any(|(ek, _)| *ek == k) {
+            return Err("duplicate or empty query parameter");
+        }
+        pairs.push((k, v));
+    }
+
+    let is_bool_str = |v: &str| matches!(v, "true" | "false");
+    let is_bit_or_bool = |v: &str| matches!(v, "0" | "1" | "true" | "false");
+    let is_ident_event = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 64
+            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+
+    let segs: Vec<&str> = subpath.trim_start_matches('/').split('/').collect();
+    match (subpath, segs.as_slice()) {
+        ("/blocks", _) => {
+            let mut from_v: Option<u64> = None;
+            let mut to_v: Option<u64> = None;
+            for &(k, v) in &pairs {
+                match k {
+                    "from" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `from` block height");
+                        }
+                        from_v = v.parse::<u64>().ok();
+                    }
+                    "to" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `to` block height");
+                        }
+                        to_v = v.parse::<u64>().ok();
+                    }
+                    "witnesses" => {
+                        if !is_bool_str(v) {
+                            return Err("invalid `witnesses` boolean");
+                        }
+                    }
+                    _ => return Err("unknown query parameter on /blocks"),
+                }
+            }
+            if from_v.is_some() != to_v.is_some() {
+                return Err("/blocks requires both `from` and `to` when specifying a block range");
+            }
+            if let (Some(f), Some(t)) = (from_v, to_v) {
+                if t < f || t.saturating_sub(f) > 100 {
+                    return Err("/blocks range must satisfy 0 <= to - from <= 100");
+                }
+            }
+            Ok(())
+        }
+        ("/logs", _) => {
+            let mut from_b: Option<u64> = None;
+            let mut to_b: Option<u64> = None;
+            for &(k, v) in &pairs {
+                match k {
+                    "address" => {
+                        if !verify::is_valid_fort_address(&v.to_ascii_lowercase()) {
+                            return Err("invalid `address` on /logs");
+                        }
+                    }
+                    "from_block" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `from_block` on /logs");
+                        }
+                        from_b = v.parse::<u64>().ok();
+                    }
+                    "to_block" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `to_block` on /logs");
+                        }
+                        to_b = v.parse::<u64>().ok();
+                    }
+                    "topic0" => {
+                        if !is_hex_64(v) {
+                            return Err("invalid `topic0` hex on /logs");
+                        }
+                    }
+                    "event" => {
+                        if !is_ident_event(v) {
+                            return Err("invalid `event` filter on /logs");
+                        }
+                    }
+                    "limit" => {
+                        let Ok(n) = v.parse::<u64>() else {
+                            return Err("invalid `limit` on /logs");
+                        };
+                        if !(1..=500).contains(&n) {
+                            return Err("/logs `limit` must be 1..=500");
+                        }
+                    }
+                    _ => return Err("unknown query parameter on /logs"),
+                }
+            }
+            if from_b.is_some() != to_b.is_some() {
+                return Err("/logs requires both `from_block` and `to_block` when specifying a block range");
+            }
+            if let (Some(f), Some(t)) = (from_b, to_b) {
+                if t < f || t.saturating_sub(f) > 10_000 {
+                    return Err("/logs range must satisfy 0 <= to_block - from_block <= 10000");
+                }
+            }
+            Ok(())
+        }
+        ("/notes", _) => {
+            for &(k, v) in &pairs {
+                match k {
+                    "from" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `from` on /notes");
+                        }
+                    }
+                    "limit" => {
+                        let Ok(n) = v.parse::<u64>() else {
+                            return Err("invalid `limit` on /notes");
+                        };
+                        if !(1..=200).contains(&n) {
+                            return Err("/notes `limit` must be 1..=200");
+                        }
+                    }
+                    "compact" | "envelope" => {
+                        if !is_bit_or_bool(v) {
+                            return Err("invalid flag on /notes");
+                        }
+                    }
+                    _ => return Err("unknown query parameter on /notes"),
+                }
+            }
+            Ok(())
+        }
+        ("/finality/list", _) => {
+            for &(k, v) in &pairs {
+                match k {
+                    "after" => {
+                        if !is_decimal_u64(v) {
+                            return Err("invalid `after` on /finality/list");
+                        }
+                    }
+                    "limit" => {
+                        let Ok(n) = v.parse::<u64>() else {
+                            return Err("invalid `limit` on /finality/list");
+                        };
+                        if !(1..=200).contains(&n) {
+                            return Err("/finality/list `limit` must be 1..=200");
+                        }
+                    }
+                    _ => return Err("unknown query parameter on /finality/list"),
+                }
+            }
+            Ok(())
+        }
+        (_, ["block", _]) | (_, ["block", "hash", _]) => {
+            for &(k, v) in &pairs {
+                if k != "witnesses" || !is_bool_str(v) {
+                    return Err("only `witnesses=true|false` is allowed on /block/*");
+                }
+            }
+            Ok(())
+        }
+        (_, ["tx", _]) => {
+            for &(k, v) in &pairs {
+                if !matches!(k, "witnesses" | "include_witness") || !is_bool_str(v) {
+                    return Err("only `witnesses` / `include_witness` booleans are allowed on /tx/*");
+                }
+            }
+            Ok(())
+        }
+        (_, ["account", _])
+        | (_, ["code", _])
+        | (_, ["storage", _, _])
+        | (_, ["custody", _])
+        | (_, ["custody", _, "bucket", _]) => {
+            for &(k, v) in &pairs {
+                if k != "height" || !is_decimal_u64(v) {
+                    return Err("only decimal `height` is allowed on state lookup routes");
+                }
+            }
+            Ok(())
+        }
+        _ => Err("query parameters are not permitted on this RPC route"),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn strip_chain_from_query(query: &str) -> String {
     let mut parts = Vec::new();
     for pair in query.split('&') {
@@ -1169,6 +1635,38 @@ fn strip_chain_from_query(query: &str) -> String {
     parts.join("&")
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cached_genesis_prefix(chain_id: u64) -> String {
+    let gk = format!("genesis_pfx:{chain_id}");
+    let t_now = now_ms();
+    if let Some(hit) = cache::get(&gk, t_now) {
+        if let Ok(s) = std::str::from_utf8(&hit.body) {
+            return s.to_string();
+        }
+    }
+    if let Ok(bytes) = rpc_fetch_bytes(chain_id, "/status") {
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(gh) = v.get("genesis_hash").and_then(|x| x.as_str()) {
+                let clean = gh.trim().trim_start_matches("0x").to_ascii_lowercase();
+                let pfx: String = clean.chars().take(12).collect();
+                if !pfx.is_empty() {
+                    cache::put(cache::CachedEntry {
+                        key: gk,
+                        status: 200,
+                        content_type: "text/plain".to_string(),
+                        cache_control: "no-store".to_string(),
+                        body: pfx.as_bytes().to_vec(),
+                        expires_at_ms: t_now.saturating_add(15_000),
+                    });
+                    return pfx;
+                }
+            }
+        }
+    }
+    "nog".to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
 fn handle_rpc_proxy(
     method: &Method,
     path: &str,
@@ -1195,13 +1693,22 @@ fn handle_rpc_proxy(
     }
 
     let clean_q = strip_chain_from_query(query);
+    if let Err(msg) = validate_rpc_query(subpath, &clean_q) {
+        send_json(out, 400, "no-store", &json!({ "error": msg }), false);
+        return;
+    }
     let upstream_pq = if clean_q.is_empty() {
         subpath.to_string()
     } else {
         format!("{subpath}?{clean_q}")
     };
 
-    let cache_key = format!("{chain_id}:{upstream_pq}");
+    let gen_pfx = if subpath == "/status" {
+        "st".to_string()
+    } else {
+        cached_genesis_prefix(chain_id)
+    };
+    let cache_key = format!("{chain_id}:{gen_pfx}:{upstream_pq}");
     let t_now = now_ms();
     if is_get {
         if let Some(hit) = cache::get(&cache_key, t_now) {
@@ -1220,7 +1727,19 @@ fn handle_rpc_proxy(
 
     let req_body = if is_post {
         match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
-            Ok(b) => Some(b),
+            Ok(b) => {
+                // Strictly enforce read-only JSON-RPC allowlist and `/call` schema (`FORTSCAN-006`)
+                let check = if subpath == "/" {
+                    validate_jsonrpc_readonly_request(&b)
+                } else {
+                    validate_rpc_call_body(&b)
+                };
+                if let Err((st, body_err)) = check {
+                    send_json(out, st, "no-store", &body_err, false);
+                    return;
+                }
+                Some(b)
+            }
             Err(e) => {
                 send_json(out, 413, "no-store", &json!({ "error": e }), false);
                 return;
@@ -1442,6 +1961,7 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
     hits
 }
 
+#[cfg(target_arch = "wasm32")]
 fn handle_api_v1(
     method: &Method,
     path: &str,
@@ -1452,6 +1972,14 @@ fn handle_api_v1(
     out: ResponseOutparam,
 ) {
     let chain_id = resolve_chain_id(query);
+
+    // Enforce same-origin CSRF check whenever a Passkey cookie session performs a POST mutation (`FORTSCAN-013`)
+    if matches!(method, Method::Post) && auth.kind == auth::AuthKind::PasskeySession {
+        if let Err(msg) = verify_cookie_csrf(request, public_origin, true) {
+            send_json(out, 403, "no-store", &json!({ "error": msg }), false);
+            return;
+        }
+    }
 
     if matches!(method, Method::Post) && path == "/api/v1/verify" {
         let body = match read_incoming_body(request, MAX_REQ_BODY_BYTES) {
@@ -1604,12 +2132,12 @@ fn handle_api_v1(
     }
 
     if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
-        match verify::load_verified_source_raw(chain_id, addr) {
+        match verify::load_verified_source_checked(chain_id, addr) {
             Ok(Some(raw_bytes)) => send_bytes(
                 out,
                 200,
                 "application/json; charset=utf-8",
-                "public, max-age=60, stale-while-revalidate=3600",
+                "public, max-age=30, stale-while-revalidate=300",
                 &raw_bytes,
                 false,
                 None,
@@ -1640,15 +2168,33 @@ fn handle_api_v1(
         if chain_id == 4314 {
             tx_index::sync_tip_to_dynamodb(chain_id, &ddb);
         }
-        match dynamodb::get_item_pk(&ddb, chain_id, "meta", "key", "indexer_cursor") {
-            Ok(Some(item)) => send_json(out, 200, "public, max-age=2, stale-while-revalidate=5", &item, false),
-            Ok(None) => send_json(
-                out,
-                200,
-                "public, max-age=5",
-                &json!({ "height": 0, "block_hash": "", "updated_at": "" }),
-                false,
-            ),
+        let idx_cursor = dynamodb::get_item_pk(&ddb, chain_id, "meta", "key", "indexer_cursor");
+        let od_cursor = dynamodb::get_item_pk(&ddb, chain_id, "meta", "key", "on_demand_cursor")
+            .ok()
+            .flatten();
+        match idx_cursor {
+            Ok(idx_opt) => {
+                let mut payload = idx_opt
+                    .clone()
+                    .unwrap_or_else(|| json!({ "height": 0, "block_hash": "", "updated_at": "" }));
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "indexer_cursor".to_string(),
+                        idx_opt.unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "on_demand_cursor".to_string(),
+                        od_cursor.unwrap_or(Value::Null),
+                    );
+                }
+                send_json(
+                    out,
+                    200,
+                    "public, max-age=2, stale-while-revalidate=5",
+                    &payload,
+                    false,
+                );
+            }
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
         }
         return;
@@ -1769,7 +2315,7 @@ fn handle_api_v1(
         let clean = cm_hex.trim_start_matches("0x").to_ascii_lowercase();
         match dynamodb::get_item_pk(&ddb, chain_id, "commitments", "commitment", &clean) {
             Ok(Some(item)) => {
-                send_json(out, 200, "public, max-age=31536000, immutable", &item, false)
+                send_json(out, 200, "public, max-age=300, stale-while-revalidate=3600", &item, false)
             }
             Ok(None) => send_json(out, 404, "no-store", &json!({ "error": "commitment not found" }), false),
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
@@ -1781,7 +2327,7 @@ fn handle_api_v1(
         let clean = nf_hex.trim_start_matches("0x").to_ascii_lowercase();
         match dynamodb::get_item_pk(&ddb, chain_id, "nullifiers", "nullifier", &clean) {
             Ok(Some(item)) => {
-                send_json(out, 200, "public, max-age=31536000, immutable", &item, false)
+                send_json(out, 200, "public, max-age=300, stale-while-revalidate=3600", &item, false)
             }
             Ok(None) => send_json(out, 404, "no-store", &json!({ "error": "nullifier not found" }), false),
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
@@ -1799,6 +2345,7 @@ fn handle_api_v1(
     send_json(out, 404, "no-store", &json!({ "error": "unknown api route" }), false);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: ResponseOutparam) {
     if path.contains("..")
         || path.contains('\0')
@@ -1853,6 +2400,7 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
     send_bytes(out, 404, "text/plain; charset=utf-8", "no-store", b"Not Found", is_head, None);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     let hint = auth::first_header(request, "content-length")
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1886,6 +2434,7 @@ fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Result<Vec
     Ok(out)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, body_len: usize) {
     let csp = std::env::var("CONTENT_SECURITY_POLICY")
         .ok()
@@ -1906,49 +2455,71 @@ fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, b
         &[b"camera=(), microphone=(), geolocation=()".to_vec()],
     );
 
+    let is_public_cacheable = cache_control.starts_with("public");
+
     CURRENT_META.with(|cell| {
         if let Some((ref ctx, ref rl)) = *cell.borrow() {
             let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
-            let _ = headers.set(
-                &"access-control-expose-headers".to_string(),
-                &[b"X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Fortscan-Auth, WWW-Authenticate".to_vec()],
-            );
-            let _ = headers.set(&"x-ratelimit-limit".to_string(), &[rl.limit.to_string().into_bytes()]);
-            let _ = headers.set(&"x-ratelimit-remaining".to_string(), &[rl.remaining.to_string().into_bytes()]);
-            let _ = headers.set(&"x-ratelimit-reset".to_string(), &[rl.reset_epoch_s.to_string().into_bytes()]);
-            if !rl.allowed && rl.retry_after_s > 0 {
-                let _ = headers.set(&"retry-after".to_string(), &[rl.retry_after_s.to_string().into_bytes()]);
+            if !is_public_cacheable {
+                let _ = headers.set(
+                    &"access-control-expose-headers".to_string(),
+                    &[b"X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-Fortscan-Auth, WWW-Authenticate".to_vec()],
+                );
+                let _ = headers.set(&"x-ratelimit-limit".to_string(), &[rl.limit.to_string().into_bytes()]);
+                let _ = headers.set(&"x-ratelimit-remaining".to_string(), &[rl.remaining.to_string().into_bytes()]);
+                let _ = headers.set(&"x-ratelimit-reset".to_string(), &[rl.reset_epoch_s.to_string().into_bytes()]);
+                if !rl.allowed && rl.retry_after_s > 0 {
+                    let _ = headers.set(&"retry-after".to_string(), &[rl.retry_after_s.to_string().into_bytes()]);
+                }
+                // Never emit user-specific `X-Fortscan-Auth` on `Cache-Control: public` responses (`FORTSCAN-018`)
+                let auth_tag = if ctx.authenticated {
+                    format!("{}:{}", ctx.kind.as_str(), ctx.label)
+                } else {
+                    "anonymous".to_string()
+                };
+                let _ = headers.set(&"x-fortscan-auth".to_string(), &[auth_tag.into_bytes()]);
+                let _ = headers.set(&"vary".to_string(), &[b"Authorization, X-API-Key, Cookie".to_vec()]);
             }
-            let auth_tag = if ctx.authenticated {
-                format!("{}:{}", ctx.kind.as_str(), ctx.label)
-            } else {
-                "anonymous".to_string()
-            };
-            let _ = headers.set(&"x-fortscan-auth".to_string(), &[auth_tag.into_bytes()]);
         }
     });
 }
 
-fn send_cors_preflight(out: ResponseOutparam) {
+#[cfg(target_arch = "wasm32")]
+fn send_cors_preflight(out: ResponseOutparam, path: &str, origin_hdr: Option<&str>) {
     let headers = Fields::new();
     security_headers(&headers, "text/plain; charset=utf-8", "no-store", 0);
-    let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+    let is_deploy_route = path.starts_with("/api/v1/deploy-intents/")
+        || path.starts_with("/api/v1/deploy-bundles/");
+    if is_deploy_route {
+        let _ = headers.set(&"vary".to_string(), &[b"Origin".to_vec()]);
+        if let Some(allowed) = allowed_honeypot_cors_origin(origin_hdr) {
+            let _ = headers.set(&"access-control-allow-origin".to_string(), &[allowed.into_bytes()]);
+            let _ = headers.set(
+                &"access-control-allow-headers".to_string(),
+                &[b"Content-Type, X-Callback-Secret".to_vec()],
+            );
+        }
+    } else {
+        let _ = headers.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+        let _ = headers.set(
+            &"access-control-allow-headers".to_string(),
+            &[b"Content-Type, X-API-Key, Authorization, Mcp-Session-Id".to_vec()],
+        );
+    }
     let _ = headers.set(
         &"access-control-allow-methods".to_string(),
         &[b"GET, POST, DELETE, OPTIONS".to_vec()],
-    );
-    let _ = headers.set(
-        &"access-control-allow-headers".to_string(),
-        &[b"Content-Type, X-API-Key, Authorization, Mcp-Session-Id, X-Fortscan-Session".to_vec()],
     );
     let _ = headers.set(&"access-control-max-age".to_string(), &[b"86400".to_vec()]);
     write_response(out, 204, headers, b"", false);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_json(out: ResponseOutparam, status: u16, cache_control: &str, value: &Value, is_head: bool) {
     send_json_with_headers(out, status, cache_control, value, is_head, &[]);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_json_with_headers(
     out: ResponseOutparam,
     status: u16,
@@ -1970,6 +2541,7 @@ fn send_json_with_headers(
     );
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_bytes(
     out: ResponseOutparam,
     status: u16,
@@ -1982,6 +2554,7 @@ fn send_bytes(
     send_bytes_with_headers(out, status, content_type, cache_control, body, is_head, cache_status, &[]);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_bytes_with_headers(
     out: ResponseOutparam,
     status: u16,
@@ -2003,6 +2576,7 @@ fn send_bytes_with_headers(
     write_response(out, status, headers, body, is_head);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn send_bytes_gzip(
     out: ResponseOutparam,
     status: u16,
@@ -2018,6 +2592,7 @@ fn send_bytes_gzip(
     write_response(out, status, headers, body, is_head);
 }
 
+#[cfg(target_arch = "wasm32")]
 fn write_response(
     out: ResponseOutparam,
     status: u16,
@@ -2065,4 +2640,167 @@ pub fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_proxy_subpath_blocks_percent_traversal_and_smuggling() {
+        let valid_addr = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let valid_hash = "aa".repeat(32);
+
+        // Allowed canonical routes
+        assert!(is_allowed_rpc_subpath("/status"));
+        assert!(is_allowed_rpc_subpath("/block/123"));
+        assert!(is_allowed_rpc_subpath("/block/123/receipts"));
+        assert!(is_allowed_rpc_subpath(&format!("/block/hash/{valid_hash}")));
+        assert!(is_allowed_rpc_subpath(&format!("/tx/{valid_hash}")));
+        assert!(is_allowed_rpc_subpath(&format!("/code/{valid_addr}")));
+        assert!(is_allowed_rpc_subpath(&format!("/storage/{valid_addr}/{valid_hash}")));
+        assert!(is_allowed_rpc_subpath(&format!("/proof/storage/{valid_addr}/{valid_hash}")));
+        assert!(is_allowed_rpc_subpath(&format!("/custody/{valid_addr}/bucket/{valid_hash}")));
+
+        // Disallowed traversal, percent-encoding, query/fragment smuggling (`FORTSCAN-006`)
+        for bad in [
+            "/block/%2e%2e/admin",
+            "/tx/abc#frag",
+            "/tx/abc?foo=bar",
+            "/tx/abc;admin",
+            "/block/../status",
+            "/storage/fort1abc/../../admin",
+            "/code/not_a_fort_addr",
+            "/admin/peers",
+            "/block/123/extra",
+        ] {
+            assert!(!is_allowed_rpc_subpath(bad), "expected disallowed subpath: {bad}");
+        }
+    }
+
+    #[test]
+    fn rpc_proxy_query_allowlist_blocks_smuggling_and_unbounded_scans() {
+        let valid_addr = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let valid_hash = "aa".repeat(32);
+
+        // Allowed queries
+        assert!(validate_rpc_query("/status", "").is_ok());
+        assert!(validate_rpc_query("/blocks", "from=100&to=120&witnesses=false").is_ok());
+        assert!(validate_rpc_query(
+            "/logs",
+            &format!("address={valid_addr}&from_block=1&to_block=500&limit=50")
+        )
+        .is_ok());
+        assert!(validate_rpc_query(&format!("/storage/{valid_addr}/{valid_hash}"), "height=100").is_ok());
+        assert!(validate_rpc_query(&format!("/account/{valid_addr}"), "height=42").is_ok());
+        assert!(validate_rpc_query(&format!("/tx/{valid_hash}"), "witnesses=false").is_ok());
+        assert!(validate_rpc_query("/notes", "from=0&limit=25&compact=1&envelope=1").is_ok());
+        assert!(validate_rpc_query("/finality/list", "after=0&limit=100").is_ok());
+
+        // Disallowed query smuggling, unknown params, fragments, percent-encoding, oversized ranges (`FORTSCAN-006`, `EXPLORER-005`)
+        for (route, q) in [
+            ("/status", "admin=1"),
+            ("/code/fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877", "foo=bar"),
+            ("/code/fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877", "height=10#frag"),
+            ("/code/fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877", "height=%31%30"),
+            ("/blocks", "from=1&to=999999"),
+            ("/blocks", "from=100&to=50"),
+            ("/blocks", "from=1"),
+            ("/blocks", "to=100"),
+            ("/blocks", "from=1&admin=1"),
+            ("/logs", "limit=999999"),
+            ("/logs", "from_block=1&to_block=999999"),
+            ("/logs", "from_block=1"),
+            ("/logs", "to_block=100"),
+            ("/logs", "from=1&to=10"),
+            ("/logs", "from_block=1&from=999999&to_block=1000000"),
+            ("/tx/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "height=1"),
+            ("/supply", "debug=true"),
+        ] {
+            assert!(
+                validate_rpc_query(route, q).is_err(),
+                "expected query rejected for {route}?{q}"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_proxy_jsonrpc_blocks_admin_write_and_batch_requests() {
+        // Allowed read-only method passes
+        let ok_req = br#"{"jsonrpc":"2.0","id":1,"method":"fort_status","params":[]}"#;
+        assert!(validate_jsonrpc_readonly_request(ok_req).is_ok());
+
+        // Write/admin/arbitrary methods rejected with 403 (`FORTSCAN-006`)
+        for bad_method in ["admin_setPeers", "fort_submitTx", "eth_sendRawTransaction", "debug_traceBlock"] {
+            let req = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": bad_method,
+                "params": []
+            }))
+            .unwrap();
+            let err = validate_jsonrpc_readonly_request(&req).unwrap_err();
+            assert_eq!(err.0, 403);
+        }
+
+        // Batch JSON-RPC arrays rejected with 403 (`FORTSCAN-006`)
+        let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"fort_status"}]"#;
+        assert_eq!(validate_jsonrpc_readonly_request(batch).unwrap_err().0, 403);
+    }
+
+    #[test]
+    fn cookie_csrf_enforces_exact_origin_same_origin_and_json_ct() {
+        let pub_orig = "https://fortscan.grexie.com";
+
+        // Valid same-origin JSON mutation passes
+        assert!(verify_cookie_csrf_headers(
+            Some(pub_orig),
+            Some("same-origin"),
+            Some("application/json; charset=utf-8"),
+            pub_orig,
+            true
+        )
+        .is_ok());
+
+        // Sibling subdomain (`same-site`) rejected (`FORTSCAN-013`)
+        assert!(verify_cookie_csrf_headers(
+            Some("https://other.grexie.com"),
+            Some("same-site"),
+            Some("application/json"),
+            pub_orig,
+            true
+        )
+        .is_err());
+
+        // `text/plain` simple POST rejected (`FORTSCAN-013`)
+        assert!(verify_cookie_csrf_headers(
+            Some(pub_orig),
+            Some("same-origin"),
+            Some("text/plain"),
+            pub_orig,
+            true
+        )
+        .is_err());
+
+        // Missing Origin rejected
+        assert!(verify_cookie_csrf_headers(
+            None,
+            Some("same-origin"),
+            Some("application/json"),
+            pub_orig,
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn deploy_cors_allows_only_honeypot_origin() {
+        assert_eq!(
+            allowed_honeypot_cors_origin(Some("https://honeypot.grexie.com")).as_deref(),
+            Some("https://honeypot.grexie.com")
+        );
+        assert!(allowed_honeypot_cors_origin(Some("https://evil.example")).is_none());
+        assert!(allowed_honeypot_cors_origin(Some("https://honeypot.grexie.com.evil.com")).is_none());
+        assert!(allowed_honeypot_cors_origin(None).is_none());
+    }
 }

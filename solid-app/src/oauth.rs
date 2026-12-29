@@ -1,21 +1,30 @@
 //! MCP OAuth 2.1 + PKCE (RFC 9728, RFC 8414, RFC 7591) backed by Fortscan Passkeys.
 //!
 //! Enables AI agents (Antigravity, Claude, Cursor, Codex) to discover OAuth metadata via
-//! `401 WWW-Authenticate` on `/mcp`, run a WebAuthn Passkey ceremony on `/oauth/authorize`,
-//! and receive a per-account bearer token (`fs_mcp_...`) bound to the user's Passkey account
-//! and per-account rate limits (120 req/min, 5 verifications/min, max 2 temp CLI keys <= 30m).
+//! `401 WWW-Authenticate` on `/mcp`, run a dedicated WebAuthn Passkey UV step-up ceremony
+//! on `/oauth/authorize`, and receive a per-account bearer token (`fs_mcp_...`) bound to the
+//! user's Passkey account and per-account rate limits (120 req/min, 5 verifications/min,
+//! max 2 temp CLI keys <= 30m, max 20 active MCP tokens).
 
 use crate::db::{self, TABLE_AUTH};
-use crate::passkey::{self, McpTokenRecord, FRESH_PASSKEY_WINDOW_SECS};
+use crate::passkey::{self, McpTokenRecord, SessionRecord, MAX_MCP_TOKENS};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 const AUTH_CODE_TTL_SECS: u64 = 300;
 const MCP_TOKEN_TTL_SECS: u64 = 30 * 86_400; // 30 days
+const MAX_CONSUMED_CODES: usize = 4096;
+
+thread_local! {
+    // Store `code_sha256 -> expires_at_s` and NEVER insert bogus codes or `.clear()` active ones!
+    static CONSUMED_OAUTH_CODES: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
@@ -56,11 +65,16 @@ pub fn resolve_public_origin(host_header: Option<&str>) -> String {
             Some((h, p)) => (h, Some(p)),
             None => (lower.as_str(), None),
         };
-        if matches!(host_only, "fortscan.grexie.com" | "fortscan.grexie.dev") {
+        if matches!(host_only, "fortscan.grexie.com" | "fortscan.solid.grexie.com") {
             return format!("https://{host_only}");
         }
         if matches!(host_only, "localhost" | "127.0.0.1") {
-            if let Some(port) = port_opt.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            if let Some(port) = port_opt.filter(|p| {
+                !p.is_empty()
+                    && p.len() <= 5
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().map(|v| v > 0).unwrap_or(false)
+            }) {
                 return format!("http://{host_only}:{port}");
             }
         }
@@ -79,7 +93,7 @@ pub fn protected_resource_metadata(origin: &str) -> Value {
         "resource": format!("{origin}/mcp"),
         "authorization_servers": [origin],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["read", "verify", "temp_keys"],
+        "scopes_supported": ["read", "verify", "deploy", "temp_keys"],
         "resource_documentation": format!("{origin}/skill/SKILL.md")
     })
 }
@@ -95,26 +109,35 @@ pub fn authorization_server_metadata(origin: &str) -> Value {
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
-        "scopes_supported": ["read", "verify", "temp_keys"],
+        "scopes_supported": ["read", "verify", "deploy", "temp_keys"],
         "service_documentation": format!("{origin}/skill/SKILL.md")
     })
 }
 
 fn is_loopback_boundary(rest: &str) -> bool {
-    match rest.as_bytes().first() {
-        None | Some(b'/') | Some(b'?') => true,
-        Some(b':') => {
-            let after_colon = &rest[1..];
-            let port_end = after_colon
-                .find(|c| c == '/' || c == '?')
-                .unwrap_or(after_colon.len());
-            let port = &after_colon[..port_end];
-            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
-        }
-        _ => false,
+    let authority_tail = match rest.find(|c| c == '/' || c == '?') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority_tail.contains('@') {
+        return false;
     }
+    if authority_tail.is_empty() {
+        return true;
+    }
+    let Some(port) = authority_tail.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().map(|p| p > 0).unwrap_or(false)
 }
 
+/// Strict RFC 3986 redirect URI validator:
+/// - Rejects `@` anywhere in the authority (`https://legit.com:x@evil.com/cb`!) (`FORTSCAN-004`)
+/// - Validates optional `:port` strictly as 1..=65535
+/// - Blocks IP literals and internal hosts under `https://`
 pub fn is_allowed_redirect_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     if trimmed.is_empty()
@@ -135,18 +158,58 @@ pub fn is_allowed_redirect_uri(uri: &str) -> bool {
         return is_loopback_boundary(rest);
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host_end = rest.find(|c| c == '/' || c == '?' || c == ':').unwrap_or(rest.len());
-        let host = &rest[..host_end];
-        return !host.is_empty()
-            && !host.contains('@')
-            && host.contains('.')
-            && host
+        let auth_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if authority.is_empty() || authority.contains('@') || authority.contains('[') || authority.contains(']') {
+            return false;
+        }
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port_opt {
+            if port.is_empty()
+                || port.len() > 5
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().map(|p| p == 0).unwrap_or(true)
+            {
+                return false;
+            }
+        }
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host.is_empty()
+            || !lower_host.contains('.')
+            || lower_host.starts_with('.')
+            || lower_host.ends_with('.')
+            || lower_host.starts_with('-')
+            || lower_host.ends_with('-')
+            || lower_host.contains("..")
+            || !lower_host
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+        if lower_host.parse::<IpAddr>().is_ok()
+            || crate::http_client::looks_like_obfuscated_ip(&lower_host)
+        {
+            return false;
+        }
+        if lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".internal")
+            || lower_host.ends_with(".local")
+            || lower_host.ends_with(".localdomain")
+        {
+            return false;
+        }
+        return true;
     }
     for scheme in ["vscode://", "antigravity://", "cursor://"] {
         if let Some(rest) = trimmed.strip_prefix(scheme) {
-            return !rest.is_empty();
+            let auth_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+            let authority = &rest[..auth_end];
+            return !authority.is_empty() && !authority.contains('@');
         }
     }
     false
@@ -234,23 +297,48 @@ pub fn get_client(client_id: &str) -> Option<OAuthClient> {
         .flatten()
 }
 
-/// Approves an OAuth 2.1 MCP authorization request after a verified fresh Passkey ceremony.
-pub fn approve_authorization(
-    account_id: &str,
-    last_passkey_auth_at_s: u64,
-    raw_body: &[u8],
-) -> (u16, Value) {
-    let now_s = db::now_epoch_s();
-    if now_s.saturating_sub(last_passkey_auth_at_s) > FRESH_PASSKEY_WINDOW_SECS {
-        return (
-            403,
+/// Validates that `client_id` is registered and `redirect_uri` is an exact registered match.
+pub fn validate_registered_client_redirect(
+    client_id: &str,
+    redirect_uri: &str,
+) -> Result<OAuthClient, (u16, Value)> {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return Err((
+            400,
             json!({
-                "error": "passkey_ceremony_required",
-                "error_description": "A fresh Passkey confirmation is required to authorize MCP access."
+                "error": "invalid_client",
+                "error_description": "registered client_id is required"
             }),
-        );
+        ));
     }
+    let Some(client) = get_client(cid) else {
+        return Err((
+            400,
+            json!({
+                "error": "invalid_client",
+                "error_description": "unregistered client_id (register via /oauth/register first)"
+            }),
+        ));
+    };
+    if !is_allowed_redirect_uri(redirect_uri)
+        || !client.redirect_uris.iter().any(|u| u == redirect_uri)
+    {
+        return Err((
+            400,
+            json!({
+                "error": "invalid_request",
+                "error_description": "redirect_uri is not registered for this client_id"
+            }),
+        ));
+    }
+    Ok(client)
+}
 
+/// Approves an OAuth 2.1 MCP authorization request after verifying:
+/// 1. `client_id` is registered and `redirect_uri` matches an exact registered URI (fail-closed)
+/// 2. The caller completed a dedicated fresh WebAuthn Passkey UV step-up ceremony (consumed once).
+pub fn approve_authorization(sess: &SessionRecord, raw_body: &[u8]) -> (u16, Value) {
     #[derive(Deserialize)]
     struct ApproveReq {
         #[serde(default)]
@@ -274,24 +362,10 @@ pub fn approve_authorization(
         }
     };
 
-    if !is_allowed_redirect_uri(&req.redirect_uri) {
-        return (
-            400,
-            json!({ "error": "invalid_request", "error_description": "disallowed redirect_uri" }),
-        );
-    }
-
-    // If client was dynamically registered with explicit redirect_uris, require an exact match
-    if let Some(client) = get_client(&req.client_id) {
-        if !client.redirect_uris.is_empty()
-            && !client.redirect_uris.iter().any(|u| u == &req.redirect_uri)
-        {
-            return (
-                400,
-                json!({ "error": "invalid_request", "error_description": "redirect_uri not registered for this client_id" }),
-            );
-        }
-    }
+    let client = match validate_registered_client_redirect(&req.client_id, &req.redirect_uri) {
+        Ok(c) => c,
+        Err((st, body)) => return (st, body),
+    };
 
     let method = req
         .code_challenge_method
@@ -308,18 +382,30 @@ pub fn approve_authorization(
         );
     }
 
+    if let Err((st, msg)) = passkey::consume_oauth_stepup(sess) {
+        return (
+            st,
+            json!({
+                "error": "passkey_ceremony_required",
+                "error_description": msg
+            }),
+        );
+    }
+
+    let now_s = db::now_epoch_s();
     let raw_code = format!("fac_{}", db::random_hex(24));
     let code_sha256 = passkey::sha256_hex(raw_code.as_bytes());
     let rec = OAuthAuthCode {
         code_sha256: code_sha256.clone(),
-        client_id: req.client_id,
+        client_id: client.client_id,
         redirect_uri: req.redirect_uri.clone(),
         code_challenge: req.code_challenge.trim().to_string(),
         code_challenge_method: "S256".to_string(),
-        account_id: account_id.to_string(),
+        account_id: sess.account_id.clone(),
         scopes: vec![
             "read".to_string(),
             "verify".to_string(),
+            "deploy".to_string(),
             "temp_keys".to_string(),
         ],
         expires_at_s: now_s.saturating_add(AUTH_CODE_TTL_SECS),
@@ -348,6 +434,7 @@ pub fn approve_authorization(
 }
 
 /// Exchanges a single-use OAuth authorization code + PKCE `code_verifier` for an MCP bearer token.
+/// Strictly requires matching non-empty `redirect_uri` & `client_id` and enforces the 20-token cap.
 pub fn exchange_token(raw_body: &[u8]) -> (u16, Value) {
     let params: HashMap<String, String> =
         if let Ok(v) = serde_json::from_slice::<Value>(raw_body) {
@@ -384,8 +471,33 @@ pub fn exchange_token(raw_body: &[u8]) -> (u16, Value) {
             json!({ "error": "invalid_grant", "error_description": "missing authorization code" }),
         );
     }
+    if redirect_uri.is_empty() {
+        return (
+            400,
+            json!({ "error": "invalid_request", "error_description": "redirect_uri is required" }),
+        );
+    }
+    if client_id.is_empty() {
+        return (
+            400,
+            json!({ "error": "invalid_client", "error_description": "client_id is required" }),
+        );
+    }
 
+    let now_s = db::now_epoch_s();
     let code_sha256 = passkey::sha256_hex(code.as_bytes());
+    let already_local = CONSUMED_OAUTH_CODES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.retain(|_, exp| *exp > now_s);
+        map.contains_key(&code_sha256)
+    });
+    if already_local {
+        return (
+            400,
+            json!({ "error": "invalid_grant", "error_description": "authorization code already used" }),
+        );
+    }
+
     let pk = format!("OAUTH_CODE#{code_sha256}");
     let rec: OAuthAuthCode = match db::get_json(TABLE_AUTH, &pk, None, true) {
         Ok(Some(r)) => r,
@@ -397,9 +509,42 @@ pub fn exchange_token(raw_body: &[u8]) -> (u16, Value) {
         }
     };
 
+    // Cross-worker atomic claim via DynamoDB conditional tombstone (`FORTSCAN-004`)
+    let tombstone_key = format!("USED_CODE#{code_sha256}");
+    if let Err(e) = crate::dynamodb::claim_single_use_tombstone(&tombstone_key, rec.expires_at_s) {
+        if e == crate::dynamodb::ERR_CONDITIONAL_CHECK_FAILED {
+            return (
+                400,
+                json!({ "error": "invalid_grant", "error_description": "authorization code already used" }),
+            );
+        }
+        return (
+            503,
+            json!({ "error": "temporarily_unavailable", "error_description": "unable to verify authorization code single-use state" }),
+        );
+    }
+
+    let exp = rec.expires_at_s.max(now_s.saturating_add(AUTH_CODE_TTL_SECS));
+    let raced_local = CONSUMED_OAUTH_CODES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.retain(|_, v| *v > now_s);
+        if map.contains_key(&code_sha256) {
+            return true;
+        }
+        if map.len() < MAX_CONSUMED_CODES {
+            map.insert(code_sha256.clone(), exp);
+        }
+        false
+    });
+    if raced_local {
+        return (
+            400,
+            json!({ "error": "invalid_grant", "error_description": "authorization code already used" }),
+        );
+    }
+
     // Immediately consume & delete single-use authorization code
     let _ = db::delete_item(TABLE_AUTH, &pk, None);
-    let now_s = db::now_epoch_s();
 
     if rec.consumed || now_s > rec.expires_at_s {
         return (
@@ -407,13 +552,13 @@ pub fn exchange_token(raw_body: &[u8]) -> (u16, Value) {
             json!({ "error": "invalid_grant", "error_description": "authorization code expired or already used" }),
         );
     }
-    if !redirect_uri.is_empty() && redirect_uri != rec.redirect_uri {
+    if redirect_uri != rec.redirect_uri {
         return (
             400,
             json!({ "error": "invalid_grant", "error_description": "redirect_uri mismatch" }),
         );
     }
-    if !client_id.is_empty() && !rec.client_id.is_empty() && client_id != rec.client_id {
+    if client_id != rec.client_id {
         return (
             400,
             json!({ "error": "invalid_grant", "error_description": "client_id mismatch" }),
@@ -423,6 +568,25 @@ pub fn exchange_token(raw_body: &[u8]) -> (u16, Value) {
         return (
             400,
             json!({ "error": "invalid_grant", "error_description": "PKCE S256 verification failed" }),
+        );
+    }
+
+    // Enforce bounded active MCP token cap per Passkey account (`FORTSCAN-018`)
+    let existing_tokens = match passkey::list_account_mcp_tokens(&rec.account_id) {
+        Ok(t) => t,
+        Err((st, msg)) => {
+            return (st, json!({ "error": "server_error", "error_description": msg }));
+        }
+    };
+    if existing_tokens.len() >= MAX_MCP_TOKENS {
+        return (
+            409,
+            json!({
+                "error": "too_many_tokens",
+                "error_description": format!(
+                    "Maximum of {MAX_MCP_TOKENS} active MCP sessions per account reached. Revoke an unused session on /developers first."
+                )
+            }),
         );
     }
 
@@ -507,4 +671,233 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_uri_blocks_userinfo_authority_confusion_and_invalid_ports() {
+        // Exact attack vector from FORTSCAN-004
+        assert!(!is_allowed_redirect_uri("https://legit.com:x@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("https://user@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("https://legit.com:notaport/cb"));
+        assert!(!is_allowed_redirect_uri("https://127.0.0.1/cb"));
+        assert!(!is_allowed_redirect_uri("https://169.254.169.254/cb"));
+        assert!(!is_allowed_redirect_uri("https://localhost.internal/cb"));
+        assert!(!is_allowed_redirect_uri("http://localhost:8080@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("vscode://user@evil/cb"));
+        assert!(!is_allowed_redirect_uri("http://evil.com/cb"));
+
+        // Valid URIs
+        assert!(is_allowed_redirect_uri("https://client.example.com/oauth/callback"));
+        assert!(is_allowed_redirect_uri("https://client.example.com:8443/cb"));
+        assert!(is_allowed_redirect_uri("http://127.0.0.1:43123/callback"));
+        assert!(is_allowed_redirect_uri("http://localhost:3000/cb"));
+        assert!(is_allowed_redirect_uri("vscode://grexie.fortscan/callback"));
+    }
+
+    #[test]
+    fn oauth_fails_closed_on_unregistered_client_missing_params_and_enforces_token_cap() {
+        let _env_guard = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_s = db::now_epoch_s();
+        let (_, sess) = passkey::create_session("acct_oauth_cap", now_s, true, true).unwrap();
+
+        let verifier = "a".repeat(64);
+        let challenge = B64U.encode(Sha256::digest(verifier.as_bytes()));
+
+        // 1. Unregistered client_id MUST fail closed (FORTSCAN-004)
+        let (st_unreg, _) = approve_authorization(
+            &sess,
+            serde_json::to_vec(&json!({
+                "client_id": "unregistered_client",
+                "redirect_uri": "https://client.example.com/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_unreg, 400);
+
+        // 2. Register legitimate client
+        let (st_reg, reg_val) = register_client(
+            serde_json::to_vec(&json!({
+                "client_name": "Test MCP",
+                "redirect_uris": ["https://client.example.com/cb"]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_reg, 201);
+        let cid = reg_val["client_id"].as_str().unwrap().to_string();
+
+        // 3. Approve succeeds once and consumes one-time step-up
+        let (st_app, app_val) = approve_authorization(
+            &sess,
+            serde_json::to_vec(&json!({
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_app, 200);
+        let redirect_to = app_val["redirect_to"].as_str().unwrap();
+        let code = redirect_to.split("code=").nth(1).unwrap().to_string();
+
+        // Reusing same step-up session for a second approval fails 403
+        let (st_reuse, _) = approve_authorization(
+            &sess,
+            serde_json::to_vec(&json!({
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_reuse, 403);
+
+        // 4. Token exchange omitting redirect_uri or client_id fails 400 (FORTSCAN-004)
+        let (st_no_redir, _) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cid,
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_no_redir, 400);
+
+        // 5. Valid exchange succeeds once, replay fails 400
+        let (st_ok, tok_val) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_ok, 200);
+        assert!(tok_val["access_token"].as_str().unwrap().starts_with("fs_mcp_"));
+
+        let (st_replay, _) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_replay, 400);
+
+        // 6. Verify MAX_MCP_TOKENS (20) enforcement (FORTSCAN-018)
+        for i in 1..MAX_MCP_TOKENS {
+            let tid = format!("mcp_cap_{i}");
+            let rec = McpTokenRecord {
+                token_id: tid.clone(),
+                token_sha256: format!("{i:064x}"),
+                prefix: "fs_mcp_test...".to_string(),
+                account_id: "acct_oauth_cap".to_string(),
+                client_id: cid.clone(),
+                client_name: "Test MCP".to_string(),
+                scopes: vec!["read".into()],
+                created_at_s: now_s,
+                expires_at_s: now_s + 3600,
+                revoked: false,
+            };
+            db::put_json(TABLE_AUTH, "ACCTMCP#acct_oauth_cap", Some(&tid), &rec).unwrap();
+        }
+        let (_, sess2) = passkey::create_session("acct_oauth_cap", now_s, true, true).unwrap();
+        let (_, app2) = approve_authorization(
+            &sess2,
+            serde_json::to_vec(&json!({
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let code2 = app2["redirect_to"].as_str().unwrap().split("code=").nth(1).unwrap();
+        let (st_cap, cap_body) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code2,
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_cap, 409);
+        assert_eq!(cap_body["error"], "too_many_tokens");
+
+        // 7. Discovery metadata includes "deploy" scope, origin allowlist matches .com/.solid.grexie.com,
+        // and obfuscated IPv4 redirect URIs are blocked (`FORTSCAN-004`, `FORTSCAN-015`)
+        let prm = protected_resource_metadata("https://fortscan.grexie.com");
+        let asm = authorization_server_metadata("https://fortscan.grexie.com");
+        assert!(prm["scopes_supported"].as_array().unwrap().iter().any(|s| s == "deploy"));
+        assert!(asm["scopes_supported"].as_array().unwrap().iter().any(|s| s == "deploy"));
+        assert_eq!(
+            resolve_public_origin(Some("fortscan.solid.grexie.com")),
+            "https://fortscan.solid.grexie.com"
+        );
+        assert_eq!(
+            resolve_public_origin(Some("fortscan.grexie.dev")),
+            "https://fortscan.grexie.com"
+        );
+        for obf in [
+            "https://2130706433/cb",
+            "https://0x7f000001/cb",
+            "https://0177.0.0.1/cb",
+            "https://0x7f.0.0.1/cb",
+        ] {
+            assert!(!is_allowed_redirect_uri(obf), "expected obfuscated IP redirect blocked: {obf}");
+        }
+
+        // 8. Spamming 5,000 bogus codes MUST NOT flush consumed code tombstones
+        for i in 0..5000 {
+            let _ = exchange_token(
+                serde_json::to_vec(&json!({
+                    "grant_type": "authorization_code",
+                    "code": format!("fac_bogus_spam_{i}"),
+                    "client_id": cid,
+                    "redirect_uri": "https://client.example.com/cb",
+                    "code_verifier": verifier
+                }))
+                .unwrap()
+                .as_slice(),
+            );
+        }
+        let (st_still_used, _) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_still_used, 400);
+    }
 }

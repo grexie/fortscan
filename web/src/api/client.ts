@@ -2,7 +2,7 @@
  * Fortscan API & Archive RPC Client + Live WebSocket Manager.
  *
  * All Archive RPC calls go through Solid Hosted's `/rpc/*` cached proxy
- * (immutable 1-year edge headers on finalized blocks/txs/receipts; 1-2s SWR on tip).
+ * (bounded 5-minute edge headers on finalized blocks/txs/receipts; 1-2s SWR on tip).
  * Secondary indexes (contracts, holders, NFTs, tag32, commitments, nullifiers, verified sources)
  * come from `/api/v1/*` backed by the 10-table AWS DynamoDB index & `/sources` S3 VFS.
  */
@@ -365,28 +365,13 @@ export const fortscanApi = {
   },
 
   async getVerifiedSource(chainId: ChainId, address: string): Promise<VerifiedSourceBundle | null> {
-    let apiMeta: VerifiedSourceBundle | null = null;
     try {
-      const res = await fetchJson<VerifiedSourceBundle>(
+      return await fetchJson<VerifiedSourceBundle>(
         withChain(`/api/v1/sources/${encodeURIComponent(address)}`, chainId)
       );
-      if (res && res.files && Object.keys(res.files).length > 0) {
-        return res;
-      }
-      apiMeta = res;
     } catch {
-      // Fall through to embedded verified sources bundle
+      return null;
     }
-    if (chainId === 4314) {
-      try {
-        const all = await fetchJson<Record<string, VerifiedSourceBundle>>("/verified-sources.json");
-        const local = all[address.trim().toLowerCase()];
-        if (local) return apiMeta ? { ...local, ...apiMeta, files: local.files, abi: local.abi, layout: local.layout } : local;
-      } catch {
-        // ignore
-      }
-    }
-    return apiMeta;
   },
 
   async verifyContractSource(

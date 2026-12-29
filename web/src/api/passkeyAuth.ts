@@ -91,37 +91,11 @@ async function parseError(res: Response, fallback: string): Promise<string> {
   return `${fallback} (HTTP ${res.status})`;
 }
 
-const SESSION_STORAGE_KEY = "fortscan_dev_session_v1";
-
-function getStoredSessionToken(): string | null {
-  try {
-    const t = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-    return t && t.startsWith("fs_sess_") ? t : null;
-  } catch {
-    return null;
-  }
-}
-
-function setStoredSessionToken(token: string | null): void {
-  try {
-    if (token && token.startsWith("fs_sess_")) {
-      window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
-    } else {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
+// FORTSCAN-013: Passkey sessions rely strictly on the HttpOnly; SameSite=Strict
+// `__Host-fortscan_session` cookie — session tokens are NEVER stored in sessionStorage
+// or exposed to JavaScript.
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { accept: "application/json", ...extra };
-  const tok = getStoredSessionToken();
-  if (tok) {
-    headers["x-fortscan-session"] = tok;
-    headers["authorization"] = `Bearer ${tok}`;
-  }
-  return headers;
+  return { accept: "application/json", ...extra };
 }
 
 export async function fetchDevMe(): Promise<DevMeResponse | null> {
@@ -130,7 +104,6 @@ export async function fetchDevMe(): Promise<DevMeResponse | null> {
     headers: authHeaders(),
   });
   if (res.status === 401) {
-    setStoredSessionToken(null);
     return null;
   }
   if (!res.ok) {
@@ -140,7 +113,10 @@ export async function fetchDevMe(): Promise<DevMeResponse | null> {
   return data.authenticated ? data : null;
 }
 
-export async function registerPasskey(handle?: string): Promise<DevMeResponse> {
+export async function registerPasskey(
+  handle?: string,
+  options?: { purpose?: "register" | "oauth_approve" }
+): Promise<DevMeResponse> {
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error("WebAuthn Passkeys are not supported in this browser.");
   }
@@ -149,7 +125,10 @@ export async function registerPasskey(handle?: string): Promise<DevMeResponse> {
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ handle: handle?.trim() || undefined }),
+    body: JSON.stringify({
+      handle: handle?.trim() || undefined,
+      purpose: options?.purpose,
+    }),
   });
   if (!optRes.ok) {
     throw new Error(await parseError(optRes, "Failed to begin Passkey registration"));
@@ -193,17 +172,13 @@ export async function registerPasskey(handle?: string): Promise<DevMeResponse> {
   if (!verRes.ok) {
     throw new Error(await parseError(verRes, "Passkey registration verification failed"));
   }
-  const verData = await verRes.json().catch(() => null);
-  if (verData && typeof verData.session_token === "string") {
-    setStoredSessionToken(verData.session_token);
-  }
 
   const me = await fetchDevMe();
   if (!me) throw new Error("Passkey created, but session could not be established.");
   return me;
 }
 
-export async function loginPasskey(): Promise<DevMeResponse> {
+export async function loginPasskey(options?: { purpose?: "login" | "oauth_approve" }): Promise<DevMeResponse> {
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error("WebAuthn Passkeys are not supported in this browser.");
   }
@@ -212,7 +187,7 @@ export async function loginPasskey(): Promise<DevMeResponse> {
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json", accept: "application/json" },
-    body: "{}",
+    body: JSON.stringify({ purpose: options?.purpose ?? "login" }),
   });
   if (!optRes.ok) {
     throw new Error(await parseError(optRes, "Failed to begin Passkey sign-in"));
@@ -224,7 +199,7 @@ export async function loginPasskey(): Promise<DevMeResponse> {
       challenge: b64uToBytes(opts.challenge),
       rpId: opts.rpId,
       timeout: opts.timeout,
-      userVerification: opts.userVerification,
+      userVerification: opts.userVerification || "required",
       allowCredentials: [],
     },
   })) as PublicKeyCredential | null;
@@ -248,10 +223,6 @@ export async function loginPasskey(): Promise<DevMeResponse> {
   if (!verRes.ok) {
     throw new Error(await parseError(verRes, "Passkey sign-in verification failed"));
   }
-  const verData = await verRes.json().catch(() => null);
-  if (verData && typeof verData.session_token === "string") {
-    setStoredSessionToken(verData.session_token);
-  }
 
   const me = await fetchDevMe();
   if (!me) throw new Error("Passkey verified, but session could not be established.");
@@ -259,15 +230,12 @@ export async function loginPasskey(): Promise<DevMeResponse> {
 }
 
 export async function logoutPasskey(): Promise<void> {
-  try {
-    await fetch("/api/v1/dev/logout", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: authHeaders(),
-    });
-  } finally {
-    setStoredSessionToken(null);
-  }
+  await fetch("/api/v1/dev/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: authHeaders({ "content-type": "application/json" }),
+    body: "{}",
+  });
 }
 
 export async function createApiKey(

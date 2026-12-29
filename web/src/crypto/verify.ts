@@ -230,8 +230,8 @@ export function verifySupplySnapshotClientSide(
     schemaVersion,
     computedSupplyRoot: computed,
     computedSupplyRootV2: computedV2,
-    matchesReportedRoot: normReported ? computed === normReported : true,
-    matchesHeaderRoot: normHeader ? computed === normHeader : false,
+    matchesReportedRoot: normReported !== null && computed === normReported,
+    matchesHeaderRoot: normHeader !== null && computed === normHeader,
     invariantsPassed: checks.every((c) => c.passed),
     checks,
   };
@@ -313,13 +313,170 @@ export interface FinalityCertificateJson {
   attestations: FinalityAttestationJson[];
 }
 
+export interface FinalityVerificationExpected {
+  height?: number;
+  blockHash?: string;
+  supplyRoot?: string;
+  weightedSeats?: ReadonlyArray<{ validator: string; weight: number }>;
+  quorumWeight?: number;
+}
+
+export interface CommitteeForFinalityInput {
+  allow_weighted_bft_committee?: boolean;
+  frozen_fallback?: boolean;
+  committee_root?: string | null;
+  quorum_weight?: string | number | null;
+  seats?: ReadonlyArray<{
+    validator: string;
+    operator_id?: string;
+    weight: number;
+  }>;
+}
+
+/**
+ * Cryptographically recomputes Fortitude V13 FIP-109 weighted committee root matching
+ * `crates/fort-node/src/committee.rs::compute_weighted_committee_root` (`fort:bft:wcomm:v2:`)
+ * byte-for-byte:
+ * `SHA3-256("fort:bft:wcomm:v2:" || u32_le(seats.len) || sorted_by_validator(validator_32 || operator_id_32 || weight_u64_le))`
+ */
+export function computeWeightedCommitteeRoot(
+  seats: ReadonlyArray<{ validator: string; operator_id?: string; weight: number }>
+): string | null {
+  if (!Array.isArray(seats) || seats.length === 0) return null;
+  const decoded: Array<{ validatorBytes: Uint8Array; operatorBytes: Uint8Array; weight: bigint }> = [];
+  const seen = new Set<string>();
+  for (const s of seats) {
+    const valStr = typeof s.validator === "string" ? s.validator.trim() : "";
+    const wNum = Number(s.weight);
+    if (!valStr || !Number.isSafeInteger(wNum) || wNum <= 0) return null;
+    let validatorBytes: Uint8Array;
+    try {
+      validatorBytes = decodeFortAddress(valStr);
+    } catch {
+      return null;
+    }
+    const keyHex = bytesToHex(validatorBytes);
+    if (seen.has(keyHex)) return null; // duplicate validator rejected
+    seen.add(keyHex);
+
+    const opRaw = typeof s.operator_id === "string" ? s.operator_id.trim() : "";
+    let operatorBytes: Uint8Array;
+    try {
+      operatorBytes = opRaw.toLowerCase().startsWith("fort1")
+        ? decodeFortAddress(opRaw)
+        : hexToBytes(opRaw);
+    } catch {
+      return null;
+    }
+    if (operatorBytes.length !== 32) return null;
+
+    decoded.push({ validatorBytes, operatorBytes, weight: BigInt(wNum) });
+  }
+
+  decoded.sort((a, b) => {
+    for (let i = 0; i < 32; i++) {
+      if (a.validatorBytes[i] !== b.validatorBytes[i]) {
+        return a.validatorBytes[i] - b.validatorBytes[i];
+      }
+    }
+    return 0;
+  });
+
+  const chunks: Uint8Array[] = [te.encode("fort:bft:wcomm:v2:"), u32le(decoded.length)];
+  for (const d of decoded) {
+    chunks.push(d.validatorBytes, d.operatorBytes, u64le(d.weight));
+  }
+  return bytesToHex(sha3_256(concatBytes(...chunks)), true);
+}
+
+/**
+ * Selects validated weighted committee seats from `/committee` for client-side finality
+ * verification (`FORTSCAN-008`, `CODEX:FORTSCAN-002`, `EXPLORER-004`).
+ *
+ * Security invariants:
+ * - NEVER trusts RPC-supplied seat weights or validator subsets unless `committee_root` is
+ *   **cryptographically recomputed** from `seats` (`fort:bft:wcomm:v2:`) AND matched against
+ *   a pinned `trustedCommitteeRoots` checkpoint (preventing a compromised RPC from returning
+ *   `[{ V1, weight: 1_000_000 }]` or `[{ V1, 1 }]` to collapse a 3-of-4 quorum into 1-of-4!).
+ * - When `trustedCommitteeRoots` is empty or does not match the recomputed root, returns `{}`
+ *   so verification strictly enforces uniform 1-vote-per-validator supermajority over the FULL
+ *   `pinnedValidators` roster.
+ * - Requires `recomputedRoot` to match `headerCommitteeRoot` (when provided) and `committee.committee_root`.
+ */
+export function selectCommitteeForFinality(
+  committee: CommitteeForFinalityInput | null | undefined,
+  _pinnedValidators: readonly string[],
+  headerCommitteeRoot?: string | number[] | null,
+  trustedCommitteeRoots: readonly string[] = []
+): Pick<FinalityVerificationExpected, "weightedSeats" | "quorumWeight"> {
+  if (!committee || committee.frozen_fallback || !committee.allow_weighted_bft_committee) {
+    return {};
+  }
+  const seats = committee.seats;
+  if (!Array.isArray(seats) || seats.length === 0) {
+    return {};
+  }
+
+  const pinnedRoots = new Set(
+    trustedCommitteeRoots.map((r) => normalizeHex(r, false)).filter((h) => h.length === 64)
+  );
+  // Fail closed to full pinnedValidators equal-weight quorum whenever no committee root is pinned!
+  if (pinnedRoots.size === 0) {
+    return {};
+  }
+
+  const recomputed = computeWeightedCommitteeRoot(seats);
+  if (!recomputed) {
+    return {};
+  }
+  const recomputedNorm = normalizeHex(recomputed, false);
+  if (!pinnedRoots.has(recomputedNorm)) {
+    return {};
+  }
+
+  if (committee.committee_root) {
+    const reportedNorm = normalizeHex(committee.committee_root, false);
+    if (reportedNorm !== recomputedNorm) {
+      return {};
+    }
+  }
+  if (headerCommitteeRoot) {
+    const hdrRootNorm = normalizeHex(headerCommitteeRoot, false);
+    if (!hdrRootNorm || hdrRootNorm !== recomputedNorm) {
+      return {};
+    }
+  }
+
+  const validSeats: Array<{ validator: string; weight: number }> = [];
+  for (const s of seats) {
+    const w = Math.floor(Number(s.weight));
+    const val = typeof s.validator === "string" ? s.validator.trim() : "";
+    if (!val || !Number.isSafeInteger(w) || w <= 0) {
+      return {};
+    }
+    validSeats.push({ validator: val, weight: w });
+  }
+
+  const parsedQuorum = Number(committee.quorum_weight ?? 0);
+  return {
+    weightedSeats: validSeats,
+    quorumWeight: Number.isFinite(parsedQuorum) && parsedQuorum > 0 ? Math.floor(parsedQuorum) : undefined,
+  };
+}
+
 export interface FinalityVerificationResult {
   valid: boolean;
+  quorumMode: "pinned-roster" | "epoch-weighted" | "unconfigured";
   verifiedSigners: string[];
   failedSigners: Array<{ validator: string; reason: string }>;
   quorumRequired: number;
+  verifiedWeight: number;
+  quorumWeightRequired: number;
   stateRootRecomputed: string;
   stateRootMatches: boolean;
+  heightMatches: boolean;
+  blockHashMatches: boolean;
+  supplyRootMatches: boolean;
   reason?: string;
 }
 
@@ -337,10 +494,44 @@ function toBytes(v: string | number[] | Uint8Array): Uint8Array {
 export function verifyFinalityCertificateClientSide(
   cert: FinalityCertificateJson,
   expectedChainId: number,
-  trustedValidators: readonly string[] = MARANAIA_TRUSTED_VALIDATORS
+  trustedValidators: readonly string[] = MARANAIA_TRUSTED_VALIDATORS,
+  expected?: FinalityVerificationExpected
 ): FinalityVerificationResult {
-  const quorumRequired =
-    trustedValidators.length > 0 ? Math.floor((trustedValidators.length * 2) / 3) + 1 : 3;
+  const useWeighted = Boolean(expected?.weightedSeats && expected.weightedSeats.length > 0);
+  const weightByValidator = new Map<string, number>();
+  let totalWeight = 0;
+  let duplicateValidatorDetected = false;
+  if (useWeighted) {
+    for (const s of expected!.weightedSeats!) {
+      const key = s.validator.trim().toLowerCase();
+      const w = Math.floor(Number(s.weight));
+      if (!key || !Number.isSafeInteger(w) || w <= 0) {
+        continue;
+      }
+      if (weightByValidator.has(key)) {
+        duplicateValidatorDetected = true;
+        break;
+      }
+      weightByValidator.set(key, w);
+      totalWeight += w;
+    }
+  } else {
+    for (const v of trustedValidators) {
+      const key = v.trim().toLowerCase();
+      if (key && !weightByValidator.has(key)) {
+        weightByValidator.set(key, 1);
+        totalWeight += 1;
+      }
+    }
+  }
+
+  const strictBftQuorum = (n: number) => Math.floor((n * 2) / 3) + 1;
+  const quorumWeightRequired = useWeighted
+    ? Math.max(expected?.quorumWeight ?? 0, strictBftQuorum(totalWeight))
+    : totalWeight > 0
+      ? strictBftQuorum(totalWeight)
+      : 0;
+  const quorumRequired = useWeighted ? quorumWeightRequired : quorumWeightRequired;
 
   const accountsRoot = toBytes(cert.accounts_root);
   const noteRoot = toBytes(cert.note_root);
@@ -356,14 +547,75 @@ export function verifyFinalityCertificateClientSide(
     recomputedState.length === declaredStateRoot.length &&
     recomputedState.every((b, i) => b === declaredStateRoot[i]);
 
+  const heightMatches =
+    expected?.height === undefined ? true : Number(cert.height) === Number(expected.height);
+  const certBlockHashHex = normalizeHex(cert.block_hash, true);
+  const blockHashMatches =
+    expected?.blockHash === undefined
+      ? true
+      : certBlockHashHex === normalizeHex(expected.blockHash, true);
+  const certSupplyRootHex = cert.supply_root ? normalizeHex(cert.supply_root, true) : "";
+  const supplyRootMatches =
+    expected?.supplyRoot === undefined
+      ? true
+      : Boolean(certSupplyRootHex) && certSupplyRootHex === normalizeHex(expected.supplyRoot, true);
+
+  // Fail closed when duplicate validator entries are supplied in weightedSeats (`FORTSCAN-008`)
+  if (duplicateValidatorDetected) {
+    return {
+      valid: false,
+      quorumMode: "epoch-weighted",
+      verifiedSigners: [],
+      failedSigners: [],
+      quorumRequired: 0,
+      verifiedWeight: 0,
+      quorumWeightRequired: 0,
+      stateRootRecomputed,
+      stateRootMatches,
+      heightMatches,
+      blockHashMatches,
+      supplyRootMatches,
+      reason: "Duplicate validator address in weightedSeats is disallowed (fail-closed)",
+    };
+  }
+
+  // Fail closed when no trusted validator roster is pinned (FORTSCAN-008, EXPLORER-004)
+  if (weightByValidator.size === 0 || totalWeight === 0) {
+    return {
+      valid: false,
+      quorumMode: "unconfigured",
+      verifiedSigners: [],
+      failedSigners: [],
+      quorumRequired: 0,
+      verifiedWeight: 0,
+      quorumWeightRequired: 0,
+      stateRootRecomputed,
+      stateRootMatches,
+      heightMatches,
+      blockHashMatches,
+      supplyRootMatches,
+      reason: "No pinned trusted validator roster configured for this network (fail-closed)",
+    };
+  }
+
+  const quorumMode: "pinned-roster" | "epoch-weighted" = useWeighted
+    ? "epoch-weighted"
+    : "pinned-roster";
+
   if (cert.chain_id !== expectedChainId) {
     return {
       valid: false,
+      quorumMode,
       verifiedSigners: [],
       failedSigners: [],
       quorumRequired,
+      verifiedWeight: 0,
+      quorumWeightRequired,
       stateRootRecomputed,
       stateRootMatches,
+      heightMatches,
+      blockHashMatches,
+      supplyRootMatches,
       reason: `chain_id mismatch: expected ${expectedChainId}, got ${cert.chain_id}`,
     };
   }
@@ -388,10 +640,10 @@ export function verifyFinalityCertificateClientSide(
   const ckptDigest = sha3_256(concatBytes(...digestParts));
   const sigContext = te.encode("fort:sig:v1");
 
-  const trustedSet = new Set(trustedValidators.map((v) => v.toLowerCase()));
   const seen = new Set<string>();
   const verifiedSigners: string[] = [];
   const failedSigners: Array<{ validator: string; reason: string }> = [];
+  let verifiedWeight = 0;
 
   for (const att of cert.attestations || []) {
     const valNorm = att.validator.toLowerCase();
@@ -399,7 +651,8 @@ export function verifyFinalityCertificateClientSide(
       failedSigners.push({ validator: att.validator, reason: "duplicate signer" });
       continue;
     }
-    if (trustedSet.size > 0 && !trustedSet.has(valNorm)) {
+    const weight = weightByValidator.get(valNorm);
+    if (!weight) {
       failedSigners.push({ validator: att.validator, reason: "not in pinned committee" });
       continue;
     }
@@ -415,7 +668,7 @@ export function verifyFinalityCertificateClientSide(
         failedSigners.push({ validator: att.validator, reason: "pubkey does not derive validator address" });
         continue;
       }
-      // Verify FIPS 204 ML-DSA-65 signature with Fortitude domain context `fort:sig:v1`
+      // Strictly enforce FIPS 204 ML-DSA-65 domain context framing `fort:sig:v1` (NO unframed fallback!)
       let ok = false;
       try {
         const framed = getMessage(ckptDigest, sigContext);
@@ -423,18 +676,12 @@ export function verifyFinalityCertificateClientSide(
       } catch {
         ok = false;
       }
-      if (!ok) {
-        try {
-          ok = ml_dsa65.verify(pk, ckptDigest, sig);
-        } catch {
-          ok = false;
-        }
-      }
       if (ok) {
         seen.add(valNorm);
         verifiedSigners.push(att.validator);
+        verifiedWeight += weight;
       } else {
-        failedSigners.push({ validator: att.validator, reason: "ML-DSA-65 signature check failed" });
+        failedSigners.push({ validator: att.validator, reason: "ML-DSA-65 fort:sig:v1 signature check failed" });
       }
     } catch (err) {
       failedSigners.push({
@@ -444,17 +691,37 @@ export function verifyFinalityCertificateClientSide(
     }
   }
 
-  const valid = verifiedSigners.length >= quorumRequired;
+  const quorumMet = verifiedWeight >= quorumWeightRequired;
+  const valid =
+    stateRootMatches && heightMatches && blockHashMatches && supplyRootMatches && quorumMet;
+
+  let reason: string | undefined;
+  if (!stateRootMatches) {
+    reason = "state_root does not match SHA3-256(fort:state:v1: || accounts || note || nullifier)";
+  } else if (!heightMatches) {
+    reason = `certificate height ${cert.height} does not match expected block height ${expected?.height}`;
+  } else if (!blockHashMatches) {
+    reason = "certificate block_hash does not match displayed block header hash";
+  } else if (!supplyRootMatches) {
+    reason = "certificate supply_root does not match recomputed FIP-104 supply_root";
+  } else if (!quorumMet) {
+    reason = `verified ${verifiedWeight}/${quorumWeightRequired} required quorum ${useWeighted ? "weight" : "signers"}`;
+  }
+
   return {
     valid,
+    quorumMode,
     verifiedSigners,
     failedSigners,
     quorumRequired,
+    verifiedWeight,
+    quorumWeightRequired,
     stateRootRecomputed,
     stateRootMatches,
-    reason: valid
-      ? undefined
-      : `verified ${verifiedSigners.length}/${quorumRequired} quorum signers`,
+    heightMatches,
+    blockHashMatches,
+    supplyRootMatches,
+    reason,
   };
 }
 

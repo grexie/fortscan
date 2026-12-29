@@ -99,7 +99,11 @@ export function extractRecentTxsFromBlocks(blocks: BlockRpc[]): RecentTxSummary[
         const s = tx.kind.Shielded;
         nullifierCount = s.nullifiers?.length ?? 0;
         outputCount = s.output_commitments?.length ?? 0;
-        fee = String(s.fee ?? fee);
+        // Preserve non-zero sponsored rcpt.gas_paid instead of overwriting with s.fee == "0" (FORTSCAN-016)
+        const sFeeStr = s.fee !== undefined && s.fee !== null ? String(s.fee) : "";
+        if ((fee === "0" || !fee) && sFeeStr && sFeeStr !== "0") {
+          fee = sFeeStr;
+        }
         targetContract = s.target_contract ?? rcpt?.deployed_contract ?? undefined;
         const payloadHex = normalizeHex(s.payload, false);
         if (payloadHex.length >= 8) {

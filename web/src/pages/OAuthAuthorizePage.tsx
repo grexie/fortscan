@@ -19,6 +19,8 @@ export const OAuthAuthorizePage: React.FC = () => {
   const codeChallengeMethod = searchParams.get("code_challenge_method") || "S256";
 
   const [clientName, setClientName] = useState("MCP Client");
+  const [clientFound, setClientFound] = useState(false);
+  const [registeredRedirects, setRegisteredRedirects] = useState<string[]>([]);
   const [devMe, setDevMe] = useState<DevMeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -35,7 +37,14 @@ export const OAuthAuthorizePage: React.FC = () => {
           fetchDevMe().catch(() => null),
         ]);
         if (!active) return;
-        if (cli?.client_name) setClientName(cli.client_name);
+        if (cli?.found) {
+          setClientFound(true);
+          setClientName(cli.client_name || "MCP Client");
+          setRegisteredRedirects(Array.isArray(cli.redirect_uris) ? cli.redirect_uris : []);
+        } else {
+          setClientFound(false);
+          setRegisteredRedirects([]);
+        }
         setDevMe(me);
       } finally {
         if (active) setLoading(false);
@@ -46,7 +55,10 @@ export const OAuthAuthorizePage: React.FC = () => {
     };
   }, [clientId]);
 
-  const missingParams = !redirectUri || !codeChallenge;
+  const redirectRegistered =
+    clientFound && registeredRedirects.some((u) => u === redirectUri);
+  const missingParams = !clientId || !redirectUri || !codeChallenge;
+  const invalidClientOrRedirect = !loading && (!clientFound || !redirectRegistered);
 
   const completeApprove = async () => {
     const res = await approveOAuth({
@@ -63,11 +75,9 @@ export const OAuthAuthorizePage: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      // Always enforce a fresh Passkey ceremony for MCP authorization
-      if (!devMe || !devMe.fresh_passkey_ceremony) {
-        const me = await loginPasskey();
-        setDevMe(me);
-      }
+      // FORTSCAN-004: Always enforce a dedicated WebAuthn UV step-up ceremony on OAuth approval
+      const me = await loginPasskey({ purpose: "oauth_approve" });
+      setDevMe(me);
       await completeApprove();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Passkey authorization failed");
@@ -79,7 +89,7 @@ export const OAuthAuthorizePage: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      const me = await loginPasskey();
+      const me = await loginPasskey({ purpose: "oauth_approve" });
       setDevMe(me);
       await completeApprove();
     } catch (err) {
@@ -93,7 +103,9 @@ export const OAuthAuthorizePage: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      const me = await registerPasskey(newHandle);
+      // FORTSCAN-004 / FORTSCAN-010: pass explicit `purpose: "oauth_approve"` so registration UV
+      // authorizes the one-time OAuth approval step cleanly without failing 403.
+      const me = await registerPasskey(newHandle, { purpose: "oauth_approve" });
       setDevMe(me);
       await completeApprove();
     } catch (err) {
@@ -150,18 +162,24 @@ export const OAuthAuthorizePage: React.FC = () => {
 
           {missingParams ? (
             <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
-              Invalid OAuth authorization request: missing <code>redirect_uri</code> or PKCE{" "}
-              <code>code_challenge</code> (S256). Launch authentication from your MCP client.
+              Invalid OAuth authorization request: missing <code>client_id</code>,{" "}
+              <code>redirect_uri</code>, or PKCE <code>code_challenge</code> (S256). Launch
+              authentication from your MCP client.
             </div>
           ) : loading ? (
             <div className="py-4 text-center text-[#71717A]">Checking Passkey session...</div>
+          ) : invalidClientOrRedirect ? (
+            <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
+              Blocked: unregistered OAuth <code>client_id</code> or mismatched{" "}
+              <code>redirect_uri</code>. Register the client via <code>/oauth/register</code> first.
+            </div>
           ) : (
             <>
               {devMe && (
                 <div className="rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-3 py-2 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
                   Signed in as <strong>{devMe.account.handle}</strong> (
-                  <code>{devMe.account.account_id}</code>)
-                  {!devMe.fresh_passkey_ceremony && " — Passkey confirmation required to approve."}
+                  <code>{devMe.account.account_id}</code>) — dedicated Passkey UV confirmation is
+                  required to approve MCP access.
                 </div>
               )}
 
@@ -179,11 +197,7 @@ export const OAuthAuthorizePage: React.FC = () => {
                   className="fs-btn-primary w-full justify-center py-2.5"
                 >
                   <Fingerprint className="h-4 w-4" />
-                  {busy
-                    ? "Authorizing..."
-                    : devMe?.fresh_passkey_ceremony
-                      ? "Approve & Connect MCP"
-                      : "Confirm with Passkey & Authorize MCP"}
+                  {busy ? "Authorizing..." : "Confirm with Passkey & Authorize MCP"}
                 </button>
 
                 {devMe && (

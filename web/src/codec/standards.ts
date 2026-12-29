@@ -4,7 +4,13 @@
  */
 
 import type { RawForcAbiDocument, RawForcAbiEntry } from "../api/types";
-import { type AbiMethod, canonicalizeType, fip4SelectorHex } from "./fip4";
+import {
+  type AbiMethod,
+  canonicalizeType,
+  fip4SelectorHex,
+  parseCanonicalFip4Signature,
+  parseCanonicalFip4Type,
+} from "./fip4";
 
 export type StandardPrivacyClass = "public-holders" | "shielded-l2" | "settlement" | "infrastructure";
 
@@ -219,7 +225,7 @@ export const FRC20_ABI: AbiMethod[] = [
 export const FRC721_ABI: AbiMethod[] = [
   { name: "name", mutability: "view", inputs: [], outputs: [{ name: "name", type: "string" }] },
   { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
-  { name: "totalSupply", mutability: "view", inputs: [], outputs: [{ name: "supply", type: "uint256" }] },
+  { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
   {
     name: "balanceOf",
     mutability: "view",
@@ -233,10 +239,43 @@ export const FRC721_ABI: AbiMethod[] = [
     outputs: [{ name: "owner", type: "tag32" }],
   },
   {
+    name: "getApproved",
+    mutability: "view",
+    inputs: [{ name: "tokenId", type: "uint256" }],
+    outputs: [{ name: "approved", type: "tag32" }],
+  },
+  {
+    name: "isApprovedForAll",
+    mutability: "view",
+    inputs: [
+      { name: "owner", type: "tag32" },
+      { name: "operator", type: "tag32" },
+    ],
+    outputs: [{ name: "approved", type: "bool" }],
+  },
+  {
     name: "tokenURI",
     mutability: "view",
     inputs: [{ name: "tokenId", type: "uint256" }],
     outputs: [{ name: "uri", type: "string" }],
+  },
+  {
+    name: "approve",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "approved", type: "tag32" },
+      { name: "tokenId", type: "uint256" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "setApprovalForAll",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "operator", type: "tag32" },
+      { name: "approved", type: "bool" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
   },
   {
     name: "transferFrom",
@@ -246,7 +285,153 @@ export const FRC721_ABI: AbiMethod[] = [
       { name: "to", type: "tag32" },
       { name: "tokenId", type: "uint256" },
     ],
-    outputs: [],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "mint",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "to", type: "tag32" },
+      { name: "tokenId", type: "uint256" },
+      { name: "uri", type: "string" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+];
+
+export const FRC1155_ABI: AbiMethod[] = [
+  {
+    name: "balanceOf",
+    mutability: "view",
+    inputs: [
+      { name: "account", type: "tag32" },
+      { name: "id", type: "uint256" },
+    ],
+    outputs: [{ name: "balance", type: "uint256" }],
+  },
+  {
+    name: "balanceOfBatch",
+    mutability: "view",
+    inputs: [
+      { name: "accounts", type: "tag32[]" },
+      { name: "ids", type: "uint256[]" },
+    ],
+    outputs: [{ name: "balances", type: "uint256[]" }],
+  },
+  {
+    name: "isApprovedForAll",
+    mutability: "view",
+    inputs: [
+      { name: "account", type: "tag32" },
+      { name: "operator", type: "tag32" },
+    ],
+    outputs: [{ name: "approved", type: "bool" }],
+  },
+  {
+    name: "uri",
+    mutability: "view",
+    inputs: [{ name: "id", type: "uint256" }],
+    outputs: [{ name: "uri", type: "string" }],
+  },
+  {
+    name: "setApprovalForAll",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "operator", type: "tag32" },
+      { name: "approved", type: "bool" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "safeTransferFrom",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "from", type: "tag32" },
+      { name: "to", type: "tag32" },
+      { name: "id", type: "uint256" },
+      { name: "amount", type: "uint256" },
+      { name: "data", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "safeBatchTransferFrom",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "from", type: "tag32" },
+      { name: "to", type: "tag32" },
+      { name: "ids", type: "uint256[]" },
+      { name: "amounts", type: "uint256[]" },
+      { name: "data", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "mint",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "to", type: "tag32" },
+      { name: "id", type: "uint256" },
+      { name: "amount", type: "uint256" },
+      { name: "tokenUri", type: "string" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+];
+
+export const FRC4626_ABI: AbiMethod[] = [
+  ...FRC20_ABI,
+  { name: "asset", mutability: "view", inputs: [], outputs: [{ name: "asset", type: "tag32" }] },
+  { name: "totalAssets", mutability: "view", inputs: [], outputs: [{ name: "assets", type: "uint256" }] },
+  {
+    name: "convertToShares",
+    mutability: "view",
+    inputs: [{ name: "assets", type: "uint256" }],
+    outputs: [{ name: "shares", type: "uint256" }],
+  },
+  {
+    name: "convertToAssets",
+    mutability: "view",
+    inputs: [{ name: "shares", type: "uint256" }],
+    outputs: [{ name: "assets", type: "uint256" }],
+  },
+  {
+    name: "deposit",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "assets", type: "uint256" },
+      { name: "receiver", type: "tag32" },
+    ],
+    outputs: [{ name: "shares", type: "uint256" }],
+  },
+  {
+    name: "mint",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "shares", type: "uint256" },
+      { name: "receiver", type: "tag32" },
+    ],
+    outputs: [{ name: "assets", type: "uint256" }],
+  },
+  {
+    name: "withdraw",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "assets", type: "uint256" },
+      { name: "receiver", type: "tag32" },
+      { name: "owner", type: "tag32" },
+    ],
+    outputs: [{ name: "shares", type: "uint256" }],
+  },
+  {
+    name: "redeem",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "shares", type: "uint256" },
+      { name: "receiver", type: "tag32" },
+      { name: "owner", type: "tag32" },
+    ],
+    outputs: [{ name: "assets", type: "uint256" }],
   },
 ];
 
@@ -255,7 +440,10 @@ export const FRC34_ABI: AbiMethod[] = [
   { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
   { name: "decimals", mutability: "view", inputs: [], outputs: [{ name: "decimals", type: "u8" }] },
   { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
+  { name: "domainSeparator", mutability: "view", inputs: [], outputs: [{ name: "domainSep", type: "bytes32" }] },
   { name: "totalSupply", mutability: "view", inputs: [], outputs: [{ name: "supply", type: "uint128" }] },
+  { name: "maxSupply", mutability: "view", inputs: [], outputs: [{ name: "maxSupply", type: "uint128" }] },
+  { name: "minterCommitment", mutability: "view", inputs: [], outputs: [{ name: "minter", type: "bytes32" }] },
   { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
   { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
   {
@@ -271,17 +459,33 @@ export const FRC34_ABI: AbiMethod[] = [
     outputs: [{ name: "spent", type: "bool" }],
   },
   {
+    name: "shieldedMint",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "amount", type: "uint128" },
+      { name: "minterComm", type: "bytes32" },
+      { name: "mintNf", type: "bytes32" },
+      { name: "outCm0", type: "bytes32" },
+      { name: "outCm1", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
     name: "shieldedTransfer",
     mutability: "shielded",
     inputs: [
+      { name: "domainSep", type: "bytes32" },
       { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier0", type: "bytes32" },
-      { name: "nullifier1", type: "bytes32" },
-      { name: "outCommitment0", type: "bytes32" },
-      { name: "outCommitment1", type: "bytes32" },
-      { name: "outStealthTag0", type: "bytes32" },
-      { name: "outStealthTag1", type: "bytes32" },
-      { name: "encryptedPayload", type: "bytes" },
+      { name: "nf0", type: "bytes32" },
+      { name: "nf1", type: "bytes32" },
+      { name: "outCm0", type: "bytes32" },
+      { name: "outCm1", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
       { name: "zkProof", type: "bytes" },
     ],
     outputs: [{ name: "ok", type: "bool" }],
@@ -291,14 +495,14 @@ export const FRC34_ABI: AbiMethod[] = [
     name: "shieldedBurn",
     mutability: "shielded",
     inputs: [
+      { name: "domainSep", type: "bytes32" },
       { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier0", type: "bytes32" },
-      { name: "nullifier1", type: "bytes32" },
-      { name: "changeCommitment", type: "bytes32" },
-      { name: "changeStealthTag", type: "bytes32" },
+      { name: "nf0", type: "bytes32" },
+      { name: "nf1", type: "bytes32" },
+      { name: "changeCm", type: "bytes32" },
       { name: "burnAmount", type: "uint128" },
-      { name: "burnReceipt", type: "bytes32" },
-      { name: "encryptedChange", type: "bytes" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
       { name: "zkProof", type: "bytes" },
     ],
     outputs: [{ name: "ok", type: "bool" }],
@@ -308,45 +512,259 @@ export const FRC34_ABI: AbiMethod[] = [
 export const FRC734_ABI: AbiMethod[] = [
   { name: "name", mutability: "view", inputs: [], outputs: [{ name: "name", type: "string" }] },
   { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
-  { name: "totalSupply", mutability: "view", inputs: [], outputs: [{ name: "supply", type: "uint256" }] },
-  { name: "shieldedRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
+  { name: "domainSeparator", mutability: "view", inputs: [], outputs: [{ name: "domainSep", type: "bytes32" }] },
+  { name: "totalMinted", mutability: "view", inputs: [], outputs: [{ name: "totalMinted", type: "u64" }] },
+  { name: "totalBurned", mutability: "view", inputs: [], outputs: [{ name: "totalBurned", type: "u64" }] },
+  { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
   {
-    name: "shieldedTransferNft",
+    name: "isValidRoot",
+    mutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "valid", type: "bool" }],
+  },
+  {
+    name: "isNullified",
+    mutability: "view",
+    inputs: [{ name: "nullifier", type: "bytes32" }],
+    outputs: [{ name: "spent", type: "bool" }],
+  },
+  {
+    name: "isTokenMinted",
+    mutability: "view",
+    inputs: [{ name: "tokenIdHash", type: "bytes32" }],
+    outputs: [{ name: "minted", type: "bool" }],
+  },
+  {
+    name: "tokenURI",
+    mutability: "view",
+    inputs: [{ name: "tokenIdHash", type: "bytes32" }],
+    outputs: [{ name: "uri", type: "string" }],
+  },
+  {
+    name: "shieldedMintNFT",
     mutability: "shielded",
     inputs: [
-      { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier", type: "bytes32" },
-      { name: "newCommitment", type: "bytes32" },
+      { name: "domainSep", type: "bytes32" },
+      { name: "minterComm", type: "bytes32" },
+      { name: "tokenIdHash", type: "bytes32" },
+      { name: "outCm", type: "bytes32" },
+      { name: "uri", type: "string" },
+      { name: "auxHash", type: "bytes32" },
       { name: "encryptedNote", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "shieldedTransferNFT",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "anchorRoot", type: "bytes32" },
+      { name: "nf", type: "bytes32" },
+      { name: "outCm", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNote", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "shieldedBurnNFT",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "anchorRoot", type: "bytes32" },
+      { name: "nf", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+];
+
+export const FRC3455_ABI: AbiMethod[] = [
+  { name: "name", mutability: "view", inputs: [], outputs: [{ name: "name", type: "string" }] },
+  { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
+  { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
+  { name: "domainSeparator", mutability: "view", inputs: [], outputs: [{ name: "domainSep", type: "bytes32" }] },
+  { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
+  {
+    name: "totalSupplyOf",
+    mutability: "view",
+    inputs: [{ name: "tokenClassHash", type: "bytes32" }],
+    outputs: [{ name: "supply", type: "uint128" }],
+  },
+  {
+    name: "uri",
+    mutability: "view",
+    inputs: [{ name: "tokenClassHash", type: "bytes32" }],
+    outputs: [{ name: "uri", type: "string" }],
+  },
+  {
+    name: "isValidRoot",
+    mutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "valid", type: "bool" }],
+  },
+  {
+    name: "isNullified",
+    mutability: "view",
+    inputs: [{ name: "nullifier", type: "bytes32" }],
+    outputs: [{ name: "spent", type: "bool" }],
+  },
+  {
+    name: "shieldedTransferSingle",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "anchorRoot", type: "bytes32" },
+      { name: "nf0", type: "bytes32" },
+      { name: "nf1", type: "bytes32" },
+      { name: "outCm0", type: "bytes32" },
+      { name: "outCm1", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+];
+
+export const FRC2634_ABI: AbiMethod[] = [
+  { name: "domainSeparator", mutability: "view", inputs: [], outputs: [{ name: "domainSep", type: "bytes32" }] },
+  { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
+  { name: "totalPermitsConsumed", mutability: "view", inputs: [], outputs: [{ name: "count", type: "u64" }] },
+  {
+    name: "isValidRoot",
+    mutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "valid", type: "bool" }],
+  },
+  {
+    name: "isNullified",
+    mutability: "view",
+    inputs: [{ name: "nullifier", type: "bytes32" }],
+    outputs: [{ name: "spent", type: "bool" }],
+  },
+  {
+    name: "permitDeadline",
+    mutability: "view",
+    inputs: [{ name: "permitCm", type: "bytes32" }],
+    outputs: [{ name: "deadline", type: "u64" }],
+  },
+  {
+    name: "shieldedPermit",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "ownerCommit", type: "bytes32" },
+      { name: "permitNf", type: "bytes32" },
+      { name: "permitCm", type: "bytes32" },
+      { name: "deadlineHeight", type: "u64" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedPermit", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
+    ],
+    outputs: [{ name: "ok", type: "bool" }],
+  },
+  {
+    name: "shieldedConsumePermit",
+    mutability: "shielded",
+    inputs: [
+      { name: "domainSep", type: "bytes32" },
+      { name: "anchorRoot", type: "bytes32" },
+      { name: "consumeNf", type: "bytes32" },
+      { name: "spendCommit", type: "bytes32" },
+      { name: "minBlock", type: "u64" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedReceipt", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
     ],
     outputs: [{ name: "ok", type: "bool" }],
   },
 ];
 
 export const FRC4634_ABI: AbiMethod[] = [
-  ...FRC34_ABI,
-  { name: "totalAssets", mutability: "view", inputs: [], outputs: [{ name: "assets", type: "uint256" }] },
+  { name: "name", mutability: "view", inputs: [], outputs: [{ name: "name", type: "string" }] },
+  { name: "symbol", mutability: "view", inputs: [], outputs: [{ name: "symbol", type: "string" }] },
+  { name: "decimals", mutability: "view", inputs: [], outputs: [{ name: "decimals", type: "u8" }] },
+  { name: "iconUrl", mutability: "view", inputs: [], outputs: [{ name: "url", type: "string" }] },
+  { name: "domainSeparator", mutability: "view", inputs: [], outputs: [{ name: "domainSep", type: "bytes32" }] },
+  { name: "asset", mutability: "view", inputs: [], outputs: [{ name: "asset", type: "bytes32" }] },
+  { name: "totalAssets", mutability: "view", inputs: [], outputs: [{ name: "assets", type: "uint128" }] },
+  { name: "totalShares", mutability: "view", inputs: [], outputs: [{ name: "shares", type: "uint128" }] },
+  { name: "merkleRoot", mutability: "view", inputs: [], outputs: [{ name: "root", type: "bytes32" }] },
+  { name: "nextLeafIndex", mutability: "view", inputs: [], outputs: [{ name: "index", type: "u64" }] },
+  {
+    name: "convertToShares",
+    mutability: "view",
+    inputs: [{ name: "assets", type: "uint256" }],
+    outputs: [{ name: "shares", type: "uint256" }],
+  },
+  {
+    name: "convertToAssets",
+    mutability: "view",
+    inputs: [{ name: "shares", type: "uint256" }],
+    outputs: [{ name: "assets", type: "uint256" }],
+  },
+  {
+    name: "isValidRoot",
+    mutability: "view",
+    inputs: [{ name: "root", type: "bytes32" }],
+    outputs: [{ name: "valid", type: "bool" }],
+  },
+  {
+    name: "isNullified",
+    mutability: "view",
+    inputs: [{ name: "nullifier", type: "bytes32" }],
+    outputs: [{ name: "spent", type: "bool" }],
+  },
+  {
+    name: "redeemClaimAssets",
+    mutability: "view",
+    inputs: [{ name: "claimCommitment", type: "bytes32" }],
+    outputs: [{ name: "assets", type: "uint128" }],
+  },
   {
     name: "shieldedDeposit",
     mutability: "shielded",
     inputs: [
-      { name: "assets", type: "uint256" },
-      { name: "shareCommitment", type: "bytes32" },
-      { name: "encryptedNote", type: "bytes" },
+      { name: "domainSep", type: "bytes32" },
+      { name: "stewardComm", type: "bytes32" },
+      { name: "depositNf", type: "bytes32" },
+      { name: "assets", type: "uint128" },
+      { name: "sharesOut", type: "uint128" },
+      { name: "minSharesOut", type: "uint128" },
+      { name: "shareCm0", type: "bytes32" },
+      { name: "shareCm1", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
     ],
-    outputs: [{ name: "ok", type: "bool" }],
+    outputs: [{ name: "shares", type: "uint128" }],
   },
   {
     name: "shieldedRedeem",
     mutability: "shielded",
     inputs: [
+      { name: "domainSep", type: "bytes32" },
       { name: "anchorRoot", type: "bytes32" },
-      { name: "nullifier", type: "bytes32" },
-      { name: "changeCommitment", type: "bytes32" },
-      { name: "shares", type: "uint256" },
-      { name: "encryptedChange", type: "bytes" },
+      { name: "nf0", type: "bytes32" },
+      { name: "nf1", type: "bytes32" },
+      { name: "changeCm", type: "bytes32" },
+      { name: "sharesToRedeem", type: "uint128" },
+      { name: "minAssetsOut", type: "uint128" },
+      { name: "claimCommitment", type: "bytes32" },
+      { name: "auxHash", type: "bytes32" },
+      { name: "encryptedNotes", type: "bytes" },
+      { name: "zkProof", type: "bytes" },
     ],
-    outputs: [{ name: "ok", type: "bool" }],
+    outputs: [{ name: "assets", type: "uint128" }],
   },
 ];
 
@@ -425,14 +843,16 @@ export function normalizeVerifiedAbi(
 
   if (rawEntries.length === 0) return [];
 
+  // FORTSCAN-002: ONLY trust bytecode-verified `l2Circuits` parameter (IGNORE untrusted `doc.circuits` & `entry.l2CircuitId`!)
   const circuitMap = new Map<string, string>();
-  const allCircuits = [...(doc?.circuits || []), ...(l2Circuits || [])];
-  for (const c of allCircuits) {
-    const fnName = c.function_name || c.name;
-    if (fnName && c.verifier_id) {
-      circuitMap.set(fnName, c.verifier_id);
+  for (const c of l2Circuits || []) {
+    if (!c || typeof c !== "object") continue;
+    const fnName = typeof c.function_name === "string" ? c.function_name : typeof c.name === "string" ? c.name : "";
+    const vid = typeof c.verifier_id === "string" ? c.verifier_id.trim() : "";
+    if (fnName && /^(0x)?[0-9a-fA-F]{64}$/.test(vid)) {
+      circuitMap.set(fnName, vid);
       const short = fnName.includes("::") ? fnName.split("::").pop()! : fnName;
-      circuitMap.set(short, c.verifier_id);
+      circuitMap.set(short, vid);
     }
   }
 
@@ -440,9 +860,24 @@ export function normalizeVerifiedAbi(
   const seen = new Set<string>();
 
   for (const entry of rawEntries) {
-    const kind = (entry.kind || entry.type || "function").toLowerCase();
-    const name = (entry.name || "").trim();
-    if (!name || name === "init") continue;
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.selector !== undefined && entry.selector !== null && typeof entry.selector !== "string") {
+      continue;
+    }
+    if (entry.signature !== undefined && entry.signature !== null && typeof entry.signature !== "string") {
+      continue;
+    }
+    if (entry.inputs !== undefined && !Array.isArray(entry.inputs)) {
+      continue;
+    }
+    if (entry.outputs !== undefined && !Array.isArray(entry.outputs)) {
+      continue;
+    }
+
+    const kindRaw = typeof entry.kind === "string" ? entry.kind : typeof entry.type === "string" ? entry.type : "function";
+    const kind = kindRaw.toLowerCase();
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    if (!name || name === "init" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
     if (
       kind === "constructor" ||
       kind === "event" ||
@@ -453,7 +888,13 @@ export function normalizeVerifiedAbi(
       continue;
     }
 
-    const rawMut = (entry.mutability || entry.stateMutability || "nonpayable").toLowerCase();
+    const rawMut = (
+      typeof entry.mutability === "string"
+        ? entry.mutability
+        : typeof entry.stateMutability === "string"
+          ? entry.stateMutability
+          : "nonpayable"
+    ).toLowerCase();
     let mutability: AbiMethod["mutability"];
     if (kind === "shielded_function" || rawMut === "shielded") {
       mutability = "shielded";
@@ -465,21 +906,83 @@ export function normalizeVerifiedAbi(
       mutability = "nonpayable";
     }
 
-    const inputs = (entry.inputs || []).map((inp, idx) => ({
-      name: inp.name?.trim() || `arg${idx}`,
-      type: canonicalizeType(inp.type),
-      ...(inp.private ? { private: true } : {}),
-    }));
+    let invalidIo = false;
+    const inputs: Array<{ name: string; type: string; private?: boolean }> = [];
+    for (let idx = 0; idx < (entry.inputs || []).length; idx++) {
+      const inp = entry.inputs![idx];
+      if (!inp || typeof inp !== "object" || typeof inp.type !== "string") {
+        invalidIo = true;
+        break;
+      }
+      const isPriv = inp.private === true;
+      const canonTy = isPriv ? canonicalizeType(inp.type) : parseCanonicalFip4Type(inp.type);
+      if (!canonTy) {
+        invalidIo = true;
+        break;
+      }
+      inputs.push({
+        name: typeof inp.name === "string" && inp.name.trim() ? inp.name.trim() : `arg${idx}`,
+        type: canonTy,
+        ...(isPriv ? { private: true } : {}),
+      });
+    }
+    const outputs: Array<{ name: string; type: string }> = [];
+    for (let idx = 0; idx < (entry.outputs || []).length; idx++) {
+      const o = entry.outputs![idx];
+      if (!o || typeof o !== "object" || typeof o.type !== "string") {
+        invalidIo = true;
+        break;
+      }
+      const canonTy = parseCanonicalFip4Type(o.type);
+      if (!canonTy) {
+        invalidIo = true;
+        break;
+      }
+      outputs.push({
+        name: typeof o.name === "string" && o.name.trim() ? o.name.trim() : `out${idx}`,
+        type: canonTy,
+      });
+    }
+    if (invalidIo) continue;
 
-    const outputs = (entry.outputs || []).map((o, idx) => ({
-      name: o.name?.trim() || `out${idx}`,
-      type: canonicalizeType(o.type),
-    }));
+    const publicInputTypes = inputs.filter((i) => !i.private).map((i) => i.type);
+    const expectedDirect = `${name}(${publicInputTypes.join(",")})`;
+    const isShielded = mutability === "shielded";
+    const expectedWithProof = isShielded
+      ? `${name}(${[...publicInputTypes, "bytes"].join(",")})`
+      : expectedDirect;
 
-    const sig =
-      entry.signature && entry.signature.includes("(")
-        ? entry.signature
-        : `${name}(${inputs.filter((i) => !i.private).map((i) => i.type).join(",")})`;
+    let sig: string;
+    if (entry.signature !== undefined && entry.signature !== null && entry.signature.trim() !== "") {
+      const rawSig = entry.signature.trim();
+      const canonSig = parseCanonicalFip4Signature(rawSig);
+      if (!canonSig) {
+        // Reject malformed or non-FIP-4 ABI signature (FORTSCAN-002)
+        continue;
+      }
+      // FORTSCAN-002: reject name-vs-signature spoofing (e.g. name="claimAirdrop", signature="transfer(tag32,uint256)")
+      const matchesExpected =
+        canonSig === expectedDirect || (isShielded && canonSig === expectedWithProof);
+      if (!matchesExpected) {
+        continue;
+      }
+      sig = canonSig;
+    } else {
+      const lastPublic = inputs.filter((i) => !i.private).at(-1);
+      const hasExplicitProofArg =
+        lastPublic?.type === "bytes" && /proof/i.test(lastPublic.name || "");
+      sig = isShielded && !hasExplicitProofArg ? expectedWithProof : expectedDirect;
+    }
+
+    // FORTSCAN-002: cryptographically verify declared ABI selector against SHA3-256(canonical_sig)
+    const computedSelector = fip4SelectorHex(sig);
+    if (entry.selector) {
+      const declaredSelector = `0x${entry.selector.trim().replace(/^0x/i, "").toLowerCase()}`;
+      if (declaredSelector !== computedSelector) {
+        // Reject spoofed/poisoned ABI entry whose selector disagrees with its signature
+        continue;
+      }
+    }
 
     if (seen.has(sig)) continue;
     seen.add(sig);
@@ -490,9 +993,10 @@ export function normalizeVerifiedAbi(
       inputs,
       outputs,
       signature: sig,
-      selector: entry.selector,
-      l2CircuitId: entry.l2CircuitId || circuitMap.get(name),
-      description: entry.description,
+      selector: computedSelector,
+      // Strictly derived from bytecode-verified `l2Circuits`, NEVER untrusted `entry.l2CircuitId` or `doc.circuits`
+      l2CircuitId: circuitMap.get(name),
+      description: typeof entry.description === "string" ? entry.description : undefined,
     });
   }
 
@@ -516,9 +1020,13 @@ export function buildStandardAbi(
   addAll(FRC165_ABI);
   for (const raw of interfaces) {
     const id = raw.toUpperCase().replace("-", "");
-    if (id === "FRC20" || id === "FRC4626") addAll(FRC20_ABI);
-    else if (id === "FRC721" || id === "FRC1155") addAll(FRC721_ABI);
-    else if (id === "FRC34" || id === "FRC3455" || id === "FRC2634") addAll(FRC34_ABI);
+    if (id === "FRC20") addAll(FRC20_ABI);
+    else if (id === "FRC4626") addAll(FRC4626_ABI);
+    else if (id === "FRC721") addAll(FRC721_ABI);
+    else if (id === "FRC1155") addAll(FRC1155_ABI);
+    else if (id === "FRC34") addAll(FRC34_ABI);
+    else if (id === "FRC3455") addAll(FRC3455_ABI);
+    else if (id === "FRC2634") addAll(FRC2634_ABI);
     else if (id === "FRC734") addAll(FRC734_ABI);
     else if (id === "FRC4634") addAll(FRC4634_ABI);
     else if (id === "FRC134") addAll(FRC134_ABI);
@@ -546,12 +1054,23 @@ const KNOWN_SIGNATURES = [
   "burn(uint256)",
   "ownerOf(uint256)",
   "tokenURI(uint256)",
-  "shieldedRoot()",
-  "noteCount()",
-  "isNullifierSpent(bytes32)",
-  "shieldedTransfer(bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
-  "shieldedBurn(bytes32,bytes32,bytes32,uint256,bytes,bytes)",
-  "shieldedMint(bytes32,uint256,bytes)",
+  "domainSeparator()",
+  "maxSupply()",
+  "minterCommitment()",
+  "merkleRoot()",
+  "nextLeafIndex()",
+  "isNullified(bytes32)",
+  "isValidRoot(bytes32)",
+  "kvMerkleRoot()",
+  "kvNextLeafIndex()",
+  "isValidKvRoot(bytes32)",
+  "isKvNullified(bytes32)",
+  "shieldedMint(bytes32,uint128,bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+  "shieldedTransfer(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+  "shieldedBurn(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)",
+  "shieldedMapCreate(bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+  "shieldedMapUpdate(bytes32,bytes32,bytes32,bytes32,bytes32,bytes,bytes)",
+  "shieldedRedeem(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,bytes32,bytes32,bytes,bytes)",
   "registerKey(bytes)",
   "openBucket(bytes32,bytes32,bytes32,uint128,u64,u64)",
   "reclaimExpired(bytes32)",

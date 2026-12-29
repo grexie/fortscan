@@ -367,6 +367,8 @@ export const TxDetailPage: React.FC = () => {
                     val:
                       callerTagHex && !/^0+$/.test(callerTagHex) ? (
                         <HashText value={`0x${callerTagHex}`} to={`/tag/${callerTagHex}`} full />
+                      ) : targetContract ? (
+                        <span className="text-[#71717A]">None (anonymous Mode A contract call)</span>
                       ) : (
                         <span className="text-[#71717A]">None (pure shielded transfer)</span>
                       ),
