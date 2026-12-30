@@ -1,0 +1,32 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FortscanVerifierDynamoDbScoped",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_contracts",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_directory",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_verified_sources",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_contracts",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_directory",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_verified_sources"
+      ]
+    },
+    {
+      "Sid": "FortscanVerifierSourcesS3Scoped",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::grexie-fortscan-sources-013969385921-eu-west-1/sources/*"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FortscanIndexWorkerDynamoDbScoped",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:BatchWriteItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:UpdateItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_*",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_*/index/*",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_*",
+        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_*/index/*"
+      ]
+    }
+  ]
+}
