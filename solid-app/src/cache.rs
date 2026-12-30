@@ -103,6 +103,14 @@ pub fn stats() -> (usize, usize, u64, u64) {
     })
 }
 
+pub fn clear() {
+    LRU.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.entries.clear();
+        st.total_bytes = 0;
+    });
+}
+
 /// Computes `(cache_control_header, lru_ttl_ms)` for a Fortitude RPC response.
 pub fn cache_policy_for_rpc(path: &str, status: u16, body: &[u8]) -> (&'static str, u64) {
     if status != 200 {

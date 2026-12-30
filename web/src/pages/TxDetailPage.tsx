@@ -153,7 +153,7 @@ export const TxDetailPage: React.FC = () => {
           // optional merkle proof
         }
       }
-      const bundle = await honeypotClient.exportAuditReceipt({
+      await honeypotClient.exportAuditReceipt({
         sessionId: viewSession.sessionId,
         txHash: cleanHash,
         blockHeight: tx.block_height ?? 0,
@@ -161,14 +161,9 @@ export const TxDetailPage: React.FC = () => {
         note,
         merklePath,
       });
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `fort-audit-receipt-${cleanHash.slice(0, 12)}-out${note.outputIndex}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setAuditMsg("Exported single-transaction Auditor Viewing Receipt JSON.");
+      setAuditMsg(
+        "Exported single-transaction Auditor Viewing Receipt directly inside Honeypot (plaintext values and blinding never entered fortscan.grexie.com)."
+      );
     } catch (e) {
       setAuditMsg(e instanceof Error ? e.message : "Audit receipt export cancelled");
     }
@@ -225,7 +220,7 @@ export const TxDetailPage: React.FC = () => {
         <div className="fs-card p-4 space-y-2.5">
           <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#0F5132] dark:text-[#56D39A]">
             <ShieldCheck className="h-4 w-4" />
-            Honeypot Read-Only View Oracle (blinding &amp; viewing_dk stayed isolated in Honeypot)
+            Honeypot Isolated Wallet View (plaintext values, directions, memos &amp; keys rendered strictly inside honeypot.grexie.com)
           </div>
           {decrypted.map((d) => {
             const wire = wireNotes.find((w) => w.outputIndex === d.outputIndex);
@@ -238,11 +233,9 @@ export const TxDetailPage: React.FC = () => {
                   <span className="font-mono text-[#71717A]">Output #{d.outputIndex}</span>
                   {d.matched ? (
                     <>
-                      <span className="fs-pill-shielded font-mono">
-                        {d.valueBaseUnits ? `${formatUnits(d.valueBaseUnits, 18, 6)} FORT` : "Matched"}
+                      <span className="fs-pill-shielded">
+                        Matched — View plaintext amount &amp; direction in Honeypot window
                       </span>
-                      {d.direction && <span className="fs-pill-muted uppercase">{d.direction}</span>}
-                      {d.memoUtf8 && <span>Memo: "{d.memoUtf8}"</span>}
                     </>
                   ) : (
                     <span className="text-[#71717A]">Not addressed to connected viewing key</span>
@@ -255,7 +248,7 @@ export const TxDetailPage: React.FC = () => {
                     className="fs-btn-secondary"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Export Audit Receipt
+                    Export Audit Receipt in Honeypot
                   </button>
                 )}
               </div>

@@ -312,5 +312,120 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     expect(liveRes.parentMismatch).toBe(true);
     expect(liveRes.indexed).toBe(false);
     expect((await indexer.loadCursor()).height).toBe(2);
+    // tag_activity MUST NOT be populated by default (`EXPLORER-006`)
+    expect(ddb.tables.get("fortscan_4314_tag_activity")?.size ?? 0).toBe(0);
+  });
+
+  it("auto-purges and re-indexes from height 1 when cursor is ahead of tip (3522 > 3) with reused genesis_hash (EXPLORER-003)", async () => {
+    const ddb = new MockDdb();
+    const reusedGenesis = "79".repeat(32);
+    const newBlk1Hash = "b1".repeat(32);
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_meta",
+        Item: {
+          key: "indexer_cursor",
+          height: 3522,
+          block_hash: "aa".repeat(32),
+          genesis_hash: reusedGenesis,
+          indexed_block1_hash: "00".repeat(32),
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_directory",
+        Item: { category: "ALL", deploy_rank: "999999996566#fort1stale", address: "fort1stale", verified: true },
+      })
+    );
+
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
+        if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
+        if (p.startsWith("/blocks?from=1&to=3")) {
+          return {
+            blocks: [
+              makeBlock(1, { hash: newBlk1Hash, withTx: true }),
+              makeBlock(2, { parentHash: newBlk1Hash, withTx: false }),
+              makeBlock(3, { withTx: false }),
+            ],
+          } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    const newH = await indexer.catchUp();
+    expect(newH).toBe(3);
+    const cur = await indexer.loadCursor();
+    expect(cur.height).toBe(3);
+    expect(cur.indexed_block1_hash).toBe(newBlk1Hash);
+    // Stale directory entry from pre-reset height 3522 MUST be purged
+    expect(ddb.tables.get("fortscan_4314_directory")?.size ?? 0).toBe(0);
+    // Block #1 tx MUST be indexed on the new chain
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+  });
+
+  it("auto-purges and re-indexes from height 1 when genesis_hash is reused AND tip >= cursor but block #1 hash changed (EXPLORER-003)", async () => {
+    const ddb = new MockDdb();
+    const reusedGenesis = "79".repeat(32);
+    const oldBlk1Hash = "11".repeat(32);
+    const newBlk1Hash = "99".repeat(32);
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_meta",
+        Item: {
+          key: "indexer_cursor",
+          height: 2,
+          block_hash: "22".repeat(32),
+          genesis_hash: reusedGenesis,
+          indexed_block1_hash: oldBlk1Hash,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_commitments",
+        Item: { commitment: "de".repeat(32), block_height: 2, tx_hash: "ab".repeat(32), output_index: 0 },
+      })
+    );
+
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      enableTagActivityIndex: true,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
+        if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
+        if (p.startsWith("/blocks?from=1&to=3")) {
+          return {
+            blocks: [
+              makeBlock(1, { hash: newBlk1Hash, withTx: true }),
+              makeBlock(2, { parentHash: newBlk1Hash, withTx: false }),
+              makeBlock(3, { withTx: false }),
+            ],
+          } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    const newH = await indexer.catchUp();
+    expect(newH).toBe(3);
+    const cur = await indexer.loadCursor();
+    expect(cur.indexed_block1_hash).toBe(newBlk1Hash);
+    // Stale commitment ("de"...) purged and replaced ONLY with new block #1 commitment ("11"...)
+    const cms = Array.from(ddb.tables.get("fortscan_4314_commitments")?.values() ?? []);
+    expect(cms).toHaveLength(1);
+    expect(cms[0].block_height).toBe(1);
+    // With explicit enableTagActivityIndex: true, tag_activity IS recorded
+    expect(ddb.tables.get("fortscan_4314_tag_activity")?.size).toBe(1);
   });
 });

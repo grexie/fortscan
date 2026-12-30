@@ -220,7 +220,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "0.8.8",
+                    "version": "0.8.9",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
@@ -1594,8 +1594,8 @@ pub fn validate_rpc_query(subpath: &str, clean_q: &str) -> Result<(), &'static s
         }
         (_, ["block", _]) | (_, ["block", "hash", _]) => {
             for &(k, v) in &pairs {
-                if k != "witnesses" || !is_bool_str(v) {
-                    return Err("only `witnesses=true|false` is allowed on /block/*");
+                if !matches!(k, "witnesses" | "header_only") || !is_bool_str(v) {
+                    return Err("only `witnesses` / `header_only` booleans are allowed on /block/*");
                 }
             }
             Ok(())
@@ -1624,16 +1624,45 @@ pub fn validate_rpc_query(subpath: &str, clean_q: &str) -> Result<(), &'static s
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn strip_chain_from_query(query: &str) -> String {
+pub fn strip_chain_from_query(query: &str) -> String {
     let mut parts = Vec::new();
     for pair in query.split('&') {
-        if pair.is_empty() || pair.starts_with("chain=") {
+        if pair.is_empty() || pair == "chain" || pair.starts_with("chain=") {
             continue;
         }
         parts.push(pair);
     }
     parts.join("&")
+}
+
+/// Enforces opt-in + authentication privacy gate for per-tag caller history (`EXPLORER-006`):
+/// 1. Disabled by default (`FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1` required) -> 403.
+/// 2. Even when opted in, requires authenticated credential -> 401 for anonymous public callers.
+pub fn check_tag_activity_access(
+    auth: &AuthContext,
+    opt_in_enabled: bool,
+) -> Result<(), (u16, Value)> {
+    if !opt_in_enabled {
+        return Err((
+            403,
+            json!({
+                "error": "Per-tag activity indexing is disabled by default for shielded privacy (EXPLORER-006). Set FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1 and authenticate to query tag activity.",
+                "code": "tag_activity_disabled",
+                "items": []
+            }),
+        ));
+    }
+    if !auth.authenticated {
+        return Err((
+            401,
+            json!({
+                "error": "Authentication required to query per-tag activity history.",
+                "code": "auth_required",
+                "items": []
+            }),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1823,7 +1852,12 @@ fn handle_rpc_proxy(
     );
 }
 
-pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str) -> Vec<Value> {
+pub fn search_dynamodb(
+    ddb: &dynamodb::DynamoConfig,
+    chain_id: u64,
+    q_trim: &str,
+    allow_tag_activity: bool,
+) -> Vec<Value> {
     let mut hits: Vec<Value> = Vec::new();
     let hex_clean = q_trim.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
     let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
@@ -1857,18 +1891,20 @@ pub fn search_dynamodb(ddb: &dynamodb::DynamoConfig, chain_id: u64, q_trim: &str
                 }));
             }
         }
-        if let Ok(acts) =
-            dynamodb::query_pk(ddb, chain_id, "tag_activity", "caller_tag", &hex_clean, 1, true, None)
-        {
-            if !acts.is_empty() {
-                hits.push(json!({
-                    "kind": "tag32",
-                    "id": hex_clean,
-                    "title": format!("Caller tag32 0x{}…", &hex_clean[..12]),
-                    "subtitle": "Indexed contract-scoped activity found",
-                    "route": format!("/{net_slug}/tag/{hex_clean}"),
-                    "badge": "TAG32",
-                }));
+        if allow_tag_activity {
+            if let Ok(acts) =
+                dynamodb::query_pk(ddb, chain_id, "tag_activity", "caller_tag", &hex_clean, 1, true, None)
+            {
+                if !acts.is_empty() {
+                    hits.push(json!({
+                        "kind": "tag32",
+                        "id": hex_clean,
+                        "title": format!("Caller tag32 0x{}…", &hex_clean[..12]),
+                        "subtitle": "Indexed contract-scoped activity found",
+                        "route": format!("/{net_slug}/tag/{hex_clean}"),
+                        "badge": "TAG32",
+                    }));
+                }
             }
         }
         // Also resolve live transaction hashes and block hashes via zero-DOM RPC lookup
@@ -2018,6 +2054,41 @@ fn handle_api_v1(
         };
         let (st, res) = deploy_intent::create_deploy_bundle(&body, auth, public_origin);
         send_json(out, st, "no-store", &res, false);
+        return;
+    }
+
+    if matches!(method, Method::Post) && path == "/api/v1/admin/reconcile" {
+        if !auth.authenticated || !auth.has_scope("admin") {
+            send_json(
+                out,
+                403,
+                "no-store",
+                &json!({ "error": "admin scope required for index reconciliation" }),
+                false,
+            );
+            return;
+        }
+        let Some(ddb) = dynamodb::DynamoConfig::from_env() else {
+            send_json(
+                out,
+                503,
+                "no-store",
+                &json!({ "error": "DynamoDB is not configured on this instance" }),
+                false,
+            );
+            return;
+        };
+        let body = read_incoming_body(request, 16 * 1024).unwrap_or_default();
+        let req_val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let force_reset = req_val["force_reset"].as_bool().unwrap_or(false);
+        let max_blocks = req_val["max_blocks"]
+            .as_u64()
+            .unwrap_or(100)
+            .clamp(1, 200);
+        match tx_index::reconcile_dynamodb_index(chain_id, &ddb, force_reset, max_blocks) {
+            Ok(report) => send_json(out, 200, "no-store", &json!(report), false),
+            Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
+        }
         return;
     }
 
@@ -2175,9 +2246,22 @@ fn handle_api_v1(
             .flatten();
         match idx_cursor {
             Ok(idx_opt) => {
-                let mut payload = idx_opt
-                    .clone()
-                    .unwrap_or_else(|| json!({ "height": 0, "block_hash": "", "updated_at": "" }));
+                let idx_h = idx_opt
+                    .as_ref()
+                    .and_then(|v| v["height"].as_u64())
+                    .unwrap_or(0);
+                let od_h = od_cursor
+                    .as_ref()
+                    .and_then(|v| v["height"].as_u64())
+                    .unwrap_or(0);
+                let primary = if od_h >= idx_h && od_cursor.is_some() {
+                    od_cursor.clone()
+                } else {
+                    idx_opt.clone()
+                };
+                let mut payload = primary.unwrap_or_else(|| {
+                    json!({ "height": 0, "block_hash": "", "indexed_block1_hash": "", "updated_at": "" })
+                });
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
                         "indexer_cursor".to_string(),
@@ -2202,17 +2286,23 @@ fn handle_api_v1(
     }
 
     if path == "/api/v1/contracts" {
+        if chain_id == 4314 {
+            tx_index::sync_tip_to_dynamodb(chain_id, &ddb);
+        }
         let category = parse_query_param(query, "category")
             .unwrap_or("ALL")
             .to_ascii_uppercase();
         match dynamodb::query_pk(&ddb, chain_id, "directory", "category", &category, limit, true, None) {
-            Ok(items) => send_json(
-                out,
-                200,
-                "public, max-age=5, stale-while-revalidate=15",
-                &json!({ "chain_id": chain_id, "category": category, "items": items }),
-                false,
-            ),
+            Ok(mut items) => {
+                verify::reconcile_directory_items(chain_id, &ddb, &mut items);
+                send_json(
+                    out,
+                    200,
+                    "public, max-age=5, stale-while-revalidate=15",
+                    &json!({ "chain_id": chain_id, "category": category, "items": items }),
+                    false,
+                );
+            }
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
         }
         return;
@@ -2283,13 +2373,18 @@ fn handle_api_v1(
             "address",
             &rest.to_ascii_lowercase(),
         ) {
-            Ok(item) => send_json(
-                out,
-                200,
-                "public, max-age=5, stale-while-revalidate=15",
-                &json!({ "item": item }),
-                false,
-            ),
+            Ok(mut item) => {
+                if let Some(ref mut v) = item {
+                    verify::reconcile_contract_verified_flag(chain_id, &ddb, v);
+                }
+                send_json(
+                    out,
+                    200,
+                    "public, max-age=5, stale-while-revalidate=15",
+                    &json!({ "item": item }),
+                    false,
+                );
+            }
             Err(e) => send_json(out, 502, "no-store", &json!({ "error": e }), false),
         }
         return;
@@ -2297,12 +2392,18 @@ fn handle_api_v1(
 
     if let Some(rest) = path.strip_prefix("/api/v1/tags/") {
         if let Some(tag_hex) = rest.strip_suffix("/activity") {
+            if let Err((st, body)) =
+                check_tag_activity_access(auth, tx_index::tag_activity_indexing_enabled())
+            {
+                send_json(out, st, "no-store", &body, false);
+                return;
+            }
             let clean = tag_hex.trim_start_matches("0x").to_ascii_lowercase();
             match dynamodb::query_pk(&ddb, chain_id, "tag_activity", "caller_tag", &clean, limit, true, None) {
                 Ok(items) => send_json(
                     out,
                     200,
-                    "public, max-age=2, stale-while-revalidate=5",
+                    "private, no-store",
                     &json!({ "caller_tag": clean, "items": items }),
                     false,
                 ),
@@ -2337,9 +2438,13 @@ fn handle_api_v1(
     }
 
     if path == "/api/v1/search" {
+        if chain_id == 4314 {
+            tx_index::sync_tip_to_dynamodb(chain_id, &ddb);
+        }
         let q = url_decode(parse_query_param(query, "q").unwrap_or(""));
-        let hits = search_dynamodb(&ddb, chain_id, q.trim());
-        send_json(out, 200, "public, max-age=5", &json!({ "hits": hits }), false);
+        let allow_tag = auth.authenticated && tx_index::tag_activity_indexing_enabled();
+        let hits = search_dynamodb(&ddb, chain_id, q.trim(), allow_tag);
+        send_json(out, 200, if allow_tag { "private, no-store" } else { "public, max-age=5" }, &json!({ "hits": hits }), false);
         return;
     }
 
@@ -2803,5 +2908,61 @@ mod tests {
         assert!(allowed_honeypot_cors_origin(Some("https://evil.example")).is_none());
         assert!(allowed_honeypot_cors_origin(Some("https://honeypot.grexie.com.evil.com")).is_none());
         assert!(allowed_honeypot_cors_origin(None).is_none());
+    }
+
+    #[test]
+    fn strip_chain_from_query_strips_routing_param_before_upstream_rpc() {
+        // Tip routes like /supply, /committee, /status MUST receive zero query string so fort-node STORAGE-002 never returns 400!
+        assert_eq!(strip_chain_from_query("chain=4314"), "");
+        assert_eq!(strip_chain_from_query("chain=4134"), "");
+        assert_eq!(strip_chain_from_query("chain"), "");
+        assert!(validate_rpc_query("/supply", &strip_chain_from_query("chain=4314")).is_ok());
+        assert!(validate_rpc_query("/committee", &strip_chain_from_query("chain=4314")).is_ok());
+        assert!(validate_rpc_query("/status", &strip_chain_from_query("chain=4314")).is_ok());
+
+        // Multi-param queries preserve non-chain params cleanly
+        assert_eq!(
+            strip_chain_from_query("from=1&to=10&witnesses=false&chain=4314"),
+            "from=1&to=10&witnesses=false"
+        );
+        assert_eq!(
+            strip_chain_from_query("chain=4314&header_only=true"),
+            "header_only=true"
+        );
+        assert!(validate_rpc_query("/block/1", &strip_chain_from_query("chain=4314&header_only=true")).is_ok());
+    }
+
+    #[test]
+    fn tag_activity_access_blocks_unauthenticated_and_non_opt_in_requests() {
+        let anon = AuthContext {
+            authenticated: false,
+            kind: auth::AuthKind::Anonymous,
+            account_id: "ip:1.2.3.4".into(),
+            credential_id: "ip:1.2.3.4".into(),
+            label: "anonymous".into(),
+            scopes: vec!["read".into()],
+            rate_limit_rpm: 30,
+            verify_limit_per_min: 0,
+            expires_at_s: None,
+        };
+        let authed = AuthContext {
+            authenticated: true,
+            kind: auth::AuthKind::PasskeySession,
+            account_id: "acct_123".into(),
+            credential_id: "sess_1".into(),
+            label: "alice".into(),
+            scopes: vec!["read".into()],
+            rate_limit_rpm: 60,
+            verify_limit_per_min: 0,
+            expires_at_s: None,
+        };
+
+        // Disabled by default (opt_in_enabled == false) -> 403 for both anon and authed
+        assert_eq!(check_tag_activity_access(&anon, false).unwrap_err().0, 403);
+        assert_eq!(check_tag_activity_access(&authed, false).unwrap_err().0, 403);
+
+        // Enabled via opt-in -> STILL 401 for unauthenticated public callers; 200 Ok for authenticated callers
+        assert_eq!(check_tag_activity_access(&anon, true).unwrap_err().0, 401);
+        assert!(check_tag_activity_access(&authed, true).is_ok());
     }
 }

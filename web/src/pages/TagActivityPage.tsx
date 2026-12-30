@@ -14,6 +14,7 @@ export const TagActivityPage: React.FC = () => {
   const cleanHex = hex.replace(/^0x/i, "").toLowerCase();
 
   const [activity, setActivity] = useState<TagActivityRecord[]>([]);
+  const [restrictedReason, setRestrictedReason] = useState<string | null>(null);
   const [nullifierSpent, setNullifierSpent] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -21,6 +22,7 @@ export const TagActivityPage: React.FC = () => {
     let active = true;
     const load = async () => {
       setLoading(true);
+      setRestrictedReason(null);
       const [actRes, nfRes] = await Promise.allSettled([
         fortscanApi.getTagActivity(chainId, cleanHex, 100),
         /^[0-9a-f]{64}$/.test(cleanHex)
@@ -28,7 +30,10 @@ export const TagActivityPage: React.FC = () => {
           : Promise.reject(new Error("not 32 bytes")),
       ]);
       if (!active) return;
-      if (actRes.status === "fulfilled") setActivity(actRes.value.items || []);
+      if (actRes.status === "fulfilled") {
+        setActivity(actRes.value.items || []);
+        setRestrictedReason(actRes.value.restrictedReason ?? null);
+      }
       if (nfRes.status === "fulfilled") setNullifierSpent(nfRes.value.spent);
       setLoading(false);
     };
@@ -81,6 +86,12 @@ export const TagActivityPage: React.FC = () => {
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-[#71717A]">
                     Querying tag32 activity…
+                  </td>
+                </tr>
+              ) : restrictedReason ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center text-[#71717A]">
+                    {restrictedReason}
                   </td>
                 </tr>
               ) : activity.length === 0 ? (

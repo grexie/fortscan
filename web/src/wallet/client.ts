@@ -10,7 +10,7 @@
 
 import {
   ALLOWED_WALLET_ORIGINS,
-  AuditReceiptBundleSchema,
+  AuditReceiptExportAckSchema,
   ConnectViewSessionParamsSchema,
   ConnectWriteSessionParamsSchema,
   DecryptContractActivityParamsSchema,
@@ -25,6 +25,7 @@ import {
   WriteCallRequestSchema,
   WriteSessionGrantSchema,
   type AuditReceiptBundle,
+  type AuditReceiptExportAck,
   type ConnectViewSessionParams,
   type ConnectWriteSessionParams,
   type DecryptContractActivityParams,
@@ -166,13 +167,15 @@ export class HoneypotBridgeClient {
       this.popup = null;
     }
     const port = await this.ensurePort();
-    // Bring Honeypot approval window to front for interactive consent / signing prompts
+    // Bring isolated Honeypot wallet window to front for consent, signing, and wallet-origin decrypted rendering (EXPLORER-006)
     if (
       this.popup &&
       !this.popup.closed &&
       (method === "fort_connectViewSession" ||
         method === "fort_connectWriteSession" ||
         method === "fort_requestWriteCall" ||
+        method === "fort_decryptNotes" ||
+        method === "fort_decryptContractActivity" ||
         method === "fort_exportAuditReceipt")
     ) {
       try {
@@ -251,9 +254,9 @@ export class HoneypotBridgeClient {
     return DecryptedContractActivityViewSchema.parse(raw);
   }
 
-  async exportAuditReceipt(params: ExportAuditReceiptParams): Promise<AuditReceiptBundle> {
+  async exportAuditReceipt(params: ExportAuditReceiptParams): Promise<AuditReceiptExportAck> {
     const raw = await this.rpc<unknown>("fort_exportAuditReceipt", params, 60_000);
-    return AuditReceiptBundleSchema.parse(raw);
+    return AuditReceiptExportAckSchema.parse(raw);
   }
 
   async connectWriteSession(params: ConnectWriteSessionParams): Promise<WriteSessionGrant> {
@@ -296,6 +299,7 @@ export class HoneypotBridgeClient {
 export const honeypotClient = new HoneypotBridgeClient();
 export type {
   AuditReceiptBundle,
+  AuditReceiptExportAck,
   DecryptedContractActivityView,
   DecryptedNoteView,
   EncryptedNoteWire,

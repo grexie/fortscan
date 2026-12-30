@@ -499,3 +499,79 @@ pub fn query_token_holders(
         ),
     }
 }
+
+/// Scans one page (up to `limit` items) from `fortscan_<chain_id>_<table_suffix>`, returning
+/// `(unmarshaled_items, optional_raw_last_evaluated_key)` for pagination.
+pub fn scan_page(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    limit: usize,
+    exclusive_start_key: Option<&Value>,
+) -> Result<(Vec<Value>, Option<Value>), String> {
+    let mut req = json!({
+        "TableName": cfg.table(chain_id, table_suffix),
+        "Limit": limit.clamp(1, 200),
+    });
+    if let Some(esk) = exclusive_start_key {
+        if !esk.is_null() {
+            req["ExclusiveStartKey"] = esk.clone();
+        }
+    }
+    let resp = dynamodb_call(cfg, "Scan", &req)?;
+    let items = resp
+        .get("Items")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(unmarshal_item).collect())
+        .unwrap_or_default();
+    let last_key = resp
+        .get("LastEvaluatedKey")
+        .filter(|v| v.is_object())
+        .cloned();
+    Ok((items, last_key))
+}
+
+/// Deletes keys in 25-item DynamoDB `BatchWriteItem` chunks with bounded retries on
+/// `UnprocessedItems`. Fails closed if any unprocessed delete remains (`EXPLORER-003`).
+pub fn batch_delete_keys(
+    cfg: &DynamoConfig,
+    chain_id: u64,
+    table_suffix: &str,
+    keys: &[Value],
+) -> Result<usize, String> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let table_name = cfg.table(chain_id, table_suffix);
+    let mut deleted = 0usize;
+    for chunk in keys.chunks(25) {
+        let mut reqs: Vec<Value> = Vec::with_capacity(chunk.len());
+        for k in chunk {
+            let marshaled = marshal_item(k)?;
+            reqs.push(json!({ "DeleteRequest": { "Key": marshaled } }));
+        }
+        let mut pending = json!({ table_name.clone(): reqs });
+        let mut attempts = 0usize;
+        loop {
+            let resp = dynamodb_call(cfg, "BatchWriteItem", &json!({ "RequestItems": pending }))?;
+            let remaining = resp
+                .get("UnprocessedItems")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty());
+            match remaining {
+                None => break,
+                Some(unproc) => {
+                    attempts += 1;
+                    if attempts >= 5 {
+                        return Err(format!(
+                            "DynamoDB BatchWriteItem delete failed with unprocessed items on {table_suffix}"
+                        ));
+                    }
+                    pending = Value::Object(unproc.clone());
+                }
+            }
+        }
+        deleted += chunk.len();
+    }
+    Ok(deleted)
+}

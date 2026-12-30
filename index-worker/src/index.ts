@@ -119,6 +119,7 @@ export interface IndexerCursor {
   height: number;
   block_hash: string;
   genesis_hash: string;
+  indexed_block1_hash: string;
 }
 
 export interface DdbLike {
@@ -131,6 +132,8 @@ export interface IndexerConfig {
   ddb: DdbLike;
   rpcFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
   retryBaseDelayMs?: number;
+  /** Opt-in gate for per-tag caller history indexing (`EXPLORER-006`). Default `false` unless FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1. */
+  enableTagActivityIndex?: boolean;
 }
 
 export function dedupeByKeys(
@@ -220,11 +223,30 @@ function u256LeHexToBigInt(hex64: string): bigint {
 export function createIndexer(cfg: IndexerConfig) {
   const tbl = (suffix: string) => `${cfg.tablePrefix}_${cfg.chainId}_${suffix}`;
   const retryDelay = cfg.retryBaseDelayMs ?? 150;
+  const enableTagActivityIndex =
+    cfg.enableTagActivityIndex ??
+    (process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX === "1" ||
+      process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX?.toLowerCase() === "true");
   const contractInterfacesCache = new Map<string, string[]>();
   let cursorState: IndexerCursor | null = null;
   let emptyBlocksSincePersist = 0;
   let serializedQueue: Promise<void> = Promise.resolve();
   let catchUpInFlight: Promise<number> | null = null;
+
+  async function fetchBlockHashAt(height: number): Promise<string> {
+    if (height <= 0) return "";
+    // Prefer `/block/{h}?header_only=true` (fort-node includes `block_hash`), with graceful fallbacks
+    for (const p of [`/block/${height}?header_only=true`, `/block/${height}?witnesses=false`, `/block-header/${height}`]) {
+      try {
+        const resp = await cfg.rpcFetch<any>(p);
+        const h = normHex(resp?.block_hash || resp?.hash || "");
+        if (h.length === 64) return h;
+      } catch {
+        // try next fallback
+      }
+    }
+    return "";
+  }
 
   async function callContractRead(address: string, dataHex: string): Promise<Buffer | null> {
     try {
@@ -327,6 +349,10 @@ export function createIndexer(cfg: IndexerConfig) {
         ":dh": deployHeight,
         ":vfalse": false,
       };
+      if (code?.code_hash) {
+        dirSet.push("code_hash = :ch");
+        dirVals[":ch"] = code.code_hash;
+      }
       if (name !== undefined) {
         dirSet.push("#n = if_not_exists(#n, :n)");
         dirNames["#n"] = "name";
@@ -395,6 +421,7 @@ export function createIndexer(cfg: IndexerConfig) {
           height: cursor.height,
           block_hash: cursor.block_hash,
           genesis_hash: cursor.genesis_hash,
+          indexed_block1_hash: cursor.indexed_block1_hash,
           updated_at: new Date().toISOString(),
         },
       })
@@ -412,6 +439,7 @@ export function createIndexer(cfg: IndexerConfig) {
       height: Number(res?.Item?.height ?? 0),
       block_hash: String(res?.Item?.block_hash ?? ""),
       genesis_hash: String(res?.Item?.genesis_hash ?? ""),
+      indexed_block1_hash: String(res?.Item?.indexed_block1_hash ?? ""),
     };
     return cursorState;
   }
@@ -482,43 +510,50 @@ export function createIndexer(cfg: IndexerConfig) {
   }
 
   /**
-   * Detects chain resets by comparing stored `genesis_hash` and stored `block_hash` at `cursor.height`
-   * against live RPC `/status` and `/block-header/{cursor.height}` (EXPLORER-003).
+   * Detects chain resets by comparing stored `height > tip`, `genesis_hash`, `indexed_block1_hash`
+   * (catches resets even when `genesis_hash` is reused and new tip >= old height!), and stored
+   * `block_hash` at `cursor.height` against live RPC (`EXPLORER-003`).
    */
-  async function ensureChainContinuity(): Promise<{ cursor: IndexerCursor; tip: number; genesisHash: string }> {
+  async function ensureChainContinuity(): Promise<{
+    cursor: IndexerCursor;
+    tip: number;
+    genesisHash: string;
+    block1Hash: string;
+  }> {
     const status = await cfg.rpcFetch<any>("/status");
     const tip = Number(status.finalized_height ?? status.height ?? 0);
     const liveGenesis = normHex(status.genesis_hash || "");
+    const liveBlock1Hash = tip >= 1 ? await fetchBlockHashAt(1) : "";
     let cur = await loadCursor();
 
     let resetNeeded = false;
-    let genesisChanged = false;
+    let resetReason = "";
     if (cur.height > tip) {
       resetNeeded = true;
+      resetReason = `cursor height ${cur.height} > live tip ${tip}`;
     } else if (cur.genesis_hash && liveGenesis && cur.genesis_hash !== liveGenesis) {
       resetNeeded = true;
-      genesisChanged = true;
+      resetReason = "genesis_hash mismatch";
+    } else if (cur.indexed_block1_hash && liveBlock1Hash && cur.indexed_block1_hash !== liveBlock1Hash) {
+      resetNeeded = true;
+      resetReason = "indexed_block1_hash mismatch (reused genesis_hash across reset)";
     } else if (cur.height > 0 && cur.block_hash) {
-      try {
-        const hdr = await cfg.rpcFetch<any>(`/block-header/${cur.height}`);
-        const liveHash = normHex(hdr?.block_hash || hdr?.hash || "");
-        if (liveHash && liveHash !== cur.block_hash) {
-          resetNeeded = true;
-        }
-      } catch {
-        // Ignore transient header lookup error unless genesis changed
+      const liveHash = await fetchBlockHashAt(cur.height);
+      if (liveHash && liveHash !== cur.block_hash) {
+        resetNeeded = true;
+        resetReason = `block_hash mismatch at cursor height ${cur.height}`;
       }
     }
 
     if (resetNeeded) {
       console.warn(
-        `[index-worker] Chain reset detected on chain ${cfg.chainId} (cursor=#${cur.height}, tip=#${tip}, genesisChanged=${genesisChanged}). Purging stale rows and resetting cursor.`
+        `[index-worker] Chain reset detected on chain ${cfg.chainId} (${resetReason}). Purging stale rows and resetting cursor.`
       );
       contractInterfacesCache.clear();
       await purgeStaleTablesOnReset();
-      cur = { height: 0, block_hash: "", genesis_hash: liveGenesis };
+      cur = { height: 0, block_hash: "", genesis_hash: liveGenesis, indexed_block1_hash: liveBlock1Hash };
       await persistCursor(cur);
-      // Also clear on_demand_cursor so the Solid app restarts cleanly on the new genesis
+      // Also clear on_demand_cursor so the Solid app restarts cleanly on the new chain
       await cfg.ddb.send(
         new PutCommand({
           TableName: tbl("meta"),
@@ -527,16 +562,27 @@ export function createIndexer(cfg: IndexerConfig) {
             height: 0,
             block_hash: "",
             genesis_hash: liveGenesis,
+            indexed_block1_hash: liveBlock1Hash,
             updated_at: new Date().toISOString(),
           },
         })
       );
-    } else if (!cur.genesis_hash && liveGenesis) {
-      cur = { ...cur, genesis_hash: liveGenesis };
-      cursorState = cur;
+    } else {
+      let updated = false;
+      if (!cur.genesis_hash && liveGenesis) {
+        cur = { ...cur, genesis_hash: liveGenesis };
+        updated = true;
+      }
+      if (!cur.indexed_block1_hash && liveBlock1Hash) {
+        cur = { ...cur, indexed_block1_hash: liveBlock1Hash };
+        updated = true;
+      }
+      if (updated) {
+        cursorState = cur;
+      }
     }
 
-    return { cursor: cur, tip, genesisHash: liveGenesis };
+    return { cursor: cur, tip, genesisHash: liveGenesis, block1Hash: liveBlock1Hash };
   }
 
   /**
@@ -623,7 +669,8 @@ export function createIndexer(cfg: IndexerConfig) {
             kind: rcpt?.deployed_contract ? "deploy" : "call",
           });
 
-          if (callerTag && !/^0+$/.test(callerTag)) {
+          // Gate per-tag caller history indexing strictly behind explicit opt-in (`EXPLORER-006`)
+          if (enableTagActivityIndex && callerTag && !/^0+$/.test(callerTag)) {
             tagActivities.push({
               caller_tag: callerTag,
               tx_order: order,
@@ -745,7 +792,8 @@ export function createIndexer(cfg: IndexerConfig) {
   async function processContiguousBlock(
     block: any,
     genesisHash: string,
-    forceFlushEmpty = false
+    forceFlushEmpty = false,
+    block1Hash = ""
   ): Promise<{ indexed: boolean; gapDetected: boolean; parentMismatch: boolean; writes: number }> {
     const height = Number(block?.header?.height ?? 0);
     const cur = await loadCursor();
@@ -763,10 +811,15 @@ export function createIndexer(cfg: IndexerConfig) {
 
     const { writes } = await indexBlockRows(block);
     const blockHash = normHex(block?.block_hash || "");
+    const resolvedBlock1 =
+      height === 1 && blockHash
+        ? blockHash
+        : block1Hash || cur.indexed_block1_hash;
     const nextCursor: IndexerCursor = {
       height,
       block_hash: blockHash,
       genesis_hash: genesisHash || cur.genesis_hash,
+      indexed_block1_hash: resolvedBlock1,
     };
 
     if (writes > 0) {
@@ -796,7 +849,7 @@ export function createIndexer(cfg: IndexerConfig) {
   async function catchUp(): Promise<number> {
     if (catchUpInFlight) return catchUpInFlight;
     catchUpInFlight = enqueue(async () => {
-      const { cursor, tip, genesisHash } = await ensureChainContinuity();
+      const { cursor, tip, genesisHash, block1Hash } = await ensureChainContinuity();
       let curH = cursor.height;
       console.log(`[index-worker] Chain ${cfg.chainId}: cursor=#${curH}, tip=#${tip}`);
 
@@ -814,7 +867,7 @@ export function createIndexer(cfg: IndexerConfig) {
         for (const blk of blocks) {
           const blkH = Number(blk?.header?.height ?? 0);
           const isAtTip = blkH >= tip;
-          const res = await processContiguousBlock(blk, genesisHash, isAtTip);
+          const res = await processContiguousBlock(blk, genesisHash, isAtTip, block1Hash);
           if (res.gapDetected) {
             throw new Error(
               `RPC /blocks gap detected: expected height ${curH + 1}, received ${blkH}`

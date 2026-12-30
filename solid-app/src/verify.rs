@@ -15,7 +15,7 @@
 //! - Deserializes both object `{ address, address_hex }` and string `proxy.implementation` (`FORTSCAN-011`).
 
 use crate::auth::{self, AuthContext};
-use crate::{db, deploy_intent, dynamodb, http_client, rpc_fetch_bytes, s3, vfs};
+use crate::{cache, db, deploy_intent, dynamodb, http_client, rpc_fetch_bytes, s3, vfs};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
 const MAX_COMPILED_ARTIFACT_BYTES: usize = 256 * 1024;
-const DEFAULT_FORC_VERSION: &str = "v0.8.8";
+const DEFAULT_FORC_VERSION: &str = "v0.8.9";
 
 fn now_iso_utc() -> String {
     let secs = db::now_epoch_s();
@@ -465,6 +465,121 @@ fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<
         .or(meta.code_sha256.as_deref())
         .and_then(clean_hex_hash)?;
     Some((hash, Some(meta.code_size)))
+}
+
+/// Cached live on-chain `code_hash` lookup for directory/contract verification reconciliation
+/// (`EXPLORER-003`): returns `Some(Some(hash))` when deployed, `Some(None)` when no code exists
+/// on-chain, and `None` when Archive RPC is temporarily unreachable (fail-closed).
+fn fetch_onchain_code_hash_cached(chain_id: u64, addr: &str) -> Option<Option<String>> {
+    let cache_key = format!("live_code_hash:{chain_id}:{addr}");
+    let t_now = crate::now_ms();
+    if let Some(hit) = cache::get(&cache_key, t_now) {
+        if let Ok(s) = std::str::from_utf8(&hit.body) {
+            if s == "NONE" {
+                return Some(None);
+            }
+            if let Some(clean) = clean_hex_hash(s) {
+                return Some(Some(clean));
+            }
+        }
+    }
+    let meta = fetch_onchain_code_meta(chain_id, addr)?;
+    let resolved = if meta.has_code {
+        meta.code_hash
+            .as_deref()
+            .or(meta.code_sha256.as_deref())
+            .and_then(clean_hex_hash)
+    } else {
+        None
+    };
+    let body = resolved
+        .as_deref()
+        .unwrap_or("NONE")
+        .as_bytes()
+        .to_vec();
+    cache::put(cache::CachedEntry {
+        key: cache_key,
+        status: 200,
+        content_type: "text/plain".to_string(),
+        cache_control: "no-store".to_string(),
+        body,
+        expires_at_ms: t_now.saturating_add(30_000),
+    });
+    Some(resolved)
+}
+
+/// Reconciles a single DynamoDB `contracts` or `directory` JSON item against live on-chain
+/// `/code/{addr}` so stale entries from pre-reset chains or upgraded proxies NEVER report
+/// `verified: true` (`EXPLORER-003`, `FORTSCAN-001`).
+pub fn reconcile_contract_verified_flag(
+    chain_id: u64,
+    ddb: &dynamodb::DynamoConfig,
+    item: &mut Value,
+) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if obj.get("verified").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
+    let Some(addr) = obj
+        .get("address")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|a| is_valid_fort_address(a))
+    else {
+        obj.insert("verified".to_string(), Value::Bool(false));
+        obj.insert("stale_verification".to_string(), Value::Bool(true));
+        return;
+    };
+
+    // Resolve stored verified code_hash from item, falling back to `verified_sources` then `contracts`
+    let mut stored_hash = obj
+        .get("code_hash")
+        .or_else(|| obj.get("code_sha256"))
+        .and_then(|v| v.as_str())
+        .and_then(clean_hex_hash);
+    if stored_hash.is_none() {
+        if let Ok(Some(vs)) = dynamodb::get_item_pk(ddb, chain_id, "verified_sources", "address", &addr) {
+            stored_hash = vs
+                .get("code_hash")
+                .or_else(|| vs.get("code_sha256"))
+                .and_then(|v| v.as_str())
+                .and_then(clean_hex_hash);
+        }
+    }
+    if stored_hash.is_none() {
+        if let Ok(Some(c)) = dynamodb::get_item_pk(ddb, chain_id, "contracts", "address", &addr) {
+            stored_hash = c
+                .get("code_hash")
+                .or_else(|| c.get("code_sha256"))
+                .and_then(|v| v.as_str())
+                .and_then(clean_hex_hash);
+        }
+    }
+
+    // Fail CLOSED if stored hash is missing, RPC is unreachable, contract has no live code, or hashes differ!
+    let live_hash_opt = fetch_onchain_code_hash_cached(chain_id, &addr);
+    let matches_live = match (stored_hash.as_deref(), live_hash_opt) {
+        (Some(sh), Some(Some(lh))) => sh == lh,
+        _ => false,
+    };
+    if !matches_live {
+        obj.insert("verified".to_string(), Value::Bool(false));
+        obj.insert("stale_verification".to_string(), Value::Bool(true));
+    }
+}
+
+/// Reconciles all directory rows before returning `/api/v1/contracts` or `fortscan_list_contracts`,
+/// guaranteeing no stale pre-reset or upgraded contract is reported with `verified: true`.
+pub fn reconcile_directory_items(
+    chain_id: u64,
+    ddb: &dynamodb::DynamoConfig,
+    items: &mut [Value],
+) {
+    for item in items.iter_mut() {
+        reconcile_contract_verified_flag(chain_id, ddb, item);
+    }
 }
 
 fn invert_height_key(height: u64, addr: &str) -> String {
@@ -1886,16 +2001,21 @@ pub(crate) fn verify_and_publish_parsed(
     let mut wrote_vfs = false;
     let mut wrote_s3 = false;
 
-    let persisted = if vfs::write_vfs_file("sources", &unique_rel, &bundle_bytes).is_ok() {
-        wrote_vfs = true;
-        true
-    } else if let Some(ref bucket) = s3_bucket {
+    // Prefer single-shot SigV4 S3 PUT when SOURCES_S3_BUCKET is configured (1 HTTPS PUT instead
+    // of multiple S3VirtualFs roundtrips), falling back cleanly to /sources VFS mount.
+    let persisted = if let Some(ref bucket) = s3_bucket {
         if s3::put_json_object(&ddb, bucket, &unique_s3_key, &bundle_bytes).is_ok() {
             wrote_s3 = true;
+            true
+        } else if vfs::write_vfs_file("sources", &unique_rel, &bundle_bytes).is_ok() {
+            wrote_vfs = true;
             true
         } else {
             false
         }
+    } else if vfs::write_vfs_file("sources", &unique_rel, &bundle_bytes).is_ok() {
+        wrote_vfs = true;
+        true
     } else {
         false
     };
@@ -2038,12 +2158,14 @@ pub(crate) fn verify_and_publish_parsed(
         let mut d_vals = Map::new();
         d_vals.insert(":a".to_string(), json!(addr));
         d_vals.insert(":v".to_string(), json!(true));
+        d_vals.insert(":ch".to_string(), json!(chain_hash));
         d_vals.insert(":n".to_string(), json!(name));
         d_vals.insert(":if".to_string(), json!(interfaces));
         d_vals.insert(":dh".to_string(), json!(deploy_height));
         let mut d_parts = vec![
             "address = :a",
             "verified = :v",
+            "code_hash = :ch",
             "#n = if_not_exists(#n, :n)",
             "interfaces = if_not_exists(interfaces, :if)",
             "deploy_height = if_not_exists(deploy_height, :dh)",
@@ -2577,6 +2699,71 @@ mod tests {
         std::env::remove_var("SOURCES_S3_BUCKET");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn reconcile_directory_items_downgrades_stale_entries_and_preserves_live_matches() {
+        cache::clear();
+        let addr_live = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let addr_stale = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+        let addr_missing = "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce";
+        let live_hash = "aa".repeat(32);
+        let old_hash = "bb".repeat(32);
+        let new_hash = "cc".repeat(32);
+
+        let lh = live_hash.clone();
+        let nh = new_hash.clone();
+        http_client::mock_http::set_handler(move |_, url, _, _| {
+            if url.contains("amazonaws.com") {
+                return Ok((200, b"{}".to_vec()));
+            }
+            if url.contains(addr_live) {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({ "has_code": true, "code_hash": lh, "code_size": 100 })).unwrap(),
+                ));
+            }
+            if url.contains(addr_stale) {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({ "has_code": true, "code_hash": nh, "code_size": 100 })).unwrap(),
+                ));
+            }
+            if url.contains(addr_missing) {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({ "has_code": false, "code_hash": null, "code_size": 0 })).unwrap(),
+                ));
+            }
+            Ok((404, b"{}".to_vec()))
+        });
+
+        let ddb = dynamodb::DynamoConfig {
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET".into(),
+            session_token: None,
+            region: "eu-west-1".into(),
+            table_prefix: "fortscan".into(),
+        };
+        let mut items = vec![
+            json!({ "address": addr_live, "verified": true, "code_hash": live_hash }),
+            json!({ "address": addr_stale, "verified": true, "code_hash": old_hash }),
+            json!({ "address": addr_missing, "verified": true, "code_hash": old_hash }),
+        ];
+
+        reconcile_directory_items(4314, &ddb, &mut items);
+
+        assert_eq!(items[0]["verified"], json!(true));
+        assert!(items[0].get("stale_verification").is_none());
+
+        assert_eq!(items[1]["verified"], json!(false));
+        assert_eq!(items[1]["stale_verification"], json!(true));
+
+        assert_eq!(items[2]["verified"], json!(false));
+        assert_eq!(items[2]["stale_verification"], json!(true));
+
+        cache::clear();
         http_client::mock_http::clear_handler();
     }
 }

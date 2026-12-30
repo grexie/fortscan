@@ -85,6 +85,8 @@ export const BlockDetailPage: React.FC = () => {
       const res = verifyFinalityCertificateClientSide(cert, chainId, network.trustedValidators, {
         height: block.header.height,
         blockHash: hdrHash,
+        genesisHash: network.genesisHash || undefined,
+        blockHeader: block.header,
         supplyRoot: block.header.supply_root
           ? normalizeHex(block.header.supply_root, true)
           : undefined,
@@ -416,12 +418,15 @@ export const BlockDetailPage: React.FC = () => {
               </div>
               <div className="mt-1 font-mono text-[11.5px] space-y-0.5">
                 <div>
-                  Unified state_root: {verifyRes.stateRootMatches ? "MATCH" : "MISMATCH"} (
+                  State Root ({verifyRes.stateRootMode ?? "verified"}):{" "}
+                  {verifyRes.stateRootMatches ? "MATCH" : "MISMATCH"} (
                   {verifyRes.stateRootRecomputed})
                 </div>
                 <div>
-                  Block Binding: height={verifyRes.heightMatches ? "MATCH" : "MISMATCH"}, block_hash=
-                  {verifyRes.blockHashMatches ? "MATCH" : "MISMATCH"}, supply_root=
+                  Block Binding: genesis={verifyRes.genesisMatches ? "MATCH" : "MISMATCH"}, height=
+                  {verifyRes.heightMatches ? "MATCH" : "MISMATCH"}, block_hash=
+                  {verifyRes.blockHashMatches ? "MATCH" : "MISMATCH"}, header_bound=
+                  {verifyRes.headerBound ? "YES" : "NO"}, supply_root=
                   {verifyRes.supplyRootMatches ? "MATCH" : "MISMATCH"}
                 </div>
               </div>

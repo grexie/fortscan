@@ -116,9 +116,12 @@ export const TxsPage: React.FC = () => {
                         )}
                       </td>
                       <td>
-                        {matched?.valueBaseUnits ? (
-                          <span className="fs-pill-shielded font-mono">
-                            {formatUnits(matched.valueBaseUnits, 18, 4)} FORT
+                        {matched ? (
+                          <span
+                            className="fs-pill-shielded"
+                            title="Plaintext amount & direction are rendered strictly inside your isolated Honeypot wallet window"
+                          >
+                            Matched (In Honeypot)
                           </span>
                         ) : (
                           <span className="fs-badge-value">Shielded</span>

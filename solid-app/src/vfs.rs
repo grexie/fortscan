@@ -198,6 +198,8 @@ pub fn write_vfs_file(mount_name: &str, rel_path: &str, data: &[u8]) -> Result<(
     #[cfg(target_arch = "wasm32")]
     {
         let dirs = preopens::get_directories();
+        let mut matched_mount = false;
+        let mut last_err = String::new();
         for (dir, mount_path) in dirs {
             let norm = mount_path.trim_matches('/');
             let target_rel = if norm == mount_name {
@@ -207,42 +209,76 @@ pub fn write_vfs_file(mount_name: &str, rel_path: &str, data: &[u8]) -> Result<(
             } else {
                 continue;
             };
+            matched_mount = true;
 
-            if let Some((parent, _)) = target_rel.rsplit_once('/') {
-                let mut cur = String::new();
-                for seg in parent.split('/').filter(|s| !s.is_empty()) {
-                    if !cur.is_empty() {
-                        cur.push('/');
-                    }
-                    cur.push_str(seg);
-                    let _ = dir.create_directory_at(&cur);
-                }
-            }
-            if let Ok(file) = dir.open_at(
+            // Attempt direct open first (avoids unnecessary S3 `PutObject` directory-marker
+            // roundtrips on S3VirtualFs mounts). Only lazily create parent directories on failure.
+            let opened = match dir.open_at(
                 PathFlags::empty(),
                 &target_rel,
                 OpenFlags::CREATE | OpenFlags::TRUNCATE,
                 DescriptorFlags::WRITE,
             ) {
-                let mut offset = 0u64;
-                let mut ok = true;
-                while (offset as usize) < data.len() {
-                    match file.write(&data[offset as usize..], offset) {
-                        Ok(0) => {
-                            ok = false;
-                            break;
-                        }
-                        Ok(n) => offset = offset.saturating_add(n),
-                        Err(_) => {
-                            ok = false;
-                            break;
+                Ok(f) => Ok(f),
+                Err(_) => {
+                    if let Some((parent, _)) = target_rel.rsplit_once('/') {
+                        let mut cur = String::new();
+                        for seg in parent.split('/').filter(|s| !s.is_empty()) {
+                            if !cur.is_empty() {
+                                cur.push('/');
+                            }
+                            cur.push_str(seg);
+                            let _ = dir.create_directory_at(&cur);
                         }
                     }
+                    dir.open_at(
+                        PathFlags::empty(),
+                        &target_rel,
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                        DescriptorFlags::WRITE,
+                    )
                 }
-                if ok {
-                    return Ok(());
+            };
+
+            match opened {
+                Ok(file) => {
+                    let mut offset = 0u64;
+                    let mut write_err: Option<String> = None;
+                    while (offset as usize) < data.len() {
+                        match file.write(&data[offset as usize..], offset) {
+                            Ok(0) => {
+                                write_err = Some("short write (0 bytes)".to_string());
+                                break;
+                            }
+                            Ok(n) => offset = offset.saturating_add(n),
+                            Err(e) => {
+                                write_err = Some(format!("write failed: {e:?}"));
+                                break;
+                            }
+                        }
+                    }
+                    if write_err.is_none() {
+                        return Ok(());
+                    }
+                    last_err = format!(
+                        "VFS write /{mount_name}/{rel_path} failed: {}",
+                        write_err.unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    last_err = format!("VFS open /{mount_name}/{rel_path} failed: {e:?}");
                 }
             }
+        }
+
+        // Do NOT redundantly retry the exact same failing preopen mount via `std::fs::write`
+        // (which doubles failure latency on S3VirtualFs). Only try std::fs if no preopen matched.
+        if matched_mount {
+            return Err(if last_err.is_empty() {
+                format!("VFS write /{mount_name}/{rel_path} failed")
+            } else {
+                last_err
+            });
         }
 
         let abs = format!("/{mount_name}/{rel_path}");

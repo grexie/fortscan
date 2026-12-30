@@ -437,6 +437,16 @@ pub fn fast_base64_decode(raw: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
     }
+    if s.iter().any(|b| b.is_ascii_whitespace()) {
+        let compact: Vec<u8> = s
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        return base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .map_err(|e| e.to_string());
+    }
     base64::engine::general_purpose::STANDARD
         .decode(s)
         .map_err(|e| e.to_string())
@@ -575,6 +585,9 @@ pub fn hoist_large_json_fields(json: &[u8]) -> Option<HoistedJson<'_>> {
                 let Some(key_end) = skip_json_string(json, quote_pos) else {
                     break;
                 };
+                if key_end < quote_pos + 2 || key_end > len {
+                    break;
+                }
                 let key_slice = &json[quote_pos + 1..key_end - 1];
                 let mut cur = key_end;
                 while cur < len && json[cur].is_ascii_whitespace() {
@@ -732,9 +745,19 @@ pub fn hoist_large_json_fields(json: &[u8]) -> Option<HoistedJson<'_>> {
         return None;
     }
 
-    let removed: usize = replacements.iter().map(|(s, e, _)| e - s).sum();
-    let added: usize = replacements.iter().map(|(_, _, r)| r.len()).sum();
-    let mut patched = Vec::with_capacity(json.len() - removed + added);
+    // Defensive bounds & monotonicity check so hoisting can never panic on malformed input.
+    let mut prev_end = 0usize;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    for &(s, e, rep) in &replacements {
+        if s < prev_end || s > e || e > json.len() {
+            return None;
+        }
+        removed = removed.saturating_add(e - s);
+        added = added.saturating_add(rep.len());
+        prev_end = e;
+    }
+    let mut patched = Vec::with_capacity(json.len().saturating_sub(removed).saturating_add(added));
     let mut last = 0usize;
     for (s, e, rep) in replacements {
         patched.extend_from_slice(&json[last..s]);
@@ -1248,34 +1271,63 @@ fn create_deploy_intent_internal(
     };
 
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
-    if let Err(vfs_err) = vfs::write_vfs_file("sources", &wasm_rel_path, &raw_wasm) {
-        if let (Some(ddb), Some(bucket)) =
-            (dynamodb::DynamoConfig::from_env(), s3::sources_bucket_from_env())
-        {
-            let s3_key = format!("sources/{wasm_rel_path}");
-            if s3::put_bytes_object(&ddb, &bucket, &s3_key, &raw_wasm, "application/wasm").is_err()
-            {
-                return (
-                    502,
-                    json!({ "error": "failed to persist staged contract bytecode to storage" }),
-                );
-            }
-        } else {
-            let fallback_b64 = std::str::from_utf8(b64_bytes)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| fast_base64_encode(&raw_wasm));
-            if let Err(db_err) = db::put_raw(
+    let mut staged_ok = false;
+    let mut stage_errs: Vec<String> = Vec::new();
+
+    // 1. When AWS S3 credentials + SOURCES_S3_BUCKET are configured (Solid Hosted production),
+    //    write directly via single-shot SigV4 S3 PUT (~40ms, 1 HTTPS call instead of multiple
+    //    S3VirtualFs roundtrips).
+    if let (Some(ddb), Some(bucket)) =
+        (dynamodb::DynamoConfig::from_env(), s3::sources_bucket_from_env())
+    {
+        let s3_key = format!("sources/{wasm_rel_path}");
+        match s3::put_bytes_object(&ddb, &bucket, &s3_key, &raw_wasm, "application/wasm") {
+            Ok(()) => staged_ok = true,
+            Err(e) => stage_errs.push(format!("S3: {e}")),
+        }
+    }
+
+    // 2. Local dev / mounted VFS fallback (`/sources/deploy-intents/{id}.wasm`).
+    if !staged_ok {
+        match vfs::write_vfs_file("sources", &wasm_rel_path, &raw_wasm) {
+            Ok(()) => staged_ok = true,
+            Err(e) => stage_errs.push(format!("VFS: {e}")),
+        }
+    }
+
+    // 3. Durable `solid:db` fallback for payloads <= 200 KiB (fits safely inside 400 KiB item cap).
+    //    `solid:db/store.put_item` requires valid JSON `attributes_json`, so wrap base64 in an object!
+    if !staged_ok {
+        if raw_wasm.len() <= 200 * 1024 {
+            let fallback_b64 = fast_base64_encode(&raw_wasm);
+            let mut payload_json = String::with_capacity(fallback_b64.len() + 32);
+            payload_json.push_str("{\"compiled_wasm_base64\":\"");
+            payload_json.push_str(&fallback_b64);
+            payload_json.push_str("\"}");
+            match db::put_raw(
                 TABLE_AUTH,
                 &format!("DEPLOY_PAYLOAD#{intent_id}"),
                 None,
-                &fallback_b64,
+                &payload_json,
             ) {
-                return (
-                    502,
-                    json!({ "error": format!("failed to stage deploy intent (VFS: {vfs_err}; db: {db_err})") }),
-                );
+                Ok(()) => staged_ok = true,
+                Err(e) => stage_errs.push(format!("db: {e}")),
             }
+        } else {
+            stage_errs.push("db: payload exceeds 200 KiB inline fallback cap".to_string());
         }
+    }
+
+    if !staged_ok {
+        return (
+            502,
+            json!({
+                "error": format!(
+                    "failed to persist staged contract bytecode to storage ({})",
+                    stage_errs.join("; ")
+                )
+            }),
+        );
     }
 
     if let Err(e) = db::put_json(TABLE_AUTH, &format!("DEPLOY_INTENT#{intent_id}"), None, &meta) {
@@ -1349,14 +1401,49 @@ pub fn load_staged_intent_wasm(
         return None;
     }
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
-    let raw_wasm = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
-        let ddb = dynamodb::DynamoConfig::from_env()?;
-        let bucket = s3::sources_bucket_from_env()?;
-        s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
-            .ok()
-            .flatten()
-    })?;
+    let raw_wasm = load_staged_wasm_bytes(intent_id, &wasm_rel_path)?;
     Some((meta.code_hash, meta.code_size, raw_wasm))
+}
+
+fn load_staged_wasm_bytes(intent_id: &str, wasm_rel_path: &str) -> Option<Vec<u8>> {
+    if let (Some(ddb), Some(bucket)) =
+        (dynamodb::DynamoConfig::from_env(), s3::sources_bucket_from_env())
+    {
+        if let Ok(Some(bytes)) =
+            s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
+        {
+            return Some(bytes);
+        }
+    }
+    if let Some(bytes) = vfs::read_vfs_file("sources", wasm_rel_path) {
+        return Some(bytes);
+    }
+    if let Ok(Some(raw_entry)) =
+        db::get_raw(TABLE_AUTH, &format!("DEPLOY_PAYLOAD#{intent_id}"), None, true)
+    {
+        let trimmed = raw_entry.trim();
+        let b64_owned: String;
+        let b64_slice: &[u8] = if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(s) = val.get("compiled_wasm_base64").and_then(|v| v.as_str()) {
+                    b64_owned = s.to_string();
+                    b64_owned.as_bytes()
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        } else {
+            trimmed.as_bytes()
+        };
+        if let Ok(decoded) = fast_base64_decode(b64_slice) {
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 pub fn get_deploy_intent_bytes(
@@ -1376,13 +1463,7 @@ pub fn get_deploy_intent_bytes(
         );
     }
     let wasm_rel_path = format!("deploy-intents/{intent_id}.wasm");
-    let wasm_bytes_opt = vfs::read_vfs_file("sources", &wasm_rel_path).or_else(|| {
-        let ddb = dynamodb::DynamoConfig::from_env()?;
-        let bucket = s3::sources_bucket_from_env()?;
-        s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
-            .ok()
-            .flatten()
-    });
+    let wasm_bytes_opt = load_staged_wasm_bytes(intent_id, &wasm_rel_path);
     if let Some(raw_wasm) = wasm_bytes_opt {
         let b64 = fast_base64_encode(&raw_wasm);
         let mut bytes = serde_json::to_vec(&meta_val).unwrap_or_else(|_| b"{}".to_vec());
@@ -2852,5 +2933,283 @@ mod tests {
         assert_eq!(st_dup, 409);
 
         http_client::mock_http::clear_handler();
+    }
+
+    fn make_sized_wasm(total_bytes: usize, seed: u8) -> (String, Vec<u8>, String) {
+        assert!(total_bytes >= 8);
+        let mut wasm = Vec::with_capacity(total_bytes);
+        wasm.extend_from_slice(&[0x00, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00]);
+        for i in 8..total_bytes {
+            wasm.push(seed.wrapping_add((i & 0xff) as u8).wrapping_mul(31));
+        }
+        let code_hash = fast_sha3_256_hex(&wasm);
+        let b64 = fast_base64_encode(&wasm);
+        (b64, wasm, code_hash)
+    }
+
+    #[test]
+    fn mcp_create_deploy_intent_17487b_and_62000b_with_init_and_sha3_parity() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        thread_local! {
+            static S3_BLOBS: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+        }
+        S3_BLOBS.with(|m| m.borrow_mut().clear());
+
+        let _env_guard = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        vfs::mock_vfs::clear();
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST_R51");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST_R51");
+        std::env::set_var("AWS_REGION", "eu-west-1");
+        std::env::set_var("SOURCES_S3_BUCKET", "test-r51-sources");
+
+        http_client::mock_http::set_handler(|method, url, _hdrs, body| {
+            if let Some(idx) = url.find(".amazonaws.com") {
+                let path = url[idx + ".amazonaws.com".len()..].to_string();
+                match method {
+                    "PUT" => {
+                        let bytes = body.unwrap_or(&[]).to_vec();
+                        S3_BLOBS.with(|m| {
+                            m.borrow_mut().insert(path, bytes);
+                        });
+                        return Ok((200, Vec::new()));
+                    }
+                    "GET" => {
+                        let found = S3_BLOBS.with(|m| m.borrow().get(&path).cloned());
+                        return match found {
+                            Some(b) => Ok((200, b)),
+                            None => Ok((404, Vec::new())),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Ok((404, Vec::new()))
+        });
+
+        let owner = make_auth("acct_r51_mcp", vec!["read", "verify", "deploy"]);
+
+        // 1. 17,487-byte WASM with NO init calldata via MCP tools/call
+        let (b64_17k, wasm_17k, expected_hash_17k) = make_sized_wasm(17_487, 0x33);
+        let rpc_17k = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_create_deploy_intent",
+                "arguments": {
+                    "chain_id": 4314,
+                    "name": "SmallContract17K",
+                    "compiled_wasm_base64": b64_17k
+                }
+            }
+        }))
+        .unwrap();
+        let (http_st1, resp_opt1) =
+            crate::mcp::handle_jsonrpc(&rpc_17k, &owner, "https://fortscan.grexie.com");
+        assert_eq!(http_st1, 200);
+        let resp1: Value = serde_json::from_slice(&resp_opt1.unwrap()).unwrap();
+        assert_eq!(resp1["result"]["isError"], json!(false));
+        let sc1 = &resp1["result"]["structuredContent"];
+        assert_eq!(sc1["code_size"], json!(17_487));
+        assert_eq!(sc1["code_hash"], json!(expected_hash_17k));
+        assert_eq!(sc1["creator_only_init"], json!(false));
+        let iid1 = sc1["intent_id"].as_str().unwrap();
+        assert!(iid1.starts_with("dep_"));
+        assert!(sc1["authorize_url"].as_str().unwrap().contains("#cb="));
+
+        // Verify Honeypot fetch round-trip returns exact 17,487 B bytecode & SHA3-256 parity
+        let (get_st1, get_raw1) =
+            get_deploy_intent_bytes(iid1, true, "https://fortscan.grexie.com");
+        assert_eq!(get_st1, 200);
+        let fetched1: Value = serde_json::from_slice(&get_raw1).unwrap();
+        let decoded1 = fast_base64_decode(
+            fetched1["compiled_wasm_base64"].as_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded1, wasm_17k);
+        assert_eq!(fast_sha3_256_hex(&decoded1), expected_hash_17k);
+
+        // 2. 62,000-byte WASM WITH init calldata (0x00000000...) via MCP tools/call
+        let (b64_62k, wasm_62k, expected_hash_62k) = make_sized_wasm(62_000, 0x99);
+        let init_cd = format!("0x00000000{}", "ab".repeat(96));
+        let rpc_62k = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_create_deploy_intent",
+                "arguments": {
+                    "chain_id": 4314,
+                    "name": "LargeContract62K",
+                    "symbol": "LG62",
+                    "compiled_wasm_base64": b64_62k,
+                    "init_calldata_hex": init_cd,
+                    "gas_limit": 12_000_000,
+                    "init_gas_limit": 4_000_000
+                }
+            }
+        }))
+        .unwrap();
+        let (http_st2, resp_opt2) =
+            crate::mcp::handle_jsonrpc(&rpc_62k, &owner, "https://fortscan.grexie.com");
+        assert_eq!(http_st2, 200);
+        let resp2: Value = serde_json::from_slice(&resp_opt2.unwrap()).unwrap();
+        assert_eq!(resp2["result"]["isError"], json!(false));
+        let sc2 = &resp2["result"]["structuredContent"];
+        assert_eq!(sc2["code_size"], json!(62_000));
+        assert_eq!(sc2["code_hash"], json!(expected_hash_62k));
+        assert_eq!(sc2["creator_only_init"], json!(true));
+        let iid2 = sc2["intent_id"].as_str().unwrap();
+
+        let (get_st2, get_raw2) =
+            get_deploy_intent_bytes(iid2, true, "https://fortscan.grexie.com");
+        assert_eq!(get_st2, 200);
+        let fetched2: Value = serde_json::from_slice(&get_raw2).unwrap();
+        let decoded2 = fast_base64_decode(
+            fetched2["compiled_wasm_base64"].as_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded2, wasm_62k);
+        assert_eq!(fast_sha3_256_hex(&decoded2), expected_hash_62k);
+
+        // Confirm direct S3 PUT stored both exact binary payloads
+        S3_BLOBS.with(|m| {
+            let map = m.borrow();
+            assert_eq!(
+                map.get(&format!("/sources/deploy-intents/{iid1}.wasm")).map(Vec::len),
+                Some(17_487)
+            );
+            assert_eq!(
+                map.get(&format!("/sources/deploy-intents/{iid2}.wasm")).map(Vec::len),
+                Some(62_000)
+            );
+        });
+
+        // 3. When S3 PUT fails AND VFS fails, falls back cleanly to solid:db (no panic/502 trap!)
+        vfs::mock_vfs::set_fail_writes(true);
+        http_client::mock_http::set_handler(|_, _, _, _| Ok((500, b"S3 transient failure".to_vec())));
+        let (http_st3, resp_opt3) =
+            crate::mcp::handle_jsonrpc(&rpc_17k, &owner, "https://fortscan.grexie.com");
+        assert_eq!(http_st3, 200);
+        let resp3: Value = serde_json::from_slice(&resp_opt3.unwrap()).unwrap();
+        assert_eq!(resp3["result"]["isError"], json!(false));
+        let iid3 = resp3["result"]["structuredContent"]["intent_id"].as_str().unwrap();
+        let loaded3 = load_staged_intent_wasm(iid3, "acct_r51_mcp").expect("db fallback load");
+        assert_eq!(loaded3.0, expected_hash_17k);
+        assert_eq!(loaded3.2, wasm_17k);
+
+        vfs::mock_vfs::clear();
+        std::env::remove_var("SOURCES_S3_BUCKET");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        std::env::remove_var("AWS_REGION");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn mcp_create_deploy_bundle_10_steps_with_init_refs_and_sha3_parity() {
+        let _env_guard = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        vfs::mock_vfs::clear();
+        std::env::remove_var("SOURCES_S3_BUCKET");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+
+        let owner = make_auth("acct_r51_bundle10", vec!["read", "verify", "deploy"]);
+
+        // Pre-stage steps 0..5 via individual deploy intents and inline steps 5..10 in the bundle
+        let mut expected_hashes: Vec<String> = Vec::with_capacity(10);
+        let mut steps_json: Vec<Value> = Vec::with_capacity(10);
+
+        for i in 0..10usize {
+            let wasm_len = 17_487 + i * 2_048;
+            let (b64, _wasm, hash) = make_sized_wasm(wasm_len, (i as u8) + 1);
+            expected_hashes.push(hash.clone());
+            let sid = format!("step_{i}");
+            let init_cd = format!("0x00000000{}", "00".repeat(32));
+
+            if i < 5 {
+                let stage_body = serde_json::to_vec(&json!({
+                    "chain_id": 4314,
+                    "name": format!("BundleContract{i}"),
+                    "compiled_wasm_base64": b64
+                }))
+                .unwrap();
+                let (st, created) =
+                    create_deploy_intent(&stage_body, &owner, "https://fortscan.grexie.com");
+                assert_eq!(st, 201);
+                let iid = created["intent_id"].as_str().unwrap().to_string();
+                let mut step_obj = json!({
+                    "id": sid,
+                    "intent_id": iid,
+                    "name": format!("BundleContract{i}"),
+                });
+                if i > 0 {
+                    step_obj["init_calldata_hex"] = json!(init_cd);
+                    step_obj["init_refs"] = json!([{
+                        "byte_offset": 4,
+                        "ref": format!("step_{}", i - 1)
+                    }]);
+                }
+                steps_json.push(step_obj);
+            } else {
+                steps_json.push(json!({
+                    "id": sid,
+                    "name": format!("BundleContract{i}"),
+                    "compiled_wasm_base64": b64,
+                    "init_calldata_hex": init_cd,
+                    "init_refs": [{
+                        "byte_offset": 4,
+                        "ref": format!("step_{}", i - 1)
+                    }]
+                }));
+            }
+        }
+
+        let rpc_bundle = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_create_deploy_bundle",
+                "arguments": {
+                    "chain_id": 4314,
+                    "name": "TenStepProtocolRollout",
+                    "ttl_seconds": 86400,
+                    "steps": steps_json
+                }
+            }
+        }))
+        .unwrap();
+
+        let (http_st, resp_opt) =
+            crate::mcp::handle_jsonrpc(&rpc_bundle, &owner, "https://fortscan.grexie.com");
+        assert_eq!(http_st, 200);
+        let resp: Value = serde_json::from_slice(&resp_opt.unwrap()).unwrap();
+        assert_eq!(resp["result"]["isError"], json!(false), "resp={resp}");
+        let sc = &resp["result"]["structuredContent"];
+        let bid = sc["bundle_id"].as_str().unwrap();
+        assert!(bid.starts_with("bun_"));
+        assert!(sc["authorize_url"].as_str().unwrap().contains("#cb="));
+
+        let returned_steps = sc["steps"].as_array().unwrap();
+        assert_eq!(returned_steps.len(), 10);
+        for (i, step) in returned_steps.iter().enumerate() {
+            assert_eq!(step["id"], json!(format!("step_{i}")));
+            assert_eq!(step["code_hash"], json!(expected_hashes[i]));
+            assert_eq!(step["code_size"], json!(17_487 + i * 2_048));
+            assert!(step["intent_id"].as_str().unwrap().starts_with("dep_"));
+        }
+
+        // Round-trip GET deploy bundle never leaks callback_secret and preserves all 10 steps
+        let (get_st, fetched) =
+            get_deploy_bundle(bid, "https://fortscan.grexie.com", Some(&owner.account_id));
+        assert_eq!(get_st, 200);
+        assert!(!fetched["authorize_url"].as_str().unwrap().contains("#cb="));
+        assert_eq!(fetched["steps"].as_array().unwrap().len(), 10);
     }
 }

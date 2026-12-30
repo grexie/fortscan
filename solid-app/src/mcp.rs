@@ -39,7 +39,7 @@ fn format_iso_utc(secs: u64) -> String {
 pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
     json!({
         "name": "fortscan",
-        "version": "0.8.8",
+        "version": "0.8.9",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": format!("{origin}/mcp"),
@@ -213,7 +213,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.8.8" },
+                    "forc_version": { "type": "string", "default": "v0.8.9" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -994,13 +994,17 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let Some(ref cfg) = ddb else {
                 return mcp_tool_err("Index storage is not configured");
             };
+            tx_index::sync_tip_to_dynamodb(chain_id, cfg);
             match dynamodb::query_pk(cfg, chain_id, "directory", "category", &category, limit, true, None) {
-                Ok(items) => mcp_tool_ok(json!({
-                    "chain_id": chain_id,
-                    "category": category,
-                    "count": items.len(),
-                    "items": items
-                })),
+                Ok(mut items) => {
+                    verify::reconcile_directory_items(chain_id, cfg, &mut items);
+                    mcp_tool_ok(json!({
+                        "chain_id": chain_id,
+                        "category": category,
+                        "count": items.len(),
+                        "items": items
+                    }))
+                }
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -1142,6 +1146,9 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             if chain_id == 4134 {
                 return mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).");
             }
+            if !tx_index::tag_activity_indexing_enabled() {
+                return mcp_tool_err("Per-tag activity indexing is disabled by default for shielded privacy (EXPLORER-006). Set FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1 to enable opt-in tag activity queries.");
+            }
             let Some(tag_raw) = args.get("tag32").and_then(|v| v.as_str()) else {
                 return mcp_tool_err("missing required argument `tag32`");
             };
@@ -1253,7 +1260,7 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             let Some(ref cfg) = ddb else {
                 return mcp_tool_err("Index storage is not configured");
             };
-            let hits = crate::search_dynamodb(cfg, chain_id, q);
+            let hits = crate::search_dynamodb(cfg, chain_id, q, tx_index::tag_activity_indexing_enabled());
             mcp_tool_ok(json!({ "chain_id": chain_id, "query": q, "hits": hits }))
         }
 
@@ -1659,7 +1666,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     },
                     "serverInfo": {
                         "name": "fortscan",
-                        "version": "0.8.8"
+                        "version": "0.8.9"
                     },
                     "instructions": format!(
                         "Fortscan MCP Server for Fortitude (FORT). Read the bundled skill resource `{SKILL_RESOURCE_URI}` (also at {public_origin}/skill/SKILL.md) for `forc`/`fort` compilation, FIP/FRC standards, Honeypot contract-deploy deep links (`fortscan_create_deploy_intent` -> https://honeypot.grexie.com/deploy?intent=...), temporary CLI verification keys (`fortscan_create_temp_api_key`, max 2 active, <= 30m), and verification limits (5/min per account). After deploying or verifying any contract, ALWAYS give the user clickable links to {public_origin}/tx/<tx_hash> and {public_origin}/contract/<fort1_address>#code."
@@ -1827,6 +1834,36 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
             }
 
+            if call_name == "fortscan_create_deploy_bundle" {
+                let (st, res) = match call_arguments {
+                    Some(ParsedToolArgs::Raw(raw)) => {
+                        deploy_intent::create_deploy_bundle(
+                            raw.get().as_bytes(),
+                            auth,
+                            public_origin,
+                        )
+                    }
+                    _ => (
+                        400,
+                        json!({ "error": "missing deploy bundle arguments" }),
+                    ),
+                };
+                let tool_val = if (200..300).contains(&st) {
+                    mcp_tool_ok(res)
+                } else {
+                    let err = res["error"]
+                        .as_str()
+                        .unwrap_or("failed to create deploy bundle")
+                        .to_string();
+                    json!({
+                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "structuredContent": res,
+                        "isError": true
+                    })
+                };
+                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
+            }
+
             let raw_args_opt = match call_arguments {
                 Some(ParsedToolArgs::Raw(r)) => Some(r),
                 _ => None,
@@ -1942,7 +1979,7 @@ pub fn openapi_json() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "Fortscan API & MCP",
-            "version": "0.8.8",
+            "version": "0.8.9",
             "description": "Passkey-authenticated REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, Honeypot deploy deep links, temporary CLI verification keys, holders, and tag32 activity."
         },
         "servers": [{ "url": "https://fortscan.grexie.com" }],
@@ -2127,7 +2164,7 @@ When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zer
    - **Contract Event Logs (`fortscan_get_contract_logs` / `GET /api/v1/contracts/{address}/logs`):** Paginates RPC `/logs` (within the 1,000-block window) so wallets and indexers can rebuild FRC-34 and `ShieldedAssetVault` Merkle trees.
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
-5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `shielded external` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 64 KiB contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
+5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `external shielded` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 64 KiB contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
 
 ### Alternative: Headless REST Verification (`POST /api/v1/verify`)
 

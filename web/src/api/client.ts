@@ -281,8 +281,12 @@ export const fortscanApi = {
     }
     if (chainId === 4314) {
       const cat = category.toUpperCase();
+      // Only fall back to genesis-level (height 0) policy contracts when DynamoDB directory is empty
+      // so stale pre-reset contracts never reappear after a testnet reset (`EXPLORER-003`).
       const filtered = MARANAIA_KNOWN_CONTRACTS.filter(
-        (c) => cat === "ALL" || c.interfaces.some((i) => i.toUpperCase() === cat)
+        (c) =>
+          c.deploy_height === 0 &&
+          (cat === "ALL" || c.interfaces.some((i) => i.toUpperCase() === cat))
       );
       return { items: filtered, source: "seed" };
     }
@@ -353,13 +357,16 @@ export const fortscanApi = {
     chainId: ChainId,
     tagHex: string,
     limit = 50
-  ): Promise<{ items: TagActivityRecord[]; nextCursor?: string }> {
+  ): Promise<{ items: TagActivityRecord[]; nextCursor?: string; restrictedReason?: string }> {
     try {
       const clean = tagHex.trim().replace(/^0x/i, "").toLowerCase();
       return await fetchJson(
         withChain(`/api/v1/tags/${encodeURIComponent(clean)}/activity?limit=${limit}`, chainId)
       );
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        return { items: [], restrictedReason: err.message };
+      }
       return { items: [] };
     }
   },

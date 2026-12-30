@@ -428,10 +428,12 @@ export const HomePage: React.FC = () => {
                       </div>
 
                       <div className="col-span-3 text-right">
-                        {matched && matched.valueBaseUnits ? (
-                          <span className="fs-pill-shielded font-mono">
-                            {matched.direction === "in" ? "+" : ""}
-                            {formatUnits(matched.valueBaseUnits, 18, 4)} FORT
+                        {matched ? (
+                          <span
+                            className="fs-pill-shielded"
+                            title="Plaintext amount & direction are rendered strictly inside your isolated Honeypot wallet window"
+                          >
+                            Matched (In Honeypot)
                           </span>
                         ) : viewSession && tx.encryptedNotes.length > 0 ? (
                           <button

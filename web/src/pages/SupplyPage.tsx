@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
-import type { CommitteeResponse, SupplyResponse } from "../api/types";
+import type { BlockHeaderJson, CommitteeResponse, SupplyResponse } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { formatUnits } from "../codec/fip4";
 import {
+  computeBlockHeaderHash,
   computeVestedSupplyBreakdown,
   MAX_SUPPLY_CAP,
   selectCommitteeForFinality,
@@ -19,58 +20,116 @@ export const SupplyPage: React.FC = () => {
   const { chainId, network, supply: ctxSupply, wsState } = useApp();
   const [supply, setSupply] = useState<SupplyResponse | null>(ctxSupply);
   const [committee, setCommittee] = useState<CommitteeResponse | null>(null);
-  const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(() =>
-    ctxSupply
-      ? verifySupplySnapshotClientSide(
-          ctxSupply.snapshot,
-          ctxSupply.chain_id,
-          ctxSupply.supply_root,
-          ctxSupply.header_supply_root,
-          {
-            unspent_sponsor_budgets: ctxSupply.unspent_sponsor_budgets,
-            testnet_genesis_liquid: ctxSupply.testnet_genesis_liquid,
-            deferred_escrow_total: ctxSupply.deferred_escrow_total,
-          }
-        )
-      : null
-  );
+  const [certHeader, setCertHeader] = useState<BlockHeaderJson | null>(null);
+  const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(() => {
+    if (!ctxSupply?.snapshot) return null;
+    try {
+      return verifySupplySnapshotClientSide(
+        ctxSupply.snapshot,
+        ctxSupply.chain_id,
+        ctxSupply.supply_root,
+        ctxSupply.header_supply_root,
+        {
+          unspent_sponsor_budgets: ctxSupply.unspent_sponsor_budgets,
+          testnet_genesis_liquid: ctxSupply.testnet_genesis_liquid,
+          deferred_escrow_total: ctxSupply.deferred_escrow_total,
+        }
+      );
+    } catch {
+      return null;
+    }
+  });
   const [certResult, setCertResult] = useState<FinalityVerificationResult | null>(null);
   const [loading, setLoading] = useState(!ctxSupply);
 
-  const evaluateSupply = (res: SupplyResponse, comm: CommitteeResponse | null) => {
-    const sv = verifySupplySnapshotClientSide(
-      res.snapshot,
-      res.chain_id,
-      res.supply_root,
-      res.header_supply_root,
-      {
-        unspent_sponsor_budgets: res.unspent_sponsor_budgets,
-        testnet_genesis_liquid: res.testnet_genesis_liquid,
-        deferred_escrow_total: res.deferred_escrow_total,
-      }
-    );
-    setVerifyResult(sv);
+  const evaluateSupply = (
+    res: SupplyResponse,
+    comm: CommitteeResponse | null,
+    header: BlockHeaderJson | null
+  ) => {
+    if (!res?.snapshot) {
+      setVerifyResult(null);
+      setCertResult(null);
+      return;
+    }
+    let sv: SupplyVerificationResult;
+    try {
+      sv = verifySupplySnapshotClientSide(
+        res.snapshot,
+        res.chain_id,
+        res.supply_root,
+        res.header_supply_root,
+        {
+          unspent_sponsor_budgets: res.unspent_sponsor_budgets,
+          testnet_genesis_liquid: res.testnet_genesis_liquid,
+          deferred_escrow_total: res.deferred_escrow_total,
+        }
+      );
+      setVerifyResult(sv);
+    } catch {
+      setVerifyResult(null);
+      setCertResult(null);
+      return;
+    }
     if (res.finality_certificate) {
-      const headerCommitteeRoot = (res as unknown as { header_committee_root?: string | null })
-        .header_committee_root;
-      const committeeOpts = selectCommitteeForFinality(
-        comm,
-        network.trustedValidators,
-        headerCommitteeRoot,
-        network.trustedCommitteeRoots
-      );
-      setCertResult(
-        verifyFinalityCertificateClientSide(
-          res.finality_certificate,
-          res.chain_id,
+      try {
+        const expectedHeight = res.finalized_height || res.height;
+        const matchingHeader =
+          header && Number(header.height) === Number(res.finality_certificate.height)
+            ? header
+            : null;
+        const headerCommitteeRoot =
+          matchingHeader?.committee_root ??
+          (res as unknown as { header_committee_root?: string | null }).header_committee_root;
+        const committeeOpts = selectCommitteeForFinality(
+          comm,
           network.trustedValidators,
-          {
-            height: res.finalized_height || res.height,
-            supplyRoot: sv.computedSupplyRoot,
-            ...committeeOpts,
-          }
-        )
-      );
+          headerCommitteeRoot,
+          network.trustedCommitteeRoots
+        );
+        const hdrHash = matchingHeader
+          ? (() => {
+              try {
+                return computeBlockHeaderHash(matchingHeader);
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined;
+        setCertResult(
+          verifyFinalityCertificateClientSide(
+            res.finality_certificate,
+            res.chain_id,
+            network.trustedValidators,
+            {
+              height: expectedHeight,
+              genesisHash: network.genesisHash || undefined,
+              blockHeader: matchingHeader,
+              blockHash: hdrHash,
+              supplyRoot: matchingHeader ? sv.computedSupplyRoot : undefined,
+              ...committeeOpts,
+            }
+          )
+        );
+      } catch (err) {
+        setCertResult({
+          valid: false,
+          quorumMode: "pinned-roster",
+          verifiedSigners: [],
+          failedSigners: [],
+          quorumRequired: network.quorumThreshold,
+          verifiedWeight: 0,
+          quorumWeightRequired: network.quorumThreshold,
+          stateRootRecomputed: "",
+          stateRootMatches: false,
+          genesisMatches: false,
+          heightMatches: false,
+          blockHashMatches: false,
+          headerBound: false,
+          supplyRootMatches: false,
+          reason: err instanceof Error ? err.message : "FinalityCertificate verification failed",
+        });
+      }
     } else {
       setCertResult(null);
     }
@@ -91,12 +150,34 @@ export const SupplyPage: React.FC = () => {
     };
   }, [chainId]);
 
+  // Fetch the certified block header matching `supply.finality_certificate.height` so we can
+  // cryptographically bind `computedSupplyRoot == header.supply_root` -> `computeBlockHeaderHash(header) == cert.block_hash`!
+  const certHeight = supply?.finality_certificate?.height ?? 0;
+  useEffect(() => {
+    if (!certHeight || certHeight <= 0) {
+      setCertHeader(null);
+      return;
+    }
+    let active = true;
+    fortscanApi
+      .getBlock(chainId, certHeight, false)
+      .then((blk) => {
+        if (active && blk?.header) setCertHeader(blk.header);
+      })
+      .catch(() => {
+        if (active) setCertHeader(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [chainId, certHeight]);
+
   useEffect(() => {
     if (!ctxSupply) return;
     setSupply(ctxSupply);
     setLoading(false);
-    evaluateSupply(ctxSupply, committee);
-  }, [ctxSupply, committee, network.trustedValidators]);
+    evaluateSupply(ctxSupply, committee, certHeader);
+  }, [ctxSupply, committee, certHeader, network.trustedValidators, network.genesisHash]);
 
   useEffect(() => {
     if (ctxSupply || wsState === "live") return;
@@ -107,7 +188,7 @@ export const SupplyPage: React.FC = () => {
         const res = await fortscanApi.getSupply(chainId);
         if (active) {
           setSupply(res);
-          evaluateSupply(res, committee);
+          evaluateSupply(res, committee, certHeader);
         }
       } catch {
         // retain ctxSupply if present
@@ -119,7 +200,7 @@ export const SupplyPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [chainId, ctxSupply, wsState, committee, network.trustedValidators]);
+  }, [chainId, ctxSupply, wsState, committee, certHeader, network.trustedValidators, network.genesisHash]);
 
   const snap = supply?.snapshot;
   const breakdown = computeVestedSupplyBreakdown(snap);
@@ -168,7 +249,7 @@ export const SupplyPage: React.FC = () => {
             <div className="fs-label">30% Fortitude Grants DAO (FIP-116)</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">30,000,000 FORT</div>
             <div className="mt-0.5 text-[12px] text-[#71717A]">
-              4 ring-fenced 20-year linear pools (15M / 5M / 5M / 5M)
+              4 ring-fenced 20-year linear pools (15M / 6M / 7M / 2M)
             </div>
           </div>
           <div className="p-4">
@@ -270,8 +351,8 @@ export const SupplyPage: React.FC = () => {
                 >
                   {fullyVerified
                     ? certResult!.quorumMode === "epoch-weighted"
-                      ? `Verified against consensus header & ${certResult!.verifiedWeight}/${certResult!.quorumWeightRequired} weighted ML-DSA-65 quorum (${certResult!.verifiedSigners.length} signers)`
-                      : `Verified against consensus header & ${certResult!.verifiedSigners.length}/${certResult!.quorumRequired} ML-DSA-65 quorum`
+                      ? `Verified against ${certResult!.headerBound ? "bound block header" : "consensus header"} & ${certResult!.verifiedWeight}/${certResult!.quorumWeightRequired} weighted ML-DSA-65 quorum (${certResult!.verifiedSigners.length} signers)`
+                      : `Verified against ${certResult!.headerBound ? "bound block header" : "consensus header"} & ${certResult!.verifiedSigners.length}/${certResult!.quorumRequired} ML-DSA-65 quorum`
                     : rootAndHeaderOk
                       ? certResult
                         ? `Header root matched, but certificate check failed: ${certResult.reason}`
@@ -337,9 +418,9 @@ export const SupplyPage: React.FC = () => {
                 { k: "circulating_vested_derived", label: "Vested Circulating Supply (Net of Burns)", v: breakdown.circulatingVested.toString() },
                 { k: "locked_unvested_derived", label: "Time-Locked Unvested Genesis Principal", v: breakdown.lockedUnvested.toString() },
                 { k: "ecosystem_grants_emitted", label: "DAO Pool 1: Ecosystem Development Vested (15M cap, 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
-                { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Vested (5M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
-                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Vested (5M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
-                { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Vested (5M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
+                { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Vested (6M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
+                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Vested (7M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
+                { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Vested (2M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
                 { k: "grexie_treasury_emitted", label: "Grexie Development Treasury Vested (10M cap, 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
                 { k: "validator_rewards_emitted", label: "Validator and Useful-Work Rewards (60M cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },

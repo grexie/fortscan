@@ -103,6 +103,7 @@ export interface CommitteeResponse {
 
 export interface BlockHeaderJson {
   chain_id: number;
+  genesis_hash?: string | number[] | null;
   protocol_version: number;
   upgrade_signal?: number | null;
   height: number;

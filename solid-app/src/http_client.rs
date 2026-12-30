@@ -13,6 +13,11 @@ use wasi::io::streams::StreamError;
 
 pub const MAX_HTTP_RESP_BYTES: usize = 4 * 1024 * 1024;
 
+/// WASI Preview 2 `wasi:io/streams.output-stream.blocking-write-and-flush` enforces a hard
+/// 4,096-byte upper bound per call (`wasmtime-wasi-io` traps the guest immediately with
+/// `Buffer too large for blocking-write-and-flush (expected at most 4096)` if exceeded).
+pub const MAX_WASI_BLOCKING_WRITE_BYTES: usize = 4096;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedHttpsUrl<'a> {
     pub authority: &'a str,
@@ -276,7 +281,7 @@ pub fn send_request(
         let fields = Fields::new();
         let _ = fields.set(
             &"user-agent".to_string(),
-            &[b"Fortscan/0.8.8 (SolidHosted)".to_vec()],
+            &[b"Fortscan/0.8.9 (SolidHosted)".to_vec()],
         );
         for (k, v) in headers_kv {
             let _ = fields.set(&k.to_ascii_lowercase(), &[v.as_bytes().to_vec()]);
@@ -322,7 +327,7 @@ pub fn send_request(
                 let stream = ob
                     .write()
                     .map_err(|_| "outgoing body stream err".to_string())?;
-                for chunk in b.chunks(65_536) {
+                for chunk in b.chunks(MAX_WASI_BLOCKING_WRITE_BYTES) {
                     stream
                         .blocking_write_and_flush(chunk)
                         .map_err(|_| "outgoing body write err".to_string())?;
@@ -424,5 +429,19 @@ mod tests {
         assert!(is_allowed_verifier_url("https://verifier.fortscan.grexie.com/verify").is_ok());
         assert!(is_allowed_verifier_url("https://evil.example.com/verify").is_err());
         std::env::remove_var("VERIFIER_ALLOWED_HOSTS");
+    }
+
+    #[test]
+    fn outgoing_blocking_write_chunk_respects_wasi_4096_byte_ceiling() {
+        assert!(
+            MAX_WASI_BLOCKING_WRITE_BYTES > 0 && MAX_WASI_BLOCKING_WRITE_BYTES <= 4096,
+            "wasi:io/streams blocking-write-and-flush traps above 4096 bytes"
+        );
+        for size in [17_487usize, 26_208, 62_000] {
+            let payload = vec![0x42u8; size];
+            let chunks: Vec<&[u8]> = payload.chunks(MAX_WASI_BLOCKING_WRITE_BYTES).collect();
+            assert!(chunks.iter().all(|c| c.len() <= 4096));
+            assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), size);
+        }
     }
 }

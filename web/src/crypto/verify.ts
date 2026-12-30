@@ -1,13 +1,14 @@
 /**
  * Client-Side Cryptographic Verification for Fortscan:
- * 1. FIP-104 `supply_root` recomputation & 100M FORT conservation invariant checks
- * 2. Multi-validator ML-DSA-65 `FinalityCertificate` verification (fort:ckpt:v2:)
- * 3. BlockHeader V13/V14 (`fort:blk:hdr:v6:`) canonical hash verification
+ * 1. FIP-104 `supply_root` (v1/v2/v3/v4) recomputation & 100M FORT conservation invariant checks
+ * 2. Multi-validator ML-DSA-65 `FinalityCertificate` verification (`fort:ckpt:v2:` + `fort:sig:v1`)
+ *    matching `fort-node/src/sync.rs` and `libfortitude/src/rpc.ts` byte-for-byte
+ * 3. Canonical `BlockHeader` (`fort:blk:hdr:v3:`..`v7:`, including V15 `genesis_hash`-bound v7)
+ *    hash verification & header-to-certificate `supply_root` binding
  */
 
 import { sha3_256 } from "@noble/hashes/sha3";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
-import { getMessage } from "@noble/post-quantum/utils";
 import {
   bytesToHex,
   concatBytes,
@@ -24,12 +25,40 @@ export const MAX_SUPPLY_CAP = 100_000_000n * FORT_BASE;
 export const GENESIS_VESTING_CAP = 40_000_000n * FORT_BASE;
 export const REWARDS_POOL_CAP = 60_000_000n * FORT_BASE;
 
+export const PROTOCOL_VERSION_V10_BFT = 10;
+export const PROTOCOL_VERSION_V11_GENESIS_ECON = 11;
+export const PROTOCOL_VERSION_V13_080 = 13;
+export const PROTOCOL_VERSION_V14_083 = 14;
+export const PROTOCOL_VERSION_V15_088 = 15;
+export const PROTOCOL_VERSION_V16_089 = 16;
+
 export const MARANAIA_TRUSTED_VALIDATORS: readonly string[] = [
   "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
   "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
   "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
   "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd",
 ];
+
+const GENESIS_DOMAIN = te.encode("fort:genesis:v1:");
+const CKPT_DOMAIN = te.encode("fort:ckpt:v2:");
+const FORT_SIG_CONTEXT = te.encode("fort:sig:v1");
+const STATE_ROOT_DOMAIN = te.encode("fort:state-root:v1:");
+const CUSTODY_STATE_FOLD_DOMAIN = te.encode("fort:state:v2:custody:");
+const CUSTODY_NOTES_STATE_FOLD_DOMAIN = te.encode("fort:state:v3:modeb:");
+const SPONSOR_STATE_FOLD_DOMAIN = te.encode("fort:state:v4:sponsor:");
+const DEFERRED_STATE_FOLD_DOMAIN = te.encode("fort:state:v4:deferred:");
+const CHAIN_META_STATE_FOLD_DOMAIN = te.encode("fort:state:v5:meta:");
+
+const MAX_FINALITY_ATTESTATIONS = 256;
+
+// `@noble/post-quantum@0.4.1` runtime public API takes `(pk, msg, sig, ctx?)`
+// and wipes the framed message buffer before returning.
+const mlDsa65PublicVerify = ml_dsa65.verify as unknown as (
+  publicKey: Uint8Array,
+  msg: Uint8Array,
+  sig: Uint8Array,
+  ctx?: Uint8Array
+) => boolean;
 
 function u32le(n: number): Uint8Array {
   const b = new Uint8Array(4);
@@ -51,6 +80,127 @@ function u128le(n: bigint | string | number): Uint8Array {
     v >>= 8n;
   }
   return b;
+}
+
+function eqBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export type BytesLikeJson = string | number[] | Uint8Array;
+
+function toCheckedBytes(input: unknown, expectedLen?: number, label = "bytes"): Uint8Array {
+  if (input instanceof Uint8Array) {
+    if (expectedLen !== undefined && input.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${input.length}`);
+    }
+    return input;
+  }
+  if (typeof input === "string") {
+    const clean = input.trim().replace(/^0x/i, "");
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+      throw new Error(`${label} is not valid hex`);
+    }
+    const bytes = hexToBytes(clean);
+    if (expectedLen !== undefined && bytes.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${bytes.length}`);
+    }
+    return bytes;
+  }
+  if (Array.isArray(input)) {
+    if (expectedLen !== undefined && input.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${input.length}`);
+    }
+    const out = new Uint8Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const v = input[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new Error(`${label}[${i}] is not a valid byte`);
+      }
+      out[i] = v;
+    }
+    return out;
+  }
+  throw new Error(`${label} must be hex string or byte array`);
+}
+
+/** Canonical chain genesis hash `SHA3-256("fort:genesis:v1:" || u64_le(chainId))`. */
+export function defaultGenesisHash(chainId: number): Uint8Array {
+  return sha3_256(concatBytes(GENESIS_DOMAIN, u64le(chainId)));
+}
+
+/** Base unified state root `SHA3-256("fort:state-root:v1:" || accounts || note || nullifier)`. */
+export function computeBaseStateRoot(
+  accountsRoot: BytesLikeJson,
+  noteRoot: BytesLikeJson,
+  nullifierRoot: BytesLikeJson
+): Uint8Array {
+  return sha3_256(
+    concatBytes(
+      STATE_ROOT_DOMAIN,
+      toCheckedBytes(accountsRoot, 32, "accounts_root"),
+      toCheckedBytes(noteRoot, 32, "note_root"),
+      toCheckedBytes(nullifierRoot, 32, "nullifier_root")
+    )
+  );
+}
+
+/** Folds optional FIP-115 Mode A `custody_root` (`fort:state:v2:custody:`). */
+export function foldCustodyIntoStateRoot(
+  baseStateRoot: Uint8Array,
+  custodyRoot: Uint8Array | null | undefined
+): Uint8Array {
+  const base = toCheckedBytes(baseStateRoot, 32, "baseStateRoot");
+  if (custodyRoot == null) return base;
+  const cust = toCheckedBytes(custodyRoot, 32, "custodyRoot");
+  return sha3_256(concatBytes(CUSTODY_STATE_FOLD_DOMAIN, base, cust));
+}
+
+/** Folds optional Protocol V13 FIP-115 Mode B `custody_notes_root` (`fort:state:v3:modeb:`). */
+export function foldCustodyNotesIntoStateRoot(
+  stateRoot: Uint8Array,
+  custodyNotesRoot: Uint8Array | null | undefined
+): Uint8Array {
+  const base = toCheckedBytes(stateRoot, 32, "stateRoot");
+  if (custodyNotesRoot == null) return base;
+  const cn = toCheckedBytes(custodyNotesRoot, 32, "custodyNotesRoot");
+  return sha3_256(concatBytes(CUSTODY_NOTES_STATE_FOLD_DOMAIN, base, cn));
+}
+
+/** Folds optional FIP-103 `sponsor_root` (`fort:state:v4:sponsor:`). */
+export function foldSponsorIntoStateRoot(
+  stateRoot: Uint8Array,
+  sponsorRoot: Uint8Array | null | undefined
+): Uint8Array {
+  const base = toCheckedBytes(stateRoot, 32, "stateRoot");
+  if (sponsorRoot == null) return base;
+  const sr = toCheckedBytes(sponsorRoot, 32, "sponsorRoot");
+  return sha3_256(concatBytes(SPONSOR_STATE_FOLD_DOMAIN, base, sr));
+}
+
+/** Folds optional Protocol V15 FIP-117 `deferred_root` (`fort:state:v4:deferred:`). */
+export function foldDeferredIntoStateRoot(
+  stateRoot: Uint8Array,
+  deferredRoot: Uint8Array | null | undefined
+): Uint8Array {
+  const base = toCheckedBytes(stateRoot, 32, "stateRoot");
+  if (deferredRoot == null) return base;
+  const dr = toCheckedBytes(deferredRoot, 32, "deferredRoot");
+  return sha3_256(concatBytes(DEFERRED_STATE_FOLD_DOMAIN, base, dr));
+}
+
+/** Folds optional Protocol V15 `chain_meta_root` (`fort:state:v5:meta:`). */
+export function foldChainMetaIntoStateRoot(
+  stateRoot: Uint8Array,
+  chainMetaRoot: Uint8Array | null | undefined
+): Uint8Array {
+  const base = toCheckedBytes(stateRoot, 32, "stateRoot");
+  if (chainMetaRoot == null) return base;
+  const mr = toCheckedBytes(chainMetaRoot, 32, "chainMetaRoot");
+  return sha3_256(concatBytes(CHAIN_META_STATE_FOLD_DOMAIN, base, mr));
 }
 
 // =========================================================================
@@ -184,11 +334,25 @@ export function computeFip104SupplyRootV2(snap: SupplySnapshotJson): string {
 
 /**
  * Recomputes canonical `FIP-104` `supply_root` byte-for-byte matching
- * `crates/fort-state/src/provider.rs::SupplyState::supply_root`:
- * - Uses `fort:supply:v2:` (15 x u128 LE) when `sponsored_transactions_emitted > 0`
- * - Uses `fort:supply:v1:` (14 x u128 LE) otherwise for replay compatibility.
+ * `crates/fort-state/src/provider.rs::SupplyState::supply_root_with_ext`:
+ * - Uses `fort:supply:v4:` when `ext.deferred_escrow_total > 0`
+ * - Uses `fort:supply:v3:` when `ext.unspent_sponsor_budgets > 0` or `ext.testnet_genesis_liquid > 0`
+ * - Uses `fort:supply:v2:` when `sponsored_transactions_emitted > 0`
+ * - Uses `fort:supply:v1:` otherwise for replay compatibility.
  */
-export function computeFip104SupplyRoot(snap: SupplySnapshotJson): string {
+export function computeFip104SupplyRoot(
+  snap: SupplySnapshotJson,
+  ext?: SupplyExtJson
+): string {
+  if (BigInt(ext?.deferred_escrow_total || "0") > 0n) {
+    return computeFip104SupplyRootV4(snap, ext);
+  }
+  if (
+    BigInt(ext?.unspent_sponsor_budgets || "0") > 0n ||
+    BigInt(ext?.testnet_genesis_liquid || "0") > 0n
+  ) {
+    return computeFip104SupplyRootV3(snap, ext);
+  }
   if (BigInt(snap.sponsored_transactions_emitted || "0") > 0n) {
     return computeFip104SupplyRootV2(snap);
   }
@@ -297,10 +461,10 @@ export function verifySupplySnapshotClientSide(
         (isLegacyPrefunded ? g <= GENESIS_VESTING_CAP : g + treasuryVested <= GENESIS_VESTING_CAP) &&
         grx <= 10_000_000n * FORT_BASE &&
         eco <= 15_000_000n * FORT_BASE &&
-        com <= 5_000_000n * FORT_BASE &&
-        sec <= 5_000_000n * FORT_BASE &&
-        sponsored <= 5_000_000n * FORT_BASE,
-      detail: "Grexie (10M, 10y) + 4 ring-fenced FIP-116 DAO pools (15M / 5M / 5M / 5M, 20y)",
+        com <= 6_000_000n * FORT_BASE &&
+        sec <= 7_000_000n * FORT_BASE &&
+        sponsored <= 2_000_000n * FORT_BASE,
+      detail: "Grexie (10M, 10y) + 4 ring-fenced FIP-116 DAO pools (15M / 6M / 7M / 2M, 20y)",
     },
     {
       label: "60M Five-Pillar Rewards Pool Cap",
@@ -316,8 +480,15 @@ export function verifySupplySnapshotClientSide(
     },
     {
       label: "Net Burn Conservation Equation",
-      passed: issuedNet === expectedNet && (!(isMonetaryPolicyChain && issuedNet > 0n) || custody <= issuedNet),
-      detail: "issued_net_of_burns == total_emitted - total_base_fee_burned - total_contract_burned",
+      passed:
+        issuedNet === expectedNet &&
+        (chainId !== 4134 || testnetLiquid === 0n) &&
+        (!(isMonetaryPolicyChain && (issuedNet > 0n || testnetLiquid > 0n)) ||
+          custody + unspentSponsor + deferredEscrow <= issuedNet + testnetLiquid),
+      detail:
+        chainId === 4134
+          ? "issued_net_of_burns == total_emitted - total_burns, testnet_genesis_liquid == 0, and custody + sponsor + deferred <= issued_net_of_burns"
+          : "issued_net_of_burns == total_emitted - total_burns and custody + sponsor + deferred <= issued_net_of_burns + testnet_genesis_liquid",
     },
   ];
 
@@ -384,33 +555,58 @@ export function computeVestedSupplyBreakdown(
 }
 
 // =========================================================================
-// 2. Client-Side ML-DSA-65 FinalityCertificate Verifier
+// 2. Client-Side ML-DSA-65 FinalityCertificate Verifier (`fort:ckpt:v2:`)
 // =========================================================================
 
-export interface FinalityAttestationJson {
+export interface StateRootsJson {
+  state_root: BytesLikeJson;
+  accounts_root: BytesLikeJson;
+  note_root: BytesLikeJson;
+  nullifier_root: BytesLikeJson;
+  custody_root?: BytesLikeJson | null;
+  custody_notes_root?: BytesLikeJson | null;
+  sponsor_root?: BytesLikeJson | null;
+  deferred_root?: BytesLikeJson | null;
+  chain_meta_root?: BytesLikeJson | null;
+}
+
+export interface StateCheckpointJson {
+  chain_id: number;
+  genesis_hash: BytesLikeJson;
+  protocol_version: number;
+  height: number;
+  timestamp_ms: number;
+  block_hash: BytesLikeJson;
+  roots: StateRootsJson;
+  manifest_hash: BytesLikeJson;
   validator: string;
   sig_alg: string;
-  pubkey: string | number[];
-  signature: string | number[];
-  timestamp_ms?: number;
+  pubkey: BytesLikeJson;
+  signature: BytesLikeJson;
 }
+
+export type FinalityAttestationJson = StateCheckpointJson;
 
 export interface FinalityCertificateJson {
   chain_id: number;
-  protocol_version?: number;
+  genesis_hash: BytesLikeJson;
   height: number;
-  block_hash: string | number[];
-  state_root: string | number[];
-  accounts_root: string | number[];
-  note_root: string | number[];
-  nullifier_root: string | number[];
-  supply_root?: string | number[] | null;
-  attestations: FinalityAttestationJson[];
+  block_hash: BytesLikeJson;
+  roots: StateRootsJson;
+  manifest_hash: BytesLikeJson;
+  attestations: StateCheckpointJson[];
 }
 
 export interface FinalityVerificationExpected {
   height?: number;
   blockHash?: string;
+  genesisHash?: string;
+  /**
+   * Optional block header to cryptographically bind `computeBlockHeaderHash(header) == cert.block_hash`
+   * AND `header.supply_root == expected.supplyRoot` (since consensus `fort:ckpt:v2:` commits to
+   * `block_hash`, not `supply_root` directly!).
+   */
+  blockHeader?: Record<string, any> | null;
   supplyRoot?: string;
   weightedSeats?: ReadonlyArray<{ validator: string; weight: number }>;
   quorumWeight?: number;
@@ -487,16 +683,6 @@ export function computeWeightedCommitteeRoot(
 /**
  * Selects validated weighted committee seats from `/committee` for client-side finality
  * verification (`FORTSCAN-008`, `CODEX:FORTSCAN-002`, `EXPLORER-004`).
- *
- * Security invariants:
- * - NEVER trusts RPC-supplied seat weights or validator subsets unless `committee_root` is
- *   **cryptographically recomputed** from `seats` (`fort:bft:wcomm:v2:`) AND matched against
- *   a pinned `trustedCommitteeRoots` checkpoint (preventing a compromised RPC from returning
- *   `[{ V1, weight: 1_000_000 }]` or `[{ V1, 1 }]` to collapse a 3-of-4 quorum into 1-of-4!).
- * - When `trustedCommitteeRoots` is empty or does not match the recomputed root, returns `{}`
- *   so verification strictly enforces uniform 1-vote-per-validator supermajority over the FULL
- *   `pinnedValidators` roster.
- * - Requires `recomputedRoot` to match `headerCommitteeRoot` (when provided) and `committee.committee_root`.
  */
 export function selectCommitteeForFinality(
   committee: CommitteeForFinalityInput | null | undefined,
@@ -568,10 +754,14 @@ export interface FinalityVerificationResult {
   verifiedWeight: number;
   quorumWeightRequired: number;
   stateRootRecomputed: string;
+  stateRootMode?: "exact-base" | "exact-folded" | "quorum-committed";
   stateRootMatches: boolean;
+  genesisMatches: boolean;
   heightMatches: boolean;
   blockHashMatches: boolean;
+  headerBound: boolean;
   supplyRootMatches: boolean;
+  protocolVersion?: number;
   reason?: string;
 }
 
@@ -580,12 +770,18 @@ export function deriveFortAddressFromPubkey(pubkey: Uint8Array): string {
   return encodeFortAddress(digest);
 }
 
-function toBytes(v: string | number[] | Uint8Array): Uint8Array {
-  if (v instanceof Uint8Array) return v;
-  if (Array.isArray(v)) return Uint8Array.from(v);
-  return hexToBytes(v);
-}
-
+/**
+ * Verifies a real consensus `FinalityCertificate` (`fort:ckpt:v2:` + FIPS 204 ML-DSA-65 `fort:sig:v1`)
+ * matching `fort-node/src/sync.rs::StateCheckpoint::signing_preimage` and `libfortitude/src/rpc.ts::finalityRejection`.
+ *
+ * - Never crashes on malformed or legacy payloads (always returns a structured `{ valid: false, reason }`).
+ * - Validates `cert.genesis_hash` against `expected.genesisHash` (or `defaultGenesisHash(expectedChainId)`).
+ * - Verifies every attestation's nested `roots`, `manifest_hash`, `timestamp_ms`, `protocol_version`,
+ *   `validator`, pubkey derivation, committee membership, and ML-DSA-65 `fort:sig:v1` signature.
+ * - Verifies unified / custody-folded / V15-folded `state_root` per active protocol version.
+ * - Binds `supply_root` cryptographically via `expected.blockHeader` (`computeBlockHeaderHash(header) == cert.block_hash`
+ *   AND `header.supply_root == expected.supplyRoot`).
+ */
 export function verifyFinalityCertificateClientSide(
   cert: FinalityCertificateJson,
   expectedChainId: number,
@@ -626,179 +822,450 @@ export function verifyFinalityCertificateClientSide(
     : totalWeight > 0
       ? strictBftQuorum(totalWeight)
       : 0;
-  const quorumRequired = useWeighted ? quorumWeightRequired : quorumWeightRequired;
+  const quorumRequired = quorumWeightRequired;
 
-  const accountsRoot = toBytes(cert.accounts_root);
-  const noteRoot = toBytes(cert.note_root);
-  const nullifierRoot = toBytes(cert.nullifier_root);
-  const declaredStateRoot = toBytes(cert.state_root);
+  const failEarly = (
+    reason: string,
+    quorumMode: "pinned-roster" | "epoch-weighted" | "unconfigured" = useWeighted
+      ? "epoch-weighted"
+      : weightByValidator.size > 0
+        ? "pinned-roster"
+        : "unconfigured",
+    overrides?: Partial<FinalityVerificationResult>
+  ): FinalityVerificationResult => ({
+    valid: false,
+    quorumMode,
+    verifiedSigners: [],
+    failedSigners: [],
+    quorumRequired: quorumMode === "unconfigured" ? 0 : quorumRequired,
+    verifiedWeight: 0,
+    quorumWeightRequired: quorumMode === "unconfigured" ? 0 : quorumWeightRequired,
+    stateRootRecomputed: "",
+    stateRootMatches: false,
+    genesisMatches: false,
+    heightMatches: false,
+    blockHashMatches: false,
+    headerBound: false,
+    supplyRootMatches: false,
+    reason,
+    ...overrides,
+  });
 
-  // Unified state_root recomputation: SHA3-256("fort:state:v1:" || accounts || note || nullifier)
-  const recomputedState = sha3_256(
-    concatBytes(te.encode("fort:state:v1:"), accountsRoot, noteRoot, nullifierRoot)
-  );
-  const stateRootRecomputed = bytesToHex(recomputedState, true);
-  const stateRootMatches =
-    recomputedState.length === declaredStateRoot.length &&
-    recomputedState.every((b, i) => b === declaredStateRoot[i]);
-
-  const heightMatches =
-    expected?.height === undefined ? true : Number(cert.height) === Number(expected.height);
-  const certBlockHashHex = normalizeHex(cert.block_hash, true);
-  const blockHashMatches =
-    expected?.blockHash === undefined
-      ? true
-      : certBlockHashHex === normalizeHex(expected.blockHash, true);
-  const certSupplyRootHex = cert.supply_root ? normalizeHex(cert.supply_root, true) : "";
-  const supplyRootMatches =
-    expected?.supplyRoot === undefined
-      ? true
-      : Boolean(certSupplyRootHex) && certSupplyRootHex === normalizeHex(expected.supplyRoot, true);
-
-  // Fail closed when duplicate validator entries are supplied in weightedSeats (`FORTSCAN-008`)
   if (duplicateValidatorDetected) {
-    return {
-      valid: false,
-      quorumMode: "epoch-weighted",
-      verifiedSigners: [],
-      failedSigners: [],
-      quorumRequired: 0,
-      verifiedWeight: 0,
-      quorumWeightRequired: 0,
-      stateRootRecomputed,
-      stateRootMatches,
-      heightMatches,
-      blockHashMatches,
-      supplyRootMatches,
-      reason: "Duplicate validator address in weightedSeats is disallowed (fail-closed)",
-    };
+    return failEarly(
+      "Duplicate validator address in weightedSeats is disallowed (fail-closed)",
+      "epoch-weighted",
+      { quorumRequired: 0, quorumWeightRequired: 0 }
+    );
   }
 
-  // Fail closed when no trusted validator roster is pinned (FORTSCAN-008, EXPLORER-004)
   if (weightByValidator.size === 0 || totalWeight === 0) {
-    return {
-      valid: false,
-      quorumMode: "unconfigured",
-      verifiedSigners: [],
-      failedSigners: [],
-      quorumRequired: 0,
-      verifiedWeight: 0,
-      quorumWeightRequired: 0,
-      stateRootRecomputed,
-      stateRootMatches,
-      heightMatches,
-      blockHashMatches,
-      supplyRootMatches,
-      reason: "No pinned trusted validator roster configured for this network (fail-closed)",
-    };
+    return failEarly(
+      "No pinned trusted validator roster configured for this network (fail-closed)",
+      "unconfigured"
+    );
   }
 
   const quorumMode: "pinned-roster" | "epoch-weighted" = useWeighted
     ? "epoch-weighted"
     : "pinned-roster";
 
-  if (cert.chain_id !== expectedChainId) {
-    return {
-      valid: false,
-      quorumMode,
-      verifiedSigners: [],
-      failedSigners: [],
-      quorumRequired,
-      verifiedWeight: 0,
-      quorumWeightRequired,
-      stateRootRecomputed,
-      stateRootMatches,
-      heightMatches,
-      blockHashMatches,
-      supplyRootMatches,
-      reason: `chain_id mismatch: expected ${expectedChainId}, got ${cert.chain_id}`,
-    };
+  if (
+    !cert ||
+    typeof cert !== "object" ||
+    !cert.roots ||
+    typeof cert.roots !== "object" ||
+    !Number.isSafeInteger(cert.height) ||
+    cert.height < 0 ||
+    !Array.isArray(cert.attestations)
+  ) {
+    return failEarly(
+      "Malformed FinalityCertificate: missing nested `roots`, valid `height`, or `attestations` array",
+      quorumMode
+    );
+  }
+  if (cert.attestations.length > MAX_FINALITY_ATTESTATIONS) {
+    return failEarly(
+      `FinalityCertificate exceeds maximum ${MAX_FINALITY_ATTESTATIONS} attestations`,
+      quorumMode
+    );
   }
 
-  const blockHash = toBytes(cert.block_hash);
-  const protoVer = cert.protocol_version ?? 14;
-  // Build fort:ckpt:v2: digest
-  const digestParts: Uint8Array[] = [
-    te.encode("fort:ckpt:v2:"),
-    u64le(cert.chain_id),
-    u32le(protoVer),
-    u64le(cert.height),
-    blockHash,
-    declaredStateRoot,
-    accountsRoot,
-    noteRoot,
-    nullifierRoot,
-  ];
-  if (cert.supply_root) {
-    digestParts.push(toBytes(cert.supply_root));
+  if (cert.chain_id !== expectedChainId) {
+    return failEarly(
+      `chain_id mismatch: expected ${expectedChainId}, got ${cert.chain_id}`,
+      quorumMode
+    );
   }
-  const ckptDigest = sha3_256(concatBytes(...digestParts));
-  const sigContext = te.encode("fort:sig:v1");
+
+  let certGenesisHash: Uint8Array;
+  let certBlockHash: Uint8Array;
+  let certManifestHash: Uint8Array;
+  let certStateRoot: Uint8Array;
+  let certAccountsRoot: Uint8Array;
+  let certNoteRoot: Uint8Array;
+  let certNullifierRoot: Uint8Array;
+  let certCustodyRoot: Uint8Array | null = null;
+  let certCustodyNotesRoot: Uint8Array | null = null;
+  let certSponsorRoot: Uint8Array | null = null;
+  let certDeferredRoot: Uint8Array | null = null;
+  let certChainMetaRoot: Uint8Array | null = null;
+  let expectedGenesis: Uint8Array;
+
+  try {
+    certGenesisHash = toCheckedBytes(cert.genesis_hash, 32, "cert.genesis_hash");
+    certBlockHash = toCheckedBytes(cert.block_hash, 32, "cert.block_hash");
+    certManifestHash = toCheckedBytes(cert.manifest_hash, 32, "cert.manifest_hash");
+    certStateRoot = toCheckedBytes(cert.roots.state_root, 32, "cert.roots.state_root");
+    certAccountsRoot = toCheckedBytes(cert.roots.accounts_root, 32, "cert.roots.accounts_root");
+    certNoteRoot = toCheckedBytes(cert.roots.note_root, 32, "cert.roots.note_root");
+    certNullifierRoot = toCheckedBytes(cert.roots.nullifier_root, 32, "cert.roots.nullifier_root");
+    if (cert.roots.custody_root != null) {
+      certCustodyRoot = toCheckedBytes(cert.roots.custody_root, 32, "cert.roots.custody_root");
+    }
+    if (cert.roots.custody_notes_root != null) {
+      certCustodyNotesRoot = toCheckedBytes(
+        cert.roots.custody_notes_root,
+        32,
+        "cert.roots.custody_notes_root"
+      );
+    }
+    if (cert.roots.sponsor_root != null) {
+      certSponsorRoot = toCheckedBytes(cert.roots.sponsor_root, 32, "cert.roots.sponsor_root");
+    }
+    if (cert.roots.deferred_root != null) {
+      certDeferredRoot = toCheckedBytes(cert.roots.deferred_root, 32, "cert.roots.deferred_root");
+    }
+    if (cert.roots.chain_meta_root != null) {
+      certChainMetaRoot = toCheckedBytes(
+        cert.roots.chain_meta_root,
+        32,
+        "cert.roots.chain_meta_root"
+      );
+    }
+    expectedGenesis =
+      expected?.genesisHash && expected.genesisHash.trim().length > 0
+        ? toCheckedBytes(expected.genesisHash, 32, "expected.genesisHash")
+        : defaultGenesisHash(expectedChainId);
+  } catch (err) {
+    return failEarly(
+      `Invalid FinalityCertificate encoding: ${err instanceof Error ? err.message : "malformed bytes"}`,
+      quorumMode
+    );
+  }
+
+  const genesisMatches = eqBytes(certGenesisHash, expectedGenesis);
+  const heightMatches =
+    expected?.height === undefined ? true : Number(cert.height) === Number(expected.height);
+  const certBlockHashHex = bytesToHex(certBlockHash, true);
+
+  let headerBound = false;
+  let headerBlockHashOk = true;
+  let headerSupplyRootHex: string | null = null;
+  let headerStateRootOk = true;
+  let headerHeightOk = true;
+  if (expected?.blockHeader) {
+    try {
+      const hdr = expected.blockHeader;
+      const computedHdrHash = computeBlockHeaderHash(hdr);
+      headerBlockHashOk = computedHdrHash === certBlockHashHex;
+      headerHeightOk = Number(hdr.height) === Number(cert.height);
+      const hdrStateBytes = toCheckedBytes(hdr.state_root, 32, "header.state_root");
+      headerStateRootOk = eqBytes(hdrStateBytes, certStateRoot);
+      headerSupplyRootHex =
+        hdr.supply_root !== null && hdr.supply_root !== undefined && hdr.supply_root !== ""
+          ? normalizeHex(hdr.supply_root, true)
+          : null;
+      headerBound = headerBlockHashOk && headerHeightOk && headerStateRootOk;
+    } catch {
+      headerBlockHashOk = false;
+      headerBound = false;
+    }
+  }
+
+  const expectedBlockHashOk =
+    expected?.blockHash === undefined
+      ? true
+      : certBlockHashHex === normalizeHex(expected.blockHash, true);
+  const blockHashMatches = expectedBlockHashOk && headerBlockHashOk && headerHeightOk;
+
+  // Consensus `fort:ckpt:v2:` commits to `block_hash`, NOT `supply_root` directly.
+  // Therefore binding `expected.supplyRoot` cryptographically requires a verified `blockHeader`
+  // whose canonical hash equals `cert.block_hash` AND whose `header.supply_root == expected.supplyRoot`!
+  const supplyRootMatches =
+    expected?.supplyRoot === undefined
+      ? true
+      : headerBound &&
+        headerSupplyRootHex !== null &&
+        headerSupplyRootHex === normalizeHex(expected.supplyRoot, true);
 
   const seen = new Set<string>();
   const verifiedSigners: string[] = [];
   const failedSigners: Array<{ validator: string; reason: string }> = [];
   let verifiedWeight = 0;
+  let verifiedProtocolVersion: number | null = null;
+  let firstAttestationPv: number | null = null;
+  let protocolVersionConflict = false;
 
-  for (const att of cert.attestations || []) {
-    const valNorm = att.validator.toLowerCase();
+  for (const att of cert.attestations) {
+    const valRaw = typeof att?.validator === "string" ? att.validator.trim() : "";
+    const valNorm = valRaw.toLowerCase();
+    if (!att || typeof att !== "object" || !att.roots || typeof att.roots !== "object") {
+      failedSigners.push({ validator: valRaw || "unknown", reason: "malformed attestation object" });
+      continue;
+    }
+    if (
+      !Number.isSafeInteger(att.timestamp_ms) ||
+      att.timestamp_ms < 0 ||
+      !Number.isInteger(att.protocol_version) ||
+      att.protocol_version <= 0 ||
+      att.protocol_version > 0xffffffff
+    ) {
+      failedSigners.push({ validator: valRaw || "unknown", reason: "invalid timestamp_ms or protocol_version" });
+      continue;
+    }
+    if (firstAttestationPv === null) {
+      firstAttestationPv = att.protocol_version;
+    }
     if (seen.has(valNorm)) {
-      failedSigners.push({ validator: att.validator, reason: "duplicate signer" });
+      failedSigners.push({ validator: valRaw, reason: "duplicate signer" });
       continue;
     }
     const weight = weightByValidator.get(valNorm);
     if (!weight) {
-      failedSigners.push({ validator: att.validator, reason: "not in pinned committee" });
+      failedSigners.push({ validator: valRaw, reason: "not in pinned committee" });
       continue;
     }
     if (att.sig_alg !== "MlDsa65") {
-      failedSigners.push({ validator: att.validator, reason: `unsupported alg ${att.sig_alg}` });
+      failedSigners.push({ validator: valRaw, reason: `unsupported alg ${att.sig_alg}` });
       continue;
     }
+    if (
+      (expectedChainId === 4314 || expectedChainId === 4134) &&
+      att.protocol_version < PROTOCOL_VERSION_V10_BFT
+    ) {
+      failedSigners.push({
+        validator: valRaw,
+        reason: `disallowed pre-V10 protocol_version ${att.protocol_version}`,
+      });
+      continue;
+    }
+
     try {
-      const pk = toBytes(att.pubkey);
-      const sig = toBytes(att.signature);
-      const derived = deriveFortAddressFromPubkey(pk).toLowerCase();
-      if (derived !== valNorm) {
-        failedSigners.push({ validator: att.validator, reason: "pubkey does not derive validator address" });
+      const attGenesis = toCheckedBytes(att.genesis_hash, 32, "att.genesis_hash");
+      const attBlock = toCheckedBytes(att.block_hash, 32, "att.block_hash");
+      const attManifest = toCheckedBytes(att.manifest_hash, 32, "att.manifest_hash");
+      const attState = toCheckedBytes(att.roots.state_root, 32, "att.roots.state_root");
+      const attAccounts = toCheckedBytes(att.roots.accounts_root, 32, "att.roots.accounts_root");
+      const attNote = toCheckedBytes(att.roots.note_root, 32, "att.roots.note_root");
+      const attNullifier = toCheckedBytes(att.roots.nullifier_root, 32, "att.roots.nullifier_root");
+      const pk = toCheckedBytes(att.pubkey, undefined, "att.pubkey");
+      const sig = toCheckedBytes(att.signature, undefined, "att.signature");
+      const validatorBytes = decodeFortAddress(valRaw);
+
+      if (att.chain_id !== expectedChainId || !eqBytes(attGenesis, expectedGenesis)) {
+        failedSigners.push({ validator: valRaw, reason: "attestation chain_id or genesis_hash mismatch" });
         continue;
       }
+      if (
+        att.height !== cert.height ||
+        !eqBytes(attBlock, certBlockHash) ||
+        !eqBytes(attManifest, certManifestHash) ||
+        !eqBytes(attState, certStateRoot) ||
+        !eqBytes(attAccounts, certAccountsRoot) ||
+        !eqBytes(attNote, certNoteRoot) ||
+        !eqBytes(attNullifier, certNullifierRoot)
+      ) {
+        failedSigners.push({ validator: valRaw, reason: "attestation statement disagrees with certificate" });
+        continue;
+      }
+
+      // Cross-check any optional folded roots present on the attestation against outer certificate
+      const optChecks: Array<[BytesLikeJson | null | undefined, Uint8Array | null, string]> = [
+        [att.roots.custody_root, certCustodyRoot, "custody_root"],
+        [att.roots.custody_notes_root, certCustodyNotesRoot, "custody_notes_root"],
+        [att.roots.sponsor_root, certSponsorRoot, "sponsor_root"],
+        [att.roots.deferred_root, certDeferredRoot, "deferred_root"],
+        [att.roots.chain_meta_root, certChainMetaRoot, "chain_meta_root"],
+      ];
+      let optMismatch = false;
+      for (const [attOpt, certOpt, label] of optChecks) {
+        if (attOpt != null) {
+          const attOptBytes = toCheckedBytes(attOpt, 32, `att.roots.${label}`);
+          if (certOpt === null || !eqBytes(attOptBytes, certOpt)) {
+            failedSigners.push({ validator: valRaw, reason: `attestation ${label} mismatch` });
+            optMismatch = true;
+            break;
+          }
+        }
+      }
+      if (optMismatch) continue;
+
+      const derived = deriveFortAddressFromPubkey(pk).toLowerCase();
+      if (derived !== valNorm) {
+        failedSigners.push({ validator: valRaw, reason: "pubkey does not derive validator address" });
+        continue;
+      }
+
+      // Exact consensus `fort:ckpt:v2:` digest (`fort-node/src/sync.rs:180-196`)
+      const ckptDigest = sha3_256(
+        concatBytes(
+          CKPT_DOMAIN,
+          u64le(att.chain_id),
+          attGenesis,
+          u32le(att.protocol_version),
+          u64le(att.height),
+          u64le(att.timestamp_ms),
+          attBlock,
+          attState,
+          attAccounts,
+          attNote,
+          attNullifier,
+          attManifest,
+          validatorBytes
+        )
+      );
+
       // Strictly enforce FIPS 204 ML-DSA-65 domain context framing `fort:sig:v1` (NO unframed fallback!)
       let ok = false;
       try {
-        const framed = getMessage(ckptDigest, sigContext);
-        ok = ml_dsa65.internal.verify(pk, framed, sig);
+        ok = mlDsa65PublicVerify(pk, ckptDigest, sig, FORT_SIG_CONTEXT);
       } catch {
         ok = false;
       }
+
       if (ok) {
+        if (verifiedProtocolVersion === null) {
+          verifiedProtocolVersion = att.protocol_version;
+        } else if (verifiedProtocolVersion !== att.protocol_version) {
+          protocolVersionConflict = true;
+          failedSigners.push({
+            validator: valRaw,
+            reason: `conflicting protocol_version ${att.protocol_version} != ${verifiedProtocolVersion}`,
+          });
+          continue;
+        }
         seen.add(valNorm);
-        verifiedSigners.push(att.validator);
+        verifiedSigners.push(valRaw);
         verifiedWeight += weight;
       } else {
-        failedSigners.push({ validator: att.validator, reason: "ML-DSA-65 fort:sig:v1 signature check failed" });
+        failedSigners.push({ validator: valRaw, reason: "ML-DSA-65 fort:sig:v1 signature check failed" });
       }
     } catch (err) {
       failedSigners.push({
-        validator: att.validator,
+        validator: valRaw || "unknown",
         reason: err instanceof Error ? err.message : "verification error",
       });
     }
   }
 
+  // Unified & folded state_root verification matching `libfortitude/src/rpc.ts::finalityRejection`
+  const expectedBaseStateRoot = computeBaseStateRoot(
+    certAccountsRoot,
+    certNoteRoot,
+    certNullifierRoot
+  );
+  const effectivePv = verifiedProtocolVersion ?? firstAttestationPv ?? 0;
+  let stateRootRecomputed = bytesToHex(expectedBaseStateRoot, true);
+  let stateRootMode: "exact-base" | "exact-folded" | "quorum-committed" = "exact-base";
+  let stateRootMatches = false;
+
+  if (effectivePv < PROTOCOL_VERSION_V11_GENESIS_ECON) {
+    if (
+      certCustodyRoot !== null ||
+      certCustodyNotesRoot !== null ||
+      certSponsorRoot !== null ||
+      certDeferredRoot !== null ||
+      certChainMetaRoot !== null
+    ) {
+      stateRootMatches = false;
+    } else {
+      stateRootMatches = eqBytes(certStateRoot, expectedBaseStateRoot);
+    }
+  } else if (effectivePv < PROTOCOL_VERSION_V13_080) {
+    if (
+      certCustodyNotesRoot !== null ||
+      certSponsorRoot !== null ||
+      certDeferredRoot !== null ||
+      certChainMetaRoot !== null
+    ) {
+      stateRootMatches = false;
+    } else if (certCustodyRoot !== null) {
+      const folded = foldCustodyIntoStateRoot(expectedBaseStateRoot, certCustodyRoot);
+      stateRootRecomputed = bytesToHex(folded, true);
+      stateRootMode = "exact-folded";
+      stateRootMatches = eqBytes(certStateRoot, folded);
+    } else {
+      stateRootRecomputed = bytesToHex(certStateRoot, true);
+      stateRootMode = "quorum-committed";
+      stateRootMatches = !certStateRoot.every((b) => b === 0);
+    }
+  } else {
+    if (effectivePv < PROTOCOL_VERSION_V15_088 && certDeferredRoot !== null) {
+      stateRootMatches = false;
+    } else if (
+      certCustodyRoot !== null ||
+      certCustodyNotesRoot !== null ||
+      certSponsorRoot !== null ||
+      certDeferredRoot !== null ||
+      certChainMetaRoot !== null
+    ) {
+      const folded = foldChainMetaIntoStateRoot(
+        foldDeferredIntoStateRoot(
+          foldSponsorIntoStateRoot(
+            foldCustodyNotesIntoStateRoot(
+              foldCustodyIntoStateRoot(expectedBaseStateRoot, certCustodyRoot),
+              certCustodyNotesRoot
+            ),
+            certSponsorRoot
+          ),
+          certDeferredRoot
+        ),
+        certChainMetaRoot
+      );
+      stateRootRecomputed = bytesToHex(folded, true);
+      stateRootMode = "exact-folded";
+      stateRootMatches = eqBytes(certStateRoot, folded);
+    } else {
+      // Live V13–V15 `fort-node` `StateRoots` omits internal folded sub-roots while committing the
+      // folded `state_root` directly inside every validator's `fort:ckpt:v2:` attestation.
+      stateRootRecomputed = bytesToHex(certStateRoot, true);
+      stateRootMode = "quorum-committed";
+      stateRootMatches = !certStateRoot.every((b) => b === 0);
+    }
+  }
+
+  if (!headerStateRootOk) {
+    stateRootMatches = false;
+  }
+
   const quorumMet = verifiedWeight >= quorumWeightRequired;
   const valid =
-    stateRootMatches && heightMatches && blockHashMatches && supplyRootMatches && quorumMet;
+    genesisMatches &&
+    stateRootMatches &&
+    heightMatches &&
+    blockHashMatches &&
+    supplyRootMatches &&
+    quorumMet &&
+    !protocolVersionConflict;
 
   let reason: string | undefined;
-  if (!stateRootMatches) {
-    reason = "state_root does not match SHA3-256(fort:state:v1: || accounts || note || nullifier)";
+  if (!genesisMatches) {
+    reason = "certificate genesis_hash does not match expected chain genesis";
+  } else if (protocolVersionConflict) {
+    reason = "attestations disagree on protocol_version";
+  } else if (!stateRootMatches) {
+    reason = !headerStateRootOk
+      ? "certificate state_root does not match block header state_root"
+      : "state_root failed protocol-version folding verification";
   } else if (!heightMatches) {
     reason = `certificate height ${cert.height} does not match expected block height ${expected?.height}`;
   } else if (!blockHashMatches) {
-    reason = "certificate block_hash does not match displayed block header hash";
+    reason = "certificate block_hash does not match canonical block header hash";
   } else if (!supplyRootMatches) {
-    reason = "certificate supply_root does not match recomputed FIP-104 supply_root";
+    reason = expected?.blockHeader
+      ? "block header supply_root does not match recomputed FIP-104 supply_root"
+      : "supply_root binding requires a verified BlockHeader matching cert.block_hash";
   } else if (!quorumMet) {
     reason = `verified ${verifiedWeight}/${quorumWeightRequired} required quorum ${useWeighted ? "weight" : "signers"}`;
   }
@@ -812,37 +1279,54 @@ export function verifyFinalityCertificateClientSide(
     verifiedWeight,
     quorumWeightRequired,
     stateRootRecomputed,
+    stateRootMode,
     stateRootMatches,
+    genesisMatches,
     heightMatches,
     blockHashMatches,
+    headerBound,
     supplyRootMatches,
+    protocolVersion: verifiedProtocolVersion ?? undefined,
     reason,
   };
 }
 
 // =========================================================================
-// 3. BlockHeader V13/V14 (`fort:blk:hdr:v6:`) Hash Recomputer
+// 3. Canonical BlockHeader (`fort:blk:hdr:v3:`..`v7:`) Hash Recomputer
 // =========================================================================
 
+/**
+ * Recomputes canonical SHA3-256 block hash matching `fort-node::BlockHeader::block_hash()`
+ * and `libfortitude::computeBlockHeaderHash()`:
+ * - When `header.genesis_hash` is present (`v0.8.7+` / `CONSENSUS-010`): uses `fort:blk:hdr:v7:`
+ *   binding `genesis_hash` directly after `chain_id` plus all V4..V6 optional root fields.
+ * - Otherwise preserves historical `v3` (`V1..=V9`), `v4` (`V10`), `v5` (`V11..=V12`), `v6` (`V13+`).
+ */
 export function computeBlockHeaderHash(header: Record<string, any>): string {
+  const hasGenesisHash =
+    header.genesis_hash !== null &&
+    header.genesis_hash !== undefined &&
+    header.genesis_hash !== "";
   const pv = Number(header.protocol_version ?? 1);
-  const isV6 = pv >= 13;
-  const isV5 = pv >= 11;
-  const isV4 = pv >= 10;
+  const isV6 = hasGenesisHash || pv >= PROTOCOL_VERSION_V13_080;
+  const isV5 = hasGenesisHash || pv >= PROTOCOL_VERSION_V11_GENESIS_ECON;
+  const isV4 = hasGenesisHash || pv >= PROTOCOL_VERSION_V10_BFT;
 
-  const domain = isV6
-    ? "fort:blk:hdr:v6:"
-    : isV5
-      ? "fort:blk:hdr:v5:"
-      : isV4
-        ? "fort:blk:hdr:v4:"
-        : "fort:blk:hdr:v3:";
+  const domain = hasGenesisHash
+    ? "fort:blk:hdr:v7:"
+    : isV6
+      ? "fort:blk:hdr:v6:"
+      : isV5
+        ? "fort:blk:hdr:v5:"
+        : isV4
+          ? "fort:blk:hdr:v4:"
+          : "fort:blk:hdr:v3:";
 
-  const chunks: Uint8Array[] = [
-    te.encode(domain),
-    u64le(header.chain_id ?? 4314),
-    u32le(pv),
-  ];
+  const chunks: Uint8Array[] = [te.encode(domain), u64le(header.chain_id ?? 4314)];
+  if (hasGenesisHash) {
+    chunks.push(toCheckedBytes(header.genesis_hash, 32, "header.genesis_hash"));
+  }
+  chunks.push(u32le(pv));
 
   if (header.upgrade_signal !== null && header.upgrade_signal !== undefined) {
     chunks.push(new Uint8Array([1]), u32le(Number(header.upgrade_signal)));
@@ -853,14 +1337,14 @@ export function computeBlockHeaderHash(header: Record<string, any>): string {
   chunks.push(
     u64le(header.height ?? 0),
     u64le(header.timestamp_ms ?? 0),
-    toBytes(header.parent_hash),
-    toBytes(header.state_root),
-    toBytes(header.accounts_root),
-    toBytes(header.note_root),
-    toBytes(header.nullifier_root),
-    toBytes(header.txs_root),
-    toBytes(header.witness_root),
-    toBytes(header.receipts_root),
+    toCheckedBytes(header.parent_hash, 32, "header.parent_hash"),
+    toCheckedBytes(header.state_root, 32, "header.state_root"),
+    toCheckedBytes(header.accounts_root, 32, "header.accounts_root"),
+    toCheckedBytes(header.note_root, 32, "header.note_root"),
+    toCheckedBytes(header.nullifier_root, 32, "header.nullifier_root"),
+    toCheckedBytes(header.txs_root, 32, "header.txs_root"),
+    toCheckedBytes(header.witness_root, 32, "header.witness_root"),
+    toCheckedBytes(header.receipts_root, 32, "header.receipts_root"),
     u128le(header.base_fee_burned ?? 0),
     u128le(header.priority_tips ?? 0),
     decodeFortAddress(String(header.proposer))
@@ -873,12 +1357,12 @@ export function computeBlockHeaderHash(header: Record<string, any>): string {
         ? 3
         : 1;
   chunks.push(new Uint8Array([algTag]));
-  const pk = toBytes(header.proposer_pubkey);
+  const pk = toCheckedBytes(header.proposer_pubkey, undefined, "header.proposer_pubkey");
   chunks.push(u32le(pk.length), pk);
 
-  const pushOpt32 = (v: any) => {
-    if (v) {
-      chunks.push(new Uint8Array([1]), toBytes(v));
+  const pushOpt32 = (v: unknown, label: string) => {
+    if (v !== null && v !== undefined && v !== "") {
+      chunks.push(new Uint8Array([1]), toCheckedBytes(v, 32, label));
     } else {
       chunks.push(new Uint8Array([0]));
     }
@@ -886,18 +1370,18 @@ export function computeBlockHeaderHash(header: Record<string, any>): string {
 
   if (isV4) {
     chunks.push(u32le(Number(header.round ?? 0)));
-    pushOpt32(header.parent_qc_hash);
-    pushOpt32(header.evidence_root);
-    pushOpt32(header.committee_root);
+    pushOpt32(header.parent_qc_hash, "header.parent_qc_hash");
+    pushOpt32(header.evidence_root, "header.evidence_root");
+    pushOpt32(header.committee_root, "header.committee_root");
   }
   if (isV5) {
-    pushOpt32(header.supply_root);
+    pushOpt32(header.supply_root, "header.supply_root");
   }
   if (isV6) {
-    pushOpt32(header.batch_seal_root);
-    pushOpt32(header.beacon_root);
-    pushOpt32(header.storage_root);
-    pushOpt32(header.archive_manifest_root);
+    pushOpt32(header.batch_seal_root, "header.batch_seal_root");
+    pushOpt32(header.beacon_root, "header.beacon_root");
+    pushOpt32(header.storage_root, "header.storage_root");
+    pushOpt32(header.archive_manifest_root, "header.archive_manifest_root");
   }
 
   return bytesToHex(sha3_256(concatBytes(...chunks)), true);

@@ -6,8 +6,12 @@
  * user-confirmed spend_sk) with Honeypot (https://honeypot.grexie.com).
  *
  * CRITICAL SECURITY INVARIANT:
- * Neither `viewing_dk` nor `spend_sk` (nor per-note `blinding` / `shared_secret`
- * in display responses) may EVER leave the wallet enclave or enter Fortscan JS memory.
+ * Neither `viewing_dk` nor `spend_sk` — NOR decrypted plaintext per-transaction values,
+ * balances, directions, memos, or per-note `blinding` / `shared_secret` — may EVER leave
+ * the isolated wallet origin (`https://honeypot.grexie.com`) or enter Fortscan JS memory (`EXPLORER-006`).
+ * Plaintext decrypted amounts, directions, memos, and balances are rendered strictly inside
+ * the isolated Honeypot wallet origin window; the explorer origin receives ONLY non-sensitive
+ * match/summary flags and optional opaque wallet-encrypted blobs.
  */
 
 import { sha3_256 } from "@noble/hashes/sha3";
@@ -306,27 +310,62 @@ export interface DecryptNotesParams {
   notes: EncryptedNoteWire[];
 }
 
+/**
+ * Explorer-side redacted response for `fort_decryptNotes` (`EXPLORER-006`).
+ * Strictly rejects plaintext `valueBaseUnits`, `direction`, `memoUtf8`, `assetIdHex`,
+ * `blinding`, `shared_secret`, `viewing_dk`, and `spend_sk` — plaintext values and
+ * directions are rendered strictly inside the isolated Honeypot wallet origin.
+ */
 export const DecryptedNoteViewSchema = z
   .object({
     outputIndex: z.number().int().min(0),
     matched: z.boolean(),
-    valueBaseUnits: z.string().regex(/^\d+$/).optional(),
-    assetIdHex: Hex32Schema.optional(),
-    memoUtf8: z.string().max(256).optional(),
-    direction: z.enum(["in", "change", "self"]).optional(),
+    renderedInWalletOrigin: z.literal(true),
     leafIndex: z.number().int().min(0).optional(),
+    opaqueWalletBlobHex: HexDynamicSchema.optional(),
   })
-  .strict(); // Strictly rejects `blinding`, `shared_secret`, `viewing_dk`, or `spend_sk`!
+  .strict();
 
 export interface DecryptedNoteView {
   outputIndex: number;
   matched: boolean;
-  // Returned ONLY when matched === true (blinding & shared_secret are NEVER returned)
+  renderedInWalletOrigin: true;
+  leafIndex?: number;
+  opaqueWalletBlobHex?: string;
+}
+
+/**
+ * Wallet-origin internal plaintext representation rendered ONLY inside `https://honeypot.grexie.com`.
+ * MUST NEVER be serialized across `MessageChannel` to the explorer origin!
+ */
+export interface WalletInternalDecryptedNote {
+  outputIndex: number;
+  matched: boolean;
   valueBaseUnits?: string;
   assetIdHex?: string;
   memoUtf8?: string;
   direction?: "in" | "change" | "self";
   leafIndex?: number;
+  opaqueWalletBlobHex?: string;
+}
+
+/** Strips all plaintext values, directions, memos, assets, and secrets before crossing to explorer origin. */
+export function redactNoteViewForExplorer(
+  note: WalletInternalDecryptedNote | Record<string, unknown>
+): DecryptedNoteView {
+  const n = note as Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    outputIndex: n.outputIndex,
+    matched: Boolean(n.matched),
+    renderedInWalletOrigin: true,
+  };
+  if (typeof n.leafIndex === "number") {
+    out.leafIndex = n.leafIndex;
+  }
+  if (typeof n.opaqueWalletBlobHex === "string" && n.opaqueWalletBlobHex.length > 0) {
+    out.opaqueWalletBlobHex = n.opaqueWalletBlobHex;
+  }
+  return DecryptedNoteViewSchema.parse(out);
 }
 
 export const DecryptContractActivityParamsSchema = z.object({
@@ -359,30 +398,45 @@ export interface DecryptContractActivityParams {
   }>;
 }
 
+/**
+ * Explorer-side redacted response for `fort_decryptContractActivity` (`EXPLORER-006`).
+ * Strictly rejects `totalBalanceBaseUnits`, `tokenIdsHex`, per-transaction `items`,
+ * `valueBaseUnits`, and `direction` so decrypted shielded balances & activity history
+ * NEVER enter the explorer origin.
+ */
 export const DecryptedContractActivityViewSchema = z
   .object({
     contractAddress: FortAddressSchema,
     standard: z.enum(["FRC-34", "FRC-734", "FRC-3455", "FRC-2634", "FRC-4634"]),
-    totalBalanceBaseUnits: z.string().regex(/^\d+$/).optional(),
-    tokenIdsHex: z.array(Hex32Schema).optional(),
+    renderedInWalletOrigin: z.literal(true),
     matchedNotesCount: z.number().int().min(0),
-    items: z.array(
-      z
-        .object({
-          txHash: Hex32Schema,
-          blockHeight: z.number().int().min(0),
-          logIndex: z.number().int().min(0),
-          direction: z.enum(["in", "out", "self"]),
-          valueBaseUnits: z.string().regex(/^\d+$/).optional(),
-          tokenIdHex: Hex32Schema.optional(),
-          spent: z.boolean().optional(),
-        })
-        .strict()
-    ),
+    summaryFlags: z
+      .object({
+        hasHoldings: z.boolean(),
+        hasMatchedActivity: z.boolean(),
+      })
+      .strict(),
+    opaqueWalletBlobHex: HexDynamicSchema.optional(),
   })
   .strict();
 
 export interface DecryptedContractActivityView {
+  contractAddress: string;
+  standard: "FRC-34" | "FRC-734" | "FRC-3455" | "FRC-2634" | "FRC-4634";
+  renderedInWalletOrigin: true;
+  matchedNotesCount: number;
+  summaryFlags: {
+    hasHoldings: boolean;
+    hasMatchedActivity: boolean;
+  };
+  opaqueWalletBlobHex?: string;
+}
+
+/**
+ * Wallet-origin internal plaintext activity rendered ONLY inside `https://honeypot.grexie.com`.
+ * MUST NEVER be sent across `MessageChannel` to the explorer origin!
+ */
+export interface WalletInternalContractActivity {
   contractAddress: string;
   standard: "FRC-34" | "FRC-734" | "FRC-3455" | "FRC-2634" | "FRC-4634";
   totalBalanceBaseUnits?: string;
@@ -397,6 +451,51 @@ export interface DecryptedContractActivityView {
     tokenIdHex?: string;
     spent?: boolean;
   }>;
+  opaqueWalletBlobHex?: string;
+}
+
+/** Strips all plaintext balances, token IDs, and per-tx directions/values before crossing to explorer origin. */
+export function redactContractActivityForExplorer(
+  activity: WalletInternalContractActivity | Record<string, unknown>
+): DecryptedContractActivityView {
+  const a = activity as Record<string, unknown>;
+  const matchedNotesCount =
+    typeof a.matchedNotesCount === "number" && Number.isInteger(a.matchedNotesCount) && a.matchedNotesCount >= 0
+      ? a.matchedNotesCount
+      : 0;
+  const totalBal =
+    typeof a.totalBalanceBaseUnits === "string" && /^\d+$/.test(a.totalBalanceBaseUnits)
+      ? BigInt(a.totalBalanceBaseUnits)
+      : 0n;
+  const tokenIds = Array.isArray(a.tokenIdsHex) ? a.tokenIdsHex : [];
+  const rawItems = Array.isArray(a.items) ? a.items : [];
+  const existingFlags =
+    a.summaryFlags && typeof a.summaryFlags === "object"
+      ? (a.summaryFlags as Record<string, unknown>)
+      : null;
+  const hasHoldings =
+    typeof existingFlags?.hasHoldings === "boolean"
+      ? existingFlags.hasHoldings
+      : totalBal > 0n || tokenIds.length > 0;
+  const hasMatchedActivity =
+    typeof existingFlags?.hasMatchedActivity === "boolean"
+      ? existingFlags.hasMatchedActivity
+      : matchedNotesCount > 0 || rawItems.length > 0;
+
+  const out: Record<string, unknown> = {
+    contractAddress: a.contractAddress,
+    standard: a.standard,
+    renderedInWalletOrigin: true,
+    matchedNotesCount,
+    summaryFlags: {
+      hasHoldings,
+      hasMatchedActivity,
+    },
+  };
+  if (typeof a.opaqueWalletBlobHex === "string" && a.opaqueWalletBlobHex.length > 0) {
+    out.opaqueWalletBlobHex = a.opaqueWalletBlobHex;
+  }
+  return DecryptedContractActivityViewSchema.parse(out);
 }
 
 export const ExportAuditReceiptParamsSchema = z.object({
@@ -449,8 +548,29 @@ export interface AuditReceiptBundle {
   valueBaseUnits: string;
   assetIdHex: string;
   memoUtf8: string;
-  blindingHex: string; // Single-note opening only; viewing_dk remains isolated
+  blindingHex: string; // Single-note opening only; exported directly from Honeypot origin
   merklePath: { leafIndex: number; rootHex: string; siblingsHex: string[] };
+}
+
+/**
+ * Explorer-side acknowledgment returned by `fort_exportAuditReceipt` (`EXPLORER-006`).
+ * The file download / audit bundle export executes strictly inside the isolated Honeypot
+ * wallet origin so `blindingHex`, `valueBaseUnits`, and `memoUtf8` never enter explorer JS.
+ */
+export const AuditReceiptExportAckSchema = z
+  .object({
+    exportedInWalletOrigin: z.literal(true),
+    txHash: Hex32Schema,
+    outputIndex: z.number().int().min(0),
+    commitmentHex: Hex32Schema.optional(),
+  })
+  .strict();
+
+export interface AuditReceiptExportAck {
+  exportedInWalletOrigin: true;
+  txHash: string;
+  outputIndex: number;
+  commitmentHex?: string;
 }
 
 // --- 2. CONTRACT WRITE BRIDGE (per-tx explicit user confirmation in Honeypot) ---
@@ -530,7 +650,7 @@ export interface WriteCallRequest {
   selectorHex: string; // 4-byte SHA3-256 selector
   calldataHex: string; // Encoded FIP-4 public args (excluding L2 zkProof)
   attachedFortBaseUnits?: string; // Optional FIP-115 shielded custody attachment
-  l2CircuitId?: string; // Optional FTL2DS01 verifier ID for shielded external calls
+  l2CircuitId?: string; // Optional FTL2DS01 verifier ID for external shielded calls
   privateWitnessHint?: Record<string, string>; // Non-secret UI labels for wallet prompt
 }
 

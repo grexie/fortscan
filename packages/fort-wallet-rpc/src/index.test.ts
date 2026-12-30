@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   ALLOWED_WALLET_ORIGINS,
+  AuditReceiptExportAckSchema,
   ConnectViewSessionParamsSchema,
   DecryptNotesParamsSchema,
+  DecryptedContractActivityViewSchema,
   DecryptedNoteViewSchema,
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   WriteCallRequestSchema,
   WriteSessionGrantSchema,
   computeFip4SelectorHex,
+  redactContractActivityForExplorer,
+  redactNoteViewForExplorer,
 } from "./index.js";
 
 const makeHex = (bytes: number, fill = "ab") => fill.repeat(bytes);
@@ -66,23 +70,53 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     ).toBe(false);
   });
 
-  it("strictly rejects blinding or key fields in DecryptedNoteView display responses", () => {
+  it("strictly rejects plaintext values, directions, memos, blindings, or keys in explorer-side DecryptedNoteView, DecryptedContractActivityView, and AuditReceiptExportAck responses (EXPLORER-006)", () => {
+    const validAddr = "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9";
+
+    // Valid redacted explorer note view (match flag + wallet-origin rendering confirmation only)
     expect(
       DecryptedNoteViewSchema.safeParse({
         outputIndex: 0,
         matched: true,
-        valueBaseUnits: "25000000000000000000",
-        assetIdHex: makeHex(32, "00"),
-        memoUtf8: "invoice #42",
-        direction: "in",
+        renderedInWalletOrigin: true,
+        leafIndex: 42,
+        opaqueWalletBlobHex: "0x" + makeHex(32),
       }).success
     ).toBe(true);
+
+    // Rejects plaintext valueBaseUnits, direction, memoUtf8, assetIdHex, blinding, viewing_dk!
+    expect(
+      DecryptedNoteViewSchema.safeParse({
+        outputIndex: 0,
+        matched: true,
+        renderedInWalletOrigin: true,
+        valueBaseUnits: "25000000000000000000",
+      }).success
+    ).toBe(false);
 
     expect(
       DecryptedNoteViewSchema.safeParse({
         outputIndex: 0,
         matched: true,
-        valueBaseUnits: "100",
+        renderedInWalletOrigin: true,
+        direction: "in",
+      }).success
+    ).toBe(false);
+
+    expect(
+      DecryptedNoteViewSchema.safeParse({
+        outputIndex: 0,
+        matched: true,
+        renderedInWalletOrigin: true,
+        memoUtf8: "invoice #42",
+      }).success
+    ).toBe(false);
+
+    expect(
+      DecryptedNoteViewSchema.safeParse({
+        outputIndex: 0,
+        matched: true,
+        renderedInWalletOrigin: true,
         blinding: makeHex(32),
       }).success
     ).toBe(false);
@@ -91,7 +125,114 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
       DecryptedNoteViewSchema.safeParse({
         outputIndex: 0,
         matched: true,
+        renderedInWalletOrigin: true,
         viewing_dk: makeHex(32),
+      }).success
+    ).toBe(false);
+
+    // Valid redacted explorer contract activity view (summary flags only)
+    expect(
+      DecryptedContractActivityViewSchema.safeParse({
+        contractAddress: validAddr,
+        standard: "FRC-34",
+        renderedInWalletOrigin: true,
+        matchedNotesCount: 3,
+        summaryFlags: { hasHoldings: true, hasMatchedActivity: true },
+      }).success
+    ).toBe(true);
+
+    // Rejects plaintext totalBalanceBaseUnits, tokenIdsHex, and per-tx items/directions/values!
+    expect(
+      DecryptedContractActivityViewSchema.safeParse({
+        contractAddress: validAddr,
+        standard: "FRC-34",
+        renderedInWalletOrigin: true,
+        matchedNotesCount: 3,
+        summaryFlags: { hasHoldings: true, hasMatchedActivity: true },
+        totalBalanceBaseUnits: "50000000000000000000",
+      }).success
+    ).toBe(false);
+
+    expect(
+      DecryptedContractActivityViewSchema.safeParse({
+        contractAddress: validAddr,
+        standard: "FRC-34",
+        renderedInWalletOrigin: true,
+        matchedNotesCount: 1,
+        summaryFlags: { hasHoldings: true, hasMatchedActivity: true },
+        items: [
+          {
+            txHash: makeHex(32),
+            blockHeight: 100,
+            logIndex: 0,
+            direction: "in",
+            valueBaseUnits: "1000",
+          },
+        ],
+      }).success
+    ).toBe(false);
+
+    // Redaction helpers strip all plaintext fields and produce schema-valid explorer views
+    const redactedNote = redactNoteViewForExplorer({
+      outputIndex: 1,
+      matched: true,
+      valueBaseUnits: "999999999999",
+      direction: "in",
+      memoUtf8: "secret payroll",
+      assetIdHex: makeHex(32, "00"),
+      leafIndex: 7,
+    });
+    expect(redactedNote).toEqual({
+      outputIndex: 1,
+      matched: true,
+      renderedInWalletOrigin: true,
+      leafIndex: 7,
+    });
+    expect("valueBaseUnits" in redactedNote).toBe(false);
+    expect("direction" in redactedNote).toBe(false);
+    expect("memoUtf8" in redactedNote).toBe(false);
+
+    const redactedActivity = redactContractActivityForExplorer({
+      contractAddress: validAddr,
+      standard: "FRC-34",
+      totalBalanceBaseUnits: "123456789",
+      tokenIdsHex: [makeHex(32, "cd")],
+      matchedNotesCount: 2,
+      items: [
+        {
+          txHash: makeHex(32),
+          blockHeight: 50,
+          logIndex: 0,
+          direction: "out",
+          valueBaseUnits: "500000",
+        },
+      ],
+    });
+    expect(redactedActivity).toEqual({
+      contractAddress: validAddr,
+      standard: "FRC-34",
+      renderedInWalletOrigin: true,
+      matchedNotesCount: 2,
+      summaryFlags: { hasHoldings: true, hasMatchedActivity: true },
+    });
+    expect("totalBalanceBaseUnits" in redactedActivity).toBe(false);
+    expect("items" in redactedActivity).toBe(false);
+
+    // Audit receipt export acknowledgment rejects plaintext blindingHex / valueBaseUnits
+    expect(
+      AuditReceiptExportAckSchema.safeParse({
+        exportedInWalletOrigin: true,
+        txHash: makeHex(32),
+        outputIndex: 0,
+        commitmentHex: makeHex(32, "cd"),
+      }).success
+    ).toBe(true);
+    expect(
+      AuditReceiptExportAckSchema.safeParse({
+        exportedInWalletOrigin: true,
+        txHash: makeHex(32),
+        outputIndex: 0,
+        blindingHex: makeHex(32, "ff"),
       }).success
     ).toBe(false);
   });

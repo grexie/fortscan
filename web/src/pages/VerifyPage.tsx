@@ -34,7 +34,7 @@ export const VerifyPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { chainId, netPath } = useApp();
   const [address, setAddress] = useState(searchParams.get("address") || "");
-  const [forcVersion, setForcVersion] = useState("v0.8.8");
+  const [forcVersion, setForcVersion] = useState("v0.8.9");
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
@@ -147,13 +147,11 @@ export const VerifyPage: React.FC = () => {
               onChange={(e) => setForcVersion(e.target.value)}
               className="fs-input font-mono"
             >
+              <option value="v0.8.9">forc v0.8.9 (Protocol V16 / FIP-117)</option>
               <option value="v0.8.8">forc v0.8.8 (Protocol V15 / FIP-117)</option>
               <option value="v0.8.7">forc v0.8.7 (Protocol V14)</option>
               <option value="v0.8.4">forc v0.8.4 (Protocol V14)</option>
               <option value="v0.8.3">forc v0.8.3 (Protocol V14)</option>
-              <option value="v0.8.2">forc v0.8.2 (Protocol V13)</option>
-              <option value="v0.8.0">forc v0.8.0 (Protocol V13)</option>
-              <option value="v0.7.3">forc v0.7.3 (Protocol V12)</option>
             </select>
           </div>
 

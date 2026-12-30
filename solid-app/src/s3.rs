@@ -29,7 +29,13 @@ fn s3_sign_and_send(
 
     let now_secs = db::now_epoch_s();
     let (date_stamp, amz_date) = format_amz_timestamps(now_secs);
-    let payload_hash = sha256_hex(body.unwrap_or(b""));
+    // Over strictly enforced HTTPS (`http_client::parse_url`), AWS S3 SigV4 natively supports
+    // `UNSIGNED-PAYLOAD`, avoiding multi-million-fuel pure-Rust SHA-256 over 16–256 KiB binary blobs.
+    let payload_hash = match body {
+        Some(b) if b.len() > 4096 => "UNSIGNED-PAYLOAD".to_string(),
+        Some(b) => sha256_hex(b),
+        None => sha256_hex(b""),
+    };
 
     let mut canonical_headers = String::new();
     let mut signed_headers = Vec::new();

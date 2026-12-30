@@ -622,23 +622,25 @@ export const ContractDetailPage: React.FC = () => {
               {shieldedHoldings && (
                 <div className="mt-4 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-4 dark:border-[#1E3A2F] dark:bg-[#10241C]">
                   <div className="text-[12.5px] font-semibold text-[#0F5132] dark:text-[#56D39A]">
-                    Decrypted Local Holdings ({shieldedHoldings.matchedNotesCount} matched notes)
+                    Isolated Wallet Summary ({shieldedHoldings.matchedNotesCount} matched shielded notes)
                   </div>
-                  {shieldedHoldings.totalBalanceBaseUnits && (
-                    <div className="mt-1 font-mono text-[18px] font-semibold text-[#111113] dark:text-white">
-                      {formatUnits(shieldedHoldings.totalBalanceBaseUnits, decimals, 6)}{" "}
-                      {meta?.symbol ?? ""}
-                    </div>
-                  )}
-                  {shieldedHoldings.tokenIdsHex && shieldedHoldings.tokenIdsHex.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {shieldedHoldings.tokenIdsHex.map((tid) => (
-                        <span key={tid} className="fs-pill-shielded font-mono">
-                          NFT #{tid.slice(0, 10)}…
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]">
+                    <span className="fs-pill-shielded">
+                      {shieldedHoldings.summaryFlags.hasHoldings
+                        ? "Holdings Detected"
+                        : "No Unspent Holdings Detected"}
+                    </span>
+                    <span className="fs-pill-muted">
+                      {shieldedHoldings.summaryFlags.hasMatchedActivity
+                        ? "Matched Activity Rendered in Honeypot Window"
+                        : "No Matched Activity in Window"}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-[11.5px] text-[#0F5132]/85 dark:text-[#56D39A]/85">
+                    Plaintext balances, token IDs, and per-transaction directions are rendered strictly
+                    inside your isolated <code>honeypot.grexie.com</code> window and never exposed to
+                    explorer scripts.
+                  </p>
                 </div>
               )}
             </div>

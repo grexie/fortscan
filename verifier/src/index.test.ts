@@ -8,9 +8,12 @@ import {
   computeReachableFiles,
   createVerifierServer,
   createVerifyHandler,
+  DEFAULT_FORC_VERSION,
   extractAndValidateImports,
   extractComponentBytes,
   isSafeRelFile,
+  parseForcBinMap,
+  parseForcVersionOutput,
   verifyBearerToken,
   type VerifierDeps,
 } from "./index.js";
@@ -296,5 +299,156 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(deletedS3Keys[0]).not.toBe(legacyKey);
     expect(s3Store.has(winnerKey)).toBe(true);
     expect(s3Store.has(legacyKey)).toBe(true);
+  });
+
+  it("maps each forc version strictly to its own distinct binary without aliasing and fails closed on binary mismatch (EXPLORER-001, R5-2)", async () => {
+    expect(DEFAULT_FORC_VERSION).toBe("v0.8.9");
+
+    // Default config maps ONLY the default version (v0.8.9) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8!
+    const defaultMap = parseForcBinMap({});
+    expect(defaultMap).toEqual({ "v0.8.9": "forc" });
+    expect(defaultMap["v0.8.3"]).toBeUndefined();
+    expect(defaultMap["v0.8.4"]).toBeUndefined();
+    expect(defaultMap["v0.8.7"]).toBeUndefined();
+    expect(defaultMap["v0.8.8"]).toBeUndefined();
+
+    // Explicit per-version env vars add distinct binaries cleanly
+    const multiMap = parseForcBinMap({
+      DEFAULT_FORC_VERSION: "v0.8.8",
+      FORC_BIN: "/usr/local/bin/forc-v0.8.8",
+      FORC_BIN_V0_8_7: "/usr/local/bin/forc-v0.8.7",
+      FORC_BIN_V0_8_9: "/usr/local/bin/forc-v0.8.9",
+    });
+    expect(multiMap).toEqual({
+      "v0.8.8": "/usr/local/bin/forc-v0.8.8",
+      "v0.8.7": "/usr/local/bin/forc-v0.8.7",
+      "v0.8.9": "/usr/local/bin/forc-v0.8.9",
+    });
+
+    // Aliasing two different versions onto the same binary MUST fail closed!
+    expect(() =>
+      parseForcBinMap({
+        FORC_BIN_MAP: JSON.stringify({
+          "v0.8.8": "/usr/local/bin/forc",
+          "v0.8.3": "/usr/local/bin/forc",
+        }),
+      })
+    ).toThrow(/cannot alias the same binary/);
+    expect(() =>
+      parseForcBinMap({
+        DEFAULT_FORC_VERSION: "v0.8.8",
+        FORC_BIN: "/usr/local/bin/forc",
+        FORC_BIN_V0_8_7: "/usr/local/bin/forc",
+      })
+    ).toThrow(/cannot alias the same binary/);
+
+    expect(parseForcVersionOutput("forc 0.8.8")).toBe("v0.8.8");
+    expect(parseForcVersionOutput("forc v0.8.9 (abcdef12 2026-12-30)")).toBe("v0.8.9");
+    expect(parseForcVersionOutput("forc 0.8.9-rc.1")).toBe("v0.8.9-rc.1");
+    expect(parseForcVersionOutput("")).toBe("v0.8.9");
+
+    const expectedHash = computeConsensusCodeHash(FAKE_WASM);
+    const deps: VerifierDeps = {
+      rpc4314: "https://rpc.testnet.example",
+      rpc4134: "https://rpc.mainnet.example",
+      tablePrefix: "fortscan",
+      sourcesBucket: "",
+      sourcesPrefix: "sources",
+      forcBins: multiMap,
+      defaultForcVersion: DEFAULT_FORC_VERSION,
+      useBwrap: false,
+      maxConcurrentCompiles: 2,
+      safePathEnv: "/usr/bin:/bin",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ has_code: true, code_hash: expectedHash }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+      getBinaryDigestFn: async (bin) => {
+        if (bin.endsWith("v0.8.7")) return { version: "v0.8.7", sha256: "7".repeat(64) };
+        if (bin.endsWith("v0.8.9")) return { version: "v0.8.9", sha256: "9".repeat(64) };
+        return { version: "v0.8.8", sha256: "8".repeat(64) };
+      },
+      execForcFn: async (_bin, args) => {
+        const outWasm = args[args.indexOf("-o") + 1];
+        await fs.writeFile(outWasm, FAKE_WASM);
+        return { stdout: "", stderr: "" };
+      },
+    };
+    const handleVerify = createVerifyHandler(deps);
+
+    // Unconfigured versions (v0.8.3 / v0.8.4) MUST be rejected with 400 (never aliased!)
+    const res83 = await handleVerify({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.8.3",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(res83.status).toBe(400);
+    expect(String(res83.payload.error)).toMatch(/Unsupported forcVersion/);
+
+    // Configured distinct v0.8.8 and v0.8.7 binaries succeed and report their exact version & digest
+    const res88 = await handleVerify({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.8.8",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(res88.status).toBe(200);
+    expect(res88.payload.requested_forc_version).toBe("v0.8.8");
+    expect(res88.payload.forc_version).toBe("v0.8.8");
+    expect(res88.payload.forc_binary_sha256).toBe("8".repeat(64));
+
+    const res87 = await handleVerify({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.8.7",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(res87.status).toBe(200);
+    expect(res87.payload.requested_forc_version).toBe("v0.8.7");
+    expect(res87.payload.forc_version).toBe("v0.8.7");
+    expect(res87.payload.forc_binary_sha256).toBe("7".repeat(64));
+
+    // Misconfigured binary reporting wrong --version MUST fail closed with 500!
+    const badHandler = createVerifyHandler({
+      ...deps,
+      forcBins: { "v0.8.8": "/usr/local/bin/wrong-forc" },
+      getBinaryDigestFn: async () => ({ version: "v0.8.7", sha256: "7".repeat(64) }),
+    });
+    const resMismatch = await badHandler({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.8.8",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(resMismatch.status).toBe(500);
+    expect(String(resMismatch.payload.error)).toMatch(/Refusing aliased compilation/);
+
+    // storageTarget: "legacy" MUST NOT pass --layout to forc build!
+    let legacyArgs: string[] = [];
+    const legacyHandler = createVerifyHandler({
+      ...deps,
+      execForcFn: async (_bin, args) => {
+        legacyArgs = args;
+        const outWasm = args[args.indexOf("-o") + 1];
+        await fs.writeFile(outWasm, FAKE_WASM);
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const resLegacy = await legacyHandler({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.8.9",
+      storageTarget: "legacy",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(resLegacy.status).toBe(200);
+    expect(legacyArgs).not.toContain("--layout");
   });
 });

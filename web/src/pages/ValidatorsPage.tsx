@@ -76,7 +76,7 @@ export const ValidatorsPage: React.FC = () => {
           <div className="p-4">
             <div className="fs-label">Consensus Mode</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">
-              {(validators?.consensus_mode || "bft").toUpperCase()}, V{status?.protocol_version ?? 14}
+              {(validators?.consensus_mode || "bft").toUpperCase()}, V{status?.protocol_version ?? 16}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A]">
               Quorum {validators?.quorum_threshold ?? network.quorumThreshold} of {roster.length}

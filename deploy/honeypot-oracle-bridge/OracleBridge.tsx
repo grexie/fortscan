@@ -21,6 +21,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AuditReceiptExportAckSchema,
   ConnectViewSessionParamsSchema,
   ConnectWriteSessionParamsSchema,
   DecryptContractActivityParamsSchema,
@@ -30,17 +31,20 @@ import {
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   WriteCallRequestSchema,
+  redactContractActivityForExplorer,
+  redactNoteViewForExplorer,
   type AuditReceiptBundle,
+  type AuditReceiptExportAck,
   type ConnectViewSessionParams,
   type ConnectWriteSessionParams,
-  type DecryptedContractActivityView,
-  type DecryptedNoteView,
   type DecryptContractActivityParams,
   type DecryptNotesParams,
   type ExportAuditReceiptParams,
   type ViewSessionGrant,
   type WalletBridgeRequest,
   type WalletBridgeResponse,
+  type WalletInternalContractActivity,
+  type WalletInternalDecryptedNote,
   type WriteCallReceipt,
   type WriteCallRequest,
   type WriteSessionGrant,
@@ -53,10 +57,10 @@ export const ALLOWED_EXPLORER_ORIGINS = new Set<string>([
 
 export interface HoneypotOracleHandlers {
   walletLabel: string;
-  decryptNotesLocal: (params: DecryptNotesParams) => Promise<DecryptedNoteView[]>;
+  decryptNotesLocal: (params: DecryptNotesParams) => Promise<WalletInternalDecryptedNote[]>;
   decryptContractActivityLocal?: (
     params: DecryptContractActivityParams
-  ) => Promise<DecryptedContractActivityView>;
+  ) => Promise<WalletInternalContractActivity>;
   exportAuditReceiptLocal?: (params: ExportAuditReceiptParams) => Promise<AuditReceiptBundle>;
   simulateAndExecuteWrite: (req: WriteCallRequest) => Promise<WriteCallReceipt>;
 }
@@ -97,6 +101,14 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
   const [writeSession, setWriteSession] = useState<ActiveWriteSession | null>(null);
   const [pendingConsent, setPendingConsent] = useState<PendingConsent | null>(null);
   const [pendingWrite, setPendingWrite] = useState<PendingWrite | null>(null);
+  // Plaintext decrypted notes & contract activity stay strictly in Honeypot origin memory & DOM (`EXPLORER-006`)
+  const [localNotesView, setLocalNotesView] = useState<{
+    txHash: string;
+    notes: WalletInternalDecryptedNote[];
+  } | null>(null);
+  const [localActivityView, setLocalActivityView] = useState<WalletInternalContractActivity | null>(
+    null
+  );
 
   // Refs guarantee MessagePort callbacks ALWAYS read live session, revocation & handler state
   const handlersRef = useRef(handlers);
@@ -185,8 +197,11 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             if (p.notes.length > MAX_NOTES_PER_DECRYPT_REQUEST) {
               throw new Error(`Exceeds ${MAX_NOTES_PER_DECRYPT_REQUEST}-note cap`);
             }
-            const res = await handlersRef.current.decryptNotesLocal(p);
-            reply(port, req.id, { ok: true, result: res });
+            const rawNotes = await handlersRef.current.decryptNotesLocal(p);
+            setLocalNotesView({ txHash: p.txHash, notes: rawNotes });
+            // Send ONLY redacted match flags over MessagePort — NEVER plaintext values/directions (`EXPLORER-006`)
+            const redacted = rawNotes.map((n) => redactNoteViewForExplorer(n));
+            reply(port, req.id, { ok: true, result: redacted });
             break;
           }
           case "fort_decryptContractActivity": {
@@ -215,8 +230,11 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             if (!handlersRef.current.decryptContractActivityLocal) {
               throw new Error("decryptContractActivityLocal handler not configured");
             }
-            const res = await handlersRef.current.decryptContractActivityLocal(p);
-            reply(port, req.id, { ok: true, result: res });
+            const rawActivity = await handlersRef.current.decryptContractActivityLocal(p);
+            setLocalActivityView(rawActivity);
+            // Send ONLY redacted summary flags over MessagePort — NEVER balances or per-tx items (`EXPLORER-006`)
+            const redacted = redactContractActivityForExplorer(rawActivity);
+            reply(port, req.id, { ok: true, result: redacted });
             break;
           }
           case "fort_exportAuditReceipt": {
@@ -235,8 +253,22 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             if (!handlersRef.current.exportAuditReceiptLocal) {
               throw new Error("exportAuditReceiptLocal handler not configured");
             }
-            const res = await handlersRef.current.exportAuditReceiptLocal(p);
-            reply(port, req.id, { ok: true, result: res });
+            const bundle = await handlersRef.current.exportAuditReceiptLocal(p);
+            // Trigger file download strictly inside Honeypot origin so blinding/value never cross to explorer (`EXPLORER-006`)
+            const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `fort-audit-receipt-${p.txHash.replace(/^0x/i, "").slice(0, 12)}-out${p.outputIndex}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            const ack: AuditReceiptExportAck = AuditReceiptExportAckSchema.parse({
+              exportedInWalletOrigin: true,
+              txHash: p.txHash,
+              outputIndex: p.outputIndex,
+              commitmentHex: bundle.commitmentHex,
+            });
+            reply(port, req.id, { ok: true, result: ack });
             break;
           }
           case "fort_connectWriteSession": {
@@ -436,6 +468,42 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             >
               Deny
             </button>
+          </div>
+        </div>
+      )}
+
+      {localNotesView && (
+        <div style={{ padding: 12, borderRadius: 8, border: "1px solid #86efac", background: "#f0fdf4", marginBottom: 12 }}>
+          <h4 style={{ margin: "0 0 6px" }}>Decrypted Notes (Wallet-Origin Only)</h4>
+          <div style={{ fontSize: 11, color: "#475569", marginBottom: 6 }}>
+            Tx: <code>{localNotesView.txHash.slice(0, 16)}…</code>
+          </div>
+          {localNotesView.notes.map((n) => (
+            <div key={n.outputIndex} style={{ fontSize: 12, padding: "4px 0" }}>
+              <strong>Output #{n.outputIndex}:</strong>{" "}
+              {n.matched
+                ? `${n.valueBaseUnits ?? "0"} base units (${n.direction ?? "in"})${n.memoUtf8 ? ` — "${n.memoUtf8}"` : ""}`
+                : "Not addressed to this wallet"}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {localActivityView && (
+        <div style={{ padding: 12, borderRadius: 8, border: "1px solid #86efac", background: "#f0fdf4", marginBottom: 12 }}>
+          <h4 style={{ margin: "0 0 6px" }}>Shielded Contract Holdings (Wallet-Origin Only)</h4>
+          <div style={{ fontSize: 12 }}>
+            <div>
+              <strong>Contract:</strong> <code>{localActivityView.contractAddress}</code>
+            </div>
+            {localActivityView.totalBalanceBaseUnits && (
+              <div>
+                <strong>Balance:</strong> <code>{localActivityView.totalBalanceBaseUnits}</code> base units
+              </div>
+            )}
+            <div>
+              <strong>Matched Notes:</strong> {localActivityView.matchedNotesCount} ({localActivityView.items.length} events)
+            </div>
           </div>
         </div>
       )}

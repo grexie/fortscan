@@ -19,7 +19,7 @@
 
 import http from "node:http";
 import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -38,7 +38,16 @@ const MIN_AUTH_TOKEN_BYTES = 32;
 const MAX_SOURCE_FILES = 64;
 const MAX_TOTAL_SOURCE_BYTES = 1_500_000;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
-const DEFAULT_FORC_VERSION = "v0.8.7";
+export const DEFAULT_FORC_VERSION = "v0.8.9";
+
+/**
+ * Extracts normalized `vX.Y.Z` compiler version from `forc --version` stdout
+ * (e.g. `"forc 0.8.8 (abc1234 2026-12-30)"` -> `"v0.8.8"`, `"forc v0.8.9"` -> `"v0.8.9"`).
+ */
+export function parseForcVersionOutput(stdout: string, fallback = DEFAULT_FORC_VERSION): string {
+  const m = String(stdout || "").trim().match(/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+  return m ? `v${m[1]}` : fallback;
+}
 
 export interface VerifyRequest {
   chainId?: number;
@@ -95,7 +104,7 @@ export interface VerifierDeps {
   updateDirectoryVerifiedFn?: (
     tableName: string,
     address: string,
-    meta: { deploy_height: number; interfaces: string[]; name?: string; symbol?: string }
+    meta: { deploy_height: number; interfaces: string[]; code_hash?: string; name?: string; symbol?: string }
   ) => Promise<void>;
 }
 
@@ -397,7 +406,7 @@ async function defaultGetBinaryDigest(bin: string): Promise<{ version: string; s
     timeout: 5_000,
     env: { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" },
   });
-  const version = stdout.trim().split(/\s+/).pop() || DEFAULT_FORC_VERSION;
+  const version = parseForcVersionOutput(stdout, DEFAULT_FORC_VERSION);
   return { version, sha256 };
 }
 
@@ -583,8 +592,7 @@ export function createVerifyHandler(deps: VerifierDeps) {
         path.join(srcDir, entryFile),
         "--storage",
         storageTarget,
-        "--layout",
-        outLayout,
+        ...(storageTarget === "slots" ? ["--layout", outLayout] : []),
         "--abi",
         outAbi,
         "--circuits",
@@ -602,6 +610,18 @@ export function createVerifyHandler(deps: VerifierDeps) {
         });
 
       const compilerId = await resolveCompilerIdentity(forcBin);
+      if (compilerId.version !== requestedVersion) {
+        return {
+          status: 500,
+          payload: {
+            verified: false,
+            requested_forc_version: requestedVersion,
+            forc_version: compilerId.version,
+            forc_binary_sha256: compilerId.sha256,
+            error: `Verifier compiler mismatch: configured binary for "${requestedVersion}" reports "${compilerId.version}". Refusing aliased compilation.`,
+          },
+        };
+      }
 
       try {
         if (deps.useBwrap) {
@@ -676,10 +696,13 @@ export function createVerifyHandler(deps: VerifierDeps) {
         .readFile(outAbi, "utf8")
         .then((s) => JSON.parse(s))
         .catch(() => []);
-      const layout = await fs
-        .readFile(outLayout, "utf8")
-        .then((s) => JSON.parse(s))
-        .catch(() => undefined);
+      const layout =
+        storageTarget === "slots"
+          ? await fs
+              .readFile(outLayout, "utf8")
+              .then((s) => JSON.parse(s))
+              .catch(() => undefined)
+          : undefined;
       const l2Circuits = await fs
         .readFile(outCircuits, "utf8")
         .then((s) => JSON.parse(s))
@@ -798,6 +821,7 @@ export function createVerifyHandler(deps: VerifierDeps) {
           .updateDirectoryVerifiedFn(`${deps.tablePrefix}_${chainId}_directory`, addr, {
             deploy_height: deployHeight,
             interfaces,
+            code_hash: compiledHash,
             name: contractMeta?.name || reqName,
             symbol: contractMeta?.symbol || reqSymbol,
           })
@@ -816,6 +840,7 @@ export function createVerifyHandler(deps: VerifierDeps) {
           code_sha256: compiledHash,
           onchain_code_hash: onchainHash,
           forc_version: compilerId.version,
+          requested_forc_version: requestedVersion,
           forc_binary_sha256: compilerId.sha256,
           entry_file: entryFile,
           files_published: Object.keys(reachableFiles),
@@ -865,7 +890,8 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
       return sendJson(res, 200, {
         ok: true,
         service: "fortscan-verifier",
-        version: DEFAULT_FORC_VERSION,
+        version: deps.defaultForcVersion,
+        default_forc_version: deps.defaultForcVersion,
         supported_forc_versions: Object.keys(deps.forcBins),
       });
     }
@@ -885,20 +911,80 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
   });
 }
 
-function parseForcBinMap(): Record<string, string> {
-  const defaultBin = process.env.FORC_BIN || "forc";
-  const rawMap = process.env.FORC_BIN_MAP;
-  if (rawMap) {
-    const parsed = JSON.parse(rawMap) as Record<string, string>;
-    if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
-      return parsed;
+const PER_VERSION_BIN_ENV: ReadonlyArray<readonly [string, string]> = [
+  ["v0.8.9", "FORC_BIN_V0_8_9"],
+  ["v0.8.8", "FORC_BIN_V0_8_8"],
+  ["v0.8.7", "FORC_BIN_V0_8_7"],
+  ["v0.8.4", "FORC_BIN_V0_8_4"],
+  ["v0.8.3", "FORC_BIN_V0_8_3"],
+];
+
+function validateDistinctBinMap(raw: Record<string, unknown>, source: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const seenBins = new Map<string, string>();
+  for (const [verRaw, binRaw] of Object.entries(raw)) {
+    const ver = verRaw.trim();
+    const bin = typeof binRaw === "string" ? binRaw.trim() : "";
+    if (!ver || !bin) {
+      throw new Error(`Invalid ${source} entry for "${verRaw}": binary path must be a non-empty string`);
     }
+    const existingVer = seenBins.get(bin);
+    if (existingVer && existingVer !== ver) {
+      throw new Error(
+        `Invalid ${source}: "${ver}" and "${existingVer}" cannot alias the same binary "${bin}"`
+      );
+    }
+    seenBins.set(bin, ver);
+    result[ver] = bin;
   }
-  return {
-    [DEFAULT_FORC_VERSION]: defaultBin,
-    "v0.8.4": defaultBin,
-    "v0.8.3": defaultBin,
+  if (Object.keys(result).length === 0) {
+    throw new Error(`${source} must map at least one forc version to a binary`);
+  }
+  return result;
+}
+
+/**
+ * Builds the `forcVersion -> binaryPath` map WITHOUT ever silently aliasing distinct versions
+ * onto a single binary (`R5-2`).
+ *
+ * Resolution priority:
+ * 1. `FORC_BIN_MAP` JSON env var (strictly validated for distinct per-version binaries)
+ * 2. `FORC_BIN_MAP_FILE` JSON file generated at image build time (if present and non-empty)
+ * 3. Default `[defaultForcVersion]: FORC_BIN` PLUS any explicitly configured distinct
+ *    `FORC_BIN_V0_8_9` / `FORC_BIN_V0_8_8` / `FORC_BIN_V0_8_7` / `FORC_BIN_V0_8_4` / `FORC_BIN_V0_8_3`.
+ */
+export function parseForcBinMap(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const rawMap = env.FORC_BIN_MAP?.trim();
+  if (rawMap) {
+    const parsed = JSON.parse(rawMap) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("FORC_BIN_MAP must be a JSON object mapping forc versions to binary paths");
+    }
+    return validateDistinctBinMap(parsed, "FORC_BIN_MAP");
+  }
+
+  const mapFile = env.FORC_BIN_MAP_FILE?.trim();
+  if (mapFile) {
+    const parsed = JSON.parse(readFileSync(mapFile, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("FORC_BIN_MAP_FILE must contain a JSON object mapping forc versions to binary paths");
+    }
+    return validateDistinctBinMap(parsed, "FORC_BIN_MAP_FILE");
+  }
+
+  const defaultVersion = (env.DEFAULT_FORC_VERSION || DEFAULT_FORC_VERSION).trim() || DEFAULT_FORC_VERSION;
+  const defaultBin = (env.FORC_BIN || "forc").trim() || "forc";
+  const result: Record<string, string> = {
+    [defaultVersion]: defaultBin,
   };
+
+  for (const [ver, envKey] of PER_VERSION_BIN_ENV) {
+    const bin = env[envKey]?.trim();
+    if (!bin) continue;
+    result[ver] = bin;
+  }
+
+  return validateDistinctBinMap(result, "FORC_BIN_* environment");
 }
 
 const isMain =
@@ -1011,6 +1097,10 @@ if (isMain) {
           "interfaces = if_not_exists(interfaces, :if)",
           "deploy_height = if_not_exists(deploy_height, :dh)",
         ];
+        if (meta.code_hash) {
+          exprVals[":ch"] = meta.code_hash;
+          clauses.push("code_hash = :ch");
+        }
         if (meta.name) {
           exprNames["#n"] = "name";
           exprVals[":n"] = meta.name;

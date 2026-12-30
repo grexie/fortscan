@@ -1,6 +1,6 @@
 {
   "name": "fortscan",
-  "version": "0.8.8",
+  "version": "0.8.9",
   "private": true,
   "description": "Fortscan (fortscan.grexie.com) — Open-source, ad-free, Routescan-grade block explorer for Fortitude (FORT) built natively on Solid Hosted + 10-table AWS DynamoDB.",
   "workspaces": [

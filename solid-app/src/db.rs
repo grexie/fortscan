@@ -40,6 +40,9 @@ mod mock_db {
     }
 
     pub fn put(table: &str, pk: &str, sk: Option<&str>, json: &str) -> Result<(), String> {
+        // Mirror real `solid:db/store.put_item` host validation: `attributes_json` must be valid JSON.
+        serde_json::from_str::<serde_json::Value>(json)
+            .map_err(|e| format!("invalid JSON attributes: {e}"))?;
         STORE.with(|s| {
             s.borrow_mut().insert(
                 (
