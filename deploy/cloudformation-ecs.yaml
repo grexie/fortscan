@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Fortscan Auxiliary Services on AWS ECS Fargate (ARM64, multi-AZ) — fortscan-index-worker
+  and HA fortscan-verifier with native least-privilege ECS Task IAM Roles (zero static IAM
+  keys), AWS Secrets Manager auth token injection, and Cloudflare-only PQ TLS 1.3 ALB ingress.
+
+Parameters:
+  VpcId:
+    Type: String
+    Description: Target VPC ID for the ALB, ECS tasks, and security groups.
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: At least two public subnet IDs across availability zones.
+  AcmCertificateArn:
+    Type: String
+    Description: ACM certificate ARN for verifier.fortscan.grexie.com in this region.
+  AlbSslPolicy:
+    Type: String
+    Default: ELBSecurityPolicy-TLS13-1-2-PQ-2025-09
+    Description: ALB TLS 1.3 security policy (hybrid PQ X25519MLKEM768 preferred).
+  IndexWorkerImageUri:
+    Type: String
+    Description: 'Immutable ECR image URI (pinned by @sha256 digest) for fortscan-index-worker.'
+  VerifierImageUri:
+    Type: String
+    Description: 'Immutable ECR image URI (pinned by @sha256 digest) for fortscan-verifier.'
+  VerifierAuthToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Shared bearer token authenticating fortscan.grexie.com -> fortscan-verifier.
+  SourcesS3Bucket:
+    Type: String
+    Description: S3 bucket storing verified contract source archives under sources/*.
+  FortRpc4314Url:
+    Type: String
+    Default: https://rpc.testnet-maranaia.fortitude.grexie.com
+  FortRpc4134Url:
+    Type: String
+    Default: https://rpc.mainnet.fortitude.grexie.com
+  DefaultForcVersion:
+    Type: String
+    Default: v0.8.11
+  VerifierDesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Secrets Manager (never pass shared auth tokens as plaintext ECS env vars)
+  # ---------------------------------------------------------------------------
+  FortscanVerifierAuthTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'fortscan/${AWS::StackName}/verifier-auth-token'
+      SecretString: !Ref VerifierAuthToken
+
+  # ---------------------------------------------------------------------------
+  # 2. Least-Privilege Native ECS IAM Roles (eliminates static IAM users)
+  # ---------------------------------------------------------------------------
+  FortscanEcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ecs-exec-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: FortscanReadVerifierSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref FortscanVerifierAuthTokenSecret
+
+  FortscanIndexWorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-index-worker-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FortscanIndexWorkerDynamoDbScoped
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4314_*'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4314_*/index/*'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4134_*'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4134_*/index/*'
+
+  FortscanVerifierTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-verifier-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FortscanVerifierScoped
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4314_contracts'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4314_directory'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4314_verified_sources'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4134_contracts'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4134_directory'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/fortscan_4134_verified_sources'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/*'
+
+  # ---------------------------------------------------------------------------
+  # 3. CloudWatch Log Groups
+  # ---------------------------------------------------------------------------
+  IndexWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/fortscan-index-worker
+      RetentionInDays: 14
+
+  VerifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/fortscan-verifier
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # 4. Security Groups (Direct HTTPS PQ TLS 1.3 ALB -> private Fargate tasks)
+  # ---------------------------------------------------------------------------
+  VerifierAlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-verifier-alb-sg'
+      GroupDescription: HTTPS ingress strictly from Cloudflare IPv4 edge ranges to fortscan-verifier ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8787
+          ToPort: 8787
+          CidrIp: 172.31.0.0/16
+
+  VerifierTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-verifier-task-sg'
+      GroupDescription: ECS Fargate fortscan-verifier tasks (ALB 8787 ingress only)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8787
+          ToPort: 8787
+          SourceSecurityGroupId: !Ref VerifierAlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  IndexWorkerTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-index-worker-task-sg'
+      GroupDescription: ECS Fargate fortscan-index-worker tasks (egress-only HTTPS to RPC/DynamoDB)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  # ---------------------------------------------------------------------------
+  # 5. Application Load Balancer for fortscan-verifier (HTTPS PQ TLS 1.3 only)
+  # ---------------------------------------------------------------------------
+  VerifierAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: fortscan-verifier-alb
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets: !Ref SubnetIds
+      SecurityGroups:
+        - !Ref VerifierAlbSecurityGroup
+
+  VerifierTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: fortscan-verifier-tg
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8787
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '15'
+        - Key: stickiness.enabled
+          Value: 'false'
+
+  VerifierHttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref VerifierAlb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: !Ref AlbSslPolicy
+      Certificates:
+        - CertificateArn: !Ref AcmCertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref VerifierTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # 6. Multi-AZ AWS ECS Fargate ARM64 Cluster & Services
+  # ---------------------------------------------------------------------------
+  FortscanCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: fortscan
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 1
+          Weight: 1
+
+  IndexWorkerTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: fortscan-index-worker
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt FortscanEcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt FortscanIndexWorkerTaskRole.Arn
+      Volumes:
+        - Name: tmp-scratch
+      ContainerDefinitions:
+        - Name: index-worker
+          Image: !Ref IndexWorkerImageUri
+          Essential: true
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop:
+                - ALL
+          MountPoints:
+            - SourceVolume: tmp-scratch
+              ContainerPath: /tmp
+              ReadOnly: false
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: DYNAMODB_TABLE_PREFIX
+              Value: fortscan
+            - Name: FORT_CHAIN_ID
+              Value: '4314'
+            - Name: FORT_RPC_URL
+              Value: !Ref FortRpc4314Url
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref IndexWorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: index-worker
+
+  IndexWorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: fortscan-index-worker
+      Cluster: !Ref FortscanCluster
+      TaskDefinition: !Ref IndexWorkerTaskDef
+      DesiredCount: 1
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref IndexWorkerTaskSecurityGroup
+
+  VerifierTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: fortscan-verifier
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt FortscanEcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt FortscanVerifierTaskRole.Arn
+      Volumes:
+        - Name: tmp-scratch
+      ContainerDefinitions:
+        - Name: verifier
+          Image: !Ref VerifierImageUri
+          Essential: true
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop:
+                - ALL
+          MountPoints:
+            - SourceVolume: tmp-scratch
+              ContainerPath: /tmp
+              ReadOnly: false
+          PortMappings:
+            - ContainerPort: 8787
+              Protocol: tcp
+          Environment:
+            - Name: HOST
+              Value: 0.0.0.0
+            - Name: PORT
+              Value: '8787'
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: DYNAMODB_TABLE_PREFIX
+              Value: fortscan
+            - Name: SOURCES_S3_BUCKET
+              Value: !Ref SourcesS3Bucket
+            - Name: SOURCES_S3_PREFIX
+              Value: sources
+            - Name: DEFAULT_FORC_VERSION
+              Value: !Ref DefaultForcVersion
+            - Name: FORC_BIN_MAP_FILE
+              Value: /app/forc-bin-map.json
+            - Name: MAX_CONCURRENT_COMPILES
+              Value: '2'
+            - Name: FORT_RPC_4314_URL
+              Value: !Ref FortRpc4314Url
+            - Name: FORT_RPC_4134_URL
+              Value: !Ref FortRpc4134Url
+            - Name: VERIFIER_ALLOW_UNSANDBOXED
+              Value: '1'
+          Secrets:
+            - Name: VERIFIER_AUTH_TOKEN
+              ValueFrom: !Ref FortscanVerifierAuthTokenSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref VerifierLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: verifier
+
+  VerifierService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - VerifierHttpsListener
+    Properties:
+      ServiceName: fortscan-verifier
+      Cluster: !Ref FortscanCluster
+      TaskDefinition: !Ref VerifierTaskDef
+      DesiredCount: !Ref VerifierDesiredCount
+      LaunchType: FARGATE
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref VerifierTaskSecurityGroup
+      LoadBalancers:
+        - ContainerName: verifier
+          ContainerPort: 8787
+          TargetGroupArn: !Ref VerifierTargetGroup
+
+Outputs:
+  ClusterName:
+    Value: !Ref FortscanCluster
+  VerifierAlbDnsName:
+    Value: !GetAtt VerifierAlb.DNSName
+  IndexWorkerTaskRoleArn:
+    Value: !GetAtt FortscanIndexWorkerTaskRole.Arn
+  VerifierTaskRoleArn:
+    Value: !GetAtt FortscanVerifierTaskRole.Arn

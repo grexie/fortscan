@@ -1,0 +1,63 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FortscanRuntimeReadTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:BatchGetItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_*",
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_*/index/*"
+      ]
+    },
+    {
+      "Sid": "FortscanRuntimeVerifyWrite",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_*_verified_sources",
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_*_contracts",
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_*_directory"
+      ]
+    },
+    {
+      "Sid": "FortscanRuntimeSingleUseTombstones",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:PutItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_4314_meta",
+        "arn:aws:dynamodb:eu-west-1:<ACCOUNT_ID>:table/fortscan_4134_meta"
+      ],
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "USED_CH#*",
+            "USED_STEPUP#*",
+            "USED_CODE#*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "FortscanRuntimeSourcesS3",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-eu-west-1",
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-eu-west-1/sources/*"
+      ]
+    }
+  ]
+}
