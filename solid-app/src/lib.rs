@@ -220,7 +220,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "0.8.10",
+                    "version": "0.8.11",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,

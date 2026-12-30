@@ -32,7 +32,286 @@ import {
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { sha3_256 } from "@noble/hashes/sha3";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
+import { bech32m } from "@scure/base";
 import WebSocket from "ws";
+
+export const MARANAIA_TRUSTED_VALIDATORS: readonly string[] = [
+  "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+  "fort12h3t87w2c8rp8e65rcfjdp7c4r422d684wulc9d7ss6r4lwlhy2s7slhwa",
+  "fort1h3wsw3jddwd2wu9n8mld4ynr4em46nuux5cj7avarxz3l0tgy7tqx4amkk",
+  "fort13s4qh7843n59ajpxtl86uujcplmw7u2qzfrky7rtqr6dmf7fvzws06kmzd",
+];
+
+const CKPT_DOMAIN = new TextEncoder().encode("fort:ckpt:v2:");
+const FORT_SIG_CONTEXT = new TextEncoder().encode("fort:sig:v1");
+const MAX_FINALITY_ATTESTATIONS = 256;
+
+const mlDsa65PublicVerify = ml_dsa65.verify as unknown as (
+  publicKey: Uint8Array,
+  msg: Uint8Array,
+  sig: Uint8Array,
+  ctx?: Uint8Array
+) => boolean;
+
+function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+function u32le(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, true);
+  return b;
+}
+
+function u64le(n: bigint | number): Uint8Array {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+  return b;
+}
+
+function eqBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function toCheckedBytes(input: unknown, expectedLen?: number, label = "bytes"): Uint8Array {
+  if (input instanceof Uint8Array) {
+    if (expectedLen !== undefined && input.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${input.length}`);
+    }
+    return input;
+  }
+  if (typeof input === "string") {
+    const clean = input.trim().replace(/^0x/i, "");
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+      throw new Error(`${label} is not valid hex`);
+    }
+    const bytes = Uint8Array.from(Buffer.from(clean, "hex"));
+    if (expectedLen !== undefined && bytes.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${bytes.length}`);
+    }
+    return bytes;
+  }
+  if (Array.isArray(input)) {
+    if (expectedLen !== undefined && input.length !== expectedLen) {
+      throw new Error(`${label} must be ${expectedLen} bytes, got ${input.length}`);
+    }
+    const out = new Uint8Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const v = input[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) {
+        throw new Error(`${label}[${i}] is not a valid byte`);
+      }
+      out[i] = v;
+    }
+    return out;
+  }
+  throw new Error(`${label} must be hex string or byte array`);
+}
+
+function decodeFortAddress(addr: string): Uint8Array {
+  const decoded = bech32m.decode(addr.trim().toLowerCase() as `${string}1${string}`, 128);
+  if (decoded.prefix !== "fort") {
+    throw new Error(`Invalid Fortitude address prefix: ${decoded.prefix}`);
+  }
+  const bytes = Uint8Array.from(bech32m.fromWords(decoded.words));
+  if (bytes.length !== 32) {
+    throw new Error(`Fortitude address must decode to 32 bytes, got ${bytes.length}`);
+  }
+  return bytes;
+}
+
+export function deriveFortAddressFromPubkey(pubkey: Uint8Array): string {
+  const digest = sha3_256(concatBytes(new TextEncoder().encode("fort:addr:v1:"), pubkey));
+  return bech32m.encode("fort", bech32m.toWords(digest), 128);
+}
+
+/**
+ * Cryptographically verifies a consensus `FinalityCertificate` (`fort:ckpt:v2:` + FIPS 204
+ * ML-DSA-65 `fort:sig:v1`) against a pinned validator roster (`EXPLORER-010`).
+ * Fails closed on empty roster, malformed roots, mismatched genesis/chain_id, unknown signer,
+ * pubkey derivation mismatch, invalid ML-DSA-65 signature, or sub-quorum signers.
+ */
+export function verifyFinalityCertificateQuorum(
+  rawCert: any,
+  expectedChainId: number,
+  expectedGenesisHex: string,
+  trustedValidators: readonly string[]
+): { verifiedSigners: string[]; quorumRequired: number; height: number } {
+  const roster = new Set(
+    trustedValidators.map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0)
+  );
+  if (roster.size === 0) {
+    throw new Error(
+      `EXPLORER-010: no pinned trusted validator roster configured for chain ${expectedChainId}; refusing destructive purge`
+    );
+  }
+  const quorumRequired = Math.floor((roster.size * 2) / 3) + 1;
+
+  const cert = rawCert?.certificate ?? rawCert;
+  if (
+    !cert ||
+    typeof cert !== "object" ||
+    !cert.roots ||
+    typeof cert.roots !== "object" ||
+    !Array.isArray(cert.attestations)
+  ) {
+    throw new Error(
+      "EXPLORER-010: /finality/latest malformed (missing nested roots or attestations); refusing destructive purge"
+    );
+  }
+  const certHeight = Number(cert.height);
+  if (!Number.isSafeInteger(certHeight) || certHeight < 1) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest returned invalid height (${cert.height}); refusing destructive purge`
+    );
+  }
+  if (Number(cert.chain_id) !== expectedChainId) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest chain_id (${cert.chain_id}) != expected (${expectedChainId}); refusing destructive purge`
+    );
+  }
+  if (cert.attestations.length === 0 || cert.attestations.length > MAX_FINALITY_ATTESTATIONS) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest invalid attestation count (${cert.attestations.length}); refusing destructive purge`
+    );
+  }
+
+  let expectedGenesis: Uint8Array;
+  let certGenesis: Uint8Array;
+  let certBlockHash: Uint8Array;
+  let certManifestHash: Uint8Array;
+  let certStateRoot: Uint8Array;
+  let certAccountsRoot: Uint8Array;
+  let certNoteRoot: Uint8Array;
+  let certNullifierRoot: Uint8Array;
+  try {
+    expectedGenesis = toCheckedBytes(expectedGenesisHex, 32, "expectedGenesis");
+    certGenesis = toCheckedBytes(cert.genesis_hash, 32, "cert.genesis_hash");
+    certBlockHash = toCheckedBytes(cert.block_hash, 32, "cert.block_hash");
+    certManifestHash = toCheckedBytes(cert.manifest_hash, 32, "cert.manifest_hash");
+    certStateRoot = toCheckedBytes(cert.roots.state_root, 32, "cert.roots.state_root");
+    certAccountsRoot = toCheckedBytes(cert.roots.accounts_root, 32, "cert.roots.accounts_root");
+    certNoteRoot = toCheckedBytes(cert.roots.note_root, 32, "cert.roots.note_root");
+    certNullifierRoot = toCheckedBytes(cert.roots.nullifier_root, 32, "cert.roots.nullifier_root");
+  } catch (err: any) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest invalid field encoding (${err?.message || err}); refusing destructive purge`
+    );
+  }
+
+  if (!eqBytes(certGenesis, expectedGenesis)) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest genesis_hash != /status genesis_hash (${expectedGenesisHex}); refusing destructive purge`
+    );
+  }
+
+  const seen = new Set<string>();
+  const verifiedSigners: string[] = [];
+
+  for (const att of cert.attestations) {
+    if (!att || typeof att !== "object" || !att.roots || typeof att.roots !== "object") {
+      continue;
+    }
+    const valRaw = typeof att.validator === "string" ? att.validator.trim() : "";
+    const valNorm = valRaw.toLowerCase();
+    if (!valNorm || seen.has(valNorm) || !roster.has(valNorm)) {
+      continue;
+    }
+    if (att.sig_alg !== "MlDsa65") {
+      continue;
+    }
+    if (
+      !Number.isSafeInteger(att.timestamp_ms) ||
+      att.timestamp_ms < 0 ||
+      !Number.isInteger(att.protocol_version) ||
+      att.protocol_version <= 0 ||
+      att.protocol_version > 0xffffffff
+    ) {
+      continue;
+    }
+    if ((expectedChainId === 4314 || expectedChainId === 4134) && att.protocol_version < 10) {
+      continue;
+    }
+
+    try {
+      const attGenesis = toCheckedBytes(att.genesis_hash, 32, "att.genesis_hash");
+      const attBlock = toCheckedBytes(att.block_hash, 32, "att.block_hash");
+      const attManifest = toCheckedBytes(att.manifest_hash, 32, "att.manifest_hash");
+      const attState = toCheckedBytes(att.roots.state_root, 32, "att.roots.state_root");
+      const attAccounts = toCheckedBytes(att.roots.accounts_root, 32, "att.roots.accounts_root");
+      const attNote = toCheckedBytes(att.roots.note_root, 32, "att.roots.note_root");
+      const attNullifier = toCheckedBytes(att.roots.nullifier_root, 32, "att.roots.nullifier_root");
+      const pk = toCheckedBytes(att.pubkey, undefined, "att.pubkey");
+      const sig = toCheckedBytes(att.signature, undefined, "att.signature");
+      const validatorBytes = decodeFortAddress(valRaw);
+
+      if (
+        Number(att.chain_id) !== expectedChainId ||
+        Number(att.height) !== certHeight ||
+        !eqBytes(attGenesis, expectedGenesis) ||
+        !eqBytes(attBlock, certBlockHash) ||
+        !eqBytes(attManifest, certManifestHash) ||
+        !eqBytes(attState, certStateRoot) ||
+        !eqBytes(attAccounts, certAccountsRoot) ||
+        !eqBytes(attNote, certNoteRoot) ||
+        !eqBytes(attNullifier, certNullifierRoot)
+      ) {
+        continue;
+      }
+
+      const derived = deriveFortAddressFromPubkey(pk).toLowerCase();
+      if (derived !== valNorm) {
+        continue;
+      }
+
+      const ckptDigest = sha3_256(
+        concatBytes(
+          CKPT_DOMAIN,
+          u64le(expectedChainId),
+          attGenesis,
+          u32le(att.protocol_version),
+          u64le(certHeight),
+          u64le(att.timestamp_ms),
+          attBlock,
+          attState,
+          attAccounts,
+          attNote,
+          attNullifier,
+          attManifest,
+          validatorBytes
+        )
+      );
+
+      if (mlDsa65PublicVerify(pk, ckptDigest, sig, FORT_SIG_CONTEXT)) {
+        seen.add(valNorm);
+        verifiedSigners.push(valRaw);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (verifiedSigners.length < quorumRequired) {
+    throw new Error(
+      `EXPLORER-010: /finality/latest failed ML-DSA-65 quorum verification (${verifiedSigners.length}/${quorumRequired} verified pinned signers); refusing destructive purge`
+    );
+  }
+
+  return { verifiedSigners, quorumRequired, height: certHeight };
+}
 
 const CHAIN_ID = Number(process.env.FORT_CHAIN_ID || "4314");
 const RPC_HTTP = (
@@ -138,6 +417,8 @@ export interface IndexerConfig {
   allowChainResetPurge?: boolean;
   /** Consecutive poll confirmations required before executing a testnet reset purge (`EXPLORER-008`, default 3). */
   resetConfirmPolls?: number;
+  /** Pinned trusted validator `fort1...` roster for cryptographic ML-DSA-65 finality verification (`EXPLORER-010`). */
+  trustedValidators?: readonly string[];
 }
 
 export function dedupeByKeys(
@@ -515,6 +796,8 @@ export function createIndexer(cfg: IndexerConfig) {
 
   const allowResetPurge = cfg.allowChainResetPurge === true;
   const requiredResetPolls = Math.max(1, Math.floor(cfg.resetConfirmPolls ?? 3));
+  const trustedValidators: readonly string[] =
+    cfg.trustedValidators ?? (cfg.chainId === 4314 ? MARANAIA_TRUSTED_VALIDATORS : []);
   let pendingResetFingerprint: string | null = null;
   let pendingResetCount = 0;
 
@@ -527,41 +810,7 @@ export function createIndexer(cfg: IndexerConfig) {
         `EXPLORER-008: /finality/latest unavailable while confirming chain reset (${err?.message || err}); refusing destructive purge`
       );
     }
-    const cert = rawCert?.certificate ?? rawCert;
-    const certHeight = Number(cert?.height ?? cert?.checkpoint?.height ?? 0);
-    const certGenesis = normHex(cert?.genesis_hash ?? cert?.checkpoint?.genesis_hash ?? "");
-    const certBlockHash = normHex(cert?.block_hash ?? cert?.checkpoint?.block_hash ?? "");
-    const attestations = Array.isArray(cert?.attestations)
-      ? cert.attestations
-      : Array.isArray(cert?.signatures)
-        ? cert.signatures
-        : [];
-
-    if (!Number.isSafeInteger(certHeight) || certHeight < 1) {
-      throw new Error(
-        `EXPLORER-008: /finality/latest returned invalid height (${cert?.height}); refusing destructive purge`
-      );
-    }
-    if (!/^[0-9a-f]{64}$/.test(certGenesis) || certGenesis !== expectedGenesis) {
-      throw new Error(
-        `EXPLORER-008: /finality/latest genesis_hash (${certGenesis || "missing"}) != /status genesis_hash (${expectedGenesis}); refusing destructive purge`
-      );
-    }
-    if (!/^[0-9a-f]{64}$/.test(certBlockHash)) {
-      throw new Error(
-        `EXPLORER-008: /finality/latest missing valid block_hash; refusing destructive purge`
-      );
-    }
-    if (cert?.chain_id !== undefined && Number(cert.chain_id) !== cfg.chainId) {
-      throw new Error(
-        `EXPLORER-008: /finality/latest chain_id (${cert.chain_id}) != expected (${cfg.chainId}); refusing destructive purge`
-      );
-    }
-    if (attestations.length === 0) {
-      throw new Error(
-        `EXPLORER-008: /finality/latest has zero validator attestations; refusing destructive purge`
-      );
-    }
+    verifyFinalityCertificateQuorum(rawCert, cfg.chainId, expectedGenesis, trustedValidators);
   }
 
   /**
@@ -1054,6 +1303,12 @@ async function defaultRpcFetch<T>(rpcPath: string, init?: RequestInit): Promise<
   return (await res.json()) as T;
 }
 
+const CONFIGURED_TRUSTED_VALIDATORS = process.env.FORTSCAN_TRUSTED_VALIDATORS
+  ? process.env.FORTSCAN_TRUSTED_VALIDATORS.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : undefined;
+
 const defaultIndexer = createIndexer({
   chainId: CHAIN_ID,
   tablePrefix: TABLE_PREFIX,
@@ -1061,6 +1316,7 @@ const defaultIndexer = createIndexer({
   rpcFetch: defaultRpcFetch,
   allowChainResetPurge: process.env.ALLOW_CHAIN_RESET_PURGE === "1",
   resetConfirmPolls: Math.max(1, Number(process.env.FORTSCAN_RESET_CONFIRM_POLLS || "3")),
+  trustedValidators: CONFIGURED_TRUSTED_VALIDATORS,
 });
 
 export const indexBlock = defaultIndexer.indexBlock;

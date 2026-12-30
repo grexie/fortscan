@@ -302,16 +302,17 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
   });
 
   it("maps each forc version strictly to its own distinct binary without aliasing and fails closed on binary mismatch (EXPLORER-001, R5-2)", async () => {
-    expect(DEFAULT_FORC_VERSION).toBe("v0.8.10");
+    expect(DEFAULT_FORC_VERSION).toBe("v0.8.11");
 
-    // Default config maps ONLY the default version (v0.8.10) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8/v0.8.9!
+    // Default config maps ONLY the default version (v0.8.11) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8/v0.8.9/v0.8.10!
     const defaultMap = parseForcBinMap({});
-    expect(defaultMap).toEqual({ "v0.8.10": "forc" });
+    expect(defaultMap).toEqual({ "v0.8.11": "forc" });
     expect(defaultMap["v0.8.3"]).toBeUndefined();
     expect(defaultMap["v0.8.4"]).toBeUndefined();
     expect(defaultMap["v0.8.7"]).toBeUndefined();
     expect(defaultMap["v0.8.8"]).toBeUndefined();
     expect(defaultMap["v0.8.9"]).toBeUndefined();
+    expect(defaultMap["v0.8.10"]).toBeUndefined();
 
     // Explicit per-version env vars add distinct binaries cleanly
     const multiMap = parseForcBinMap({
@@ -346,7 +347,7 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(parseForcVersionOutput("forc 0.8.8")).toBe("v0.8.8");
     expect(parseForcVersionOutput("forc v0.8.9 (abcdef12 2026-12-30)")).toBe("v0.8.9");
     expect(parseForcVersionOutput("forc 0.8.9-rc.1")).toBe("v0.8.9-rc.1");
-    expect(parseForcVersionOutput("")).toBe("v0.8.10");
+    expect(parseForcVersionOutput("")).toBe("v0.8.11");
 
     const expectedHash = computeConsensusCodeHash(FAKE_WASM);
     const deps: VerifierDeps = {

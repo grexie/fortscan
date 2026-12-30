@@ -1,6 +1,6 @@
 FROM node:22-bookworm-slim
 
-ARG FORC_VERSION=v0.8.10
+ARG FORC_VERSION=v0.8.11
 ARG FORC_BINARY_URL=""
 ARG FORC_BINARY_SHA256=""
 
@@ -13,6 +13,8 @@ ARG FORC_V0_8_9_BINARY_URL=""
 ARG FORC_V0_8_9_BINARY_SHA256=""
 ARG FORC_V0_8_10_BINARY_URL=""
 ARG FORC_V0_8_10_BINARY_SHA256=""
+ARG FORC_V0_8_11_BINARY_URL=""
+ARG FORC_V0_8_11_BINARY_SHA256=""
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends bubblewrap ca-certificates curl tar && \
@@ -55,11 +57,12 @@ RUN set -eu; \
     install_forc "v0.8.8" "$FORC_V0_8_8_BINARY_URL" "$FORC_V0_8_8_BINARY_SHA256" "0"; \
     install_forc "v0.8.9" "$FORC_V0_8_9_BINARY_URL" "$FORC_V0_8_9_BINARY_SHA256" "0"; \
     install_forc "v0.8.10" "$FORC_V0_8_10_BINARY_URL" "$FORC_V0_8_10_BINARY_SHA256" "0"; \
+    install_forc "v0.8.11" "$FORC_V0_8_11_BINARY_URL" "$FORC_V0_8_11_BINARY_SHA256" "0"; \
     FORC_VERSION="$FORC_VERSION" node -e ' \
       const fs = require("node:fs"); \
       const primary = process.env.FORC_VERSION; \
       const map = { [primary]: `/usr/local/bin/forc-${primary}` }; \
-      for (const ver of ["v0.8.7", "v0.8.8", "v0.8.9", "v0.8.10"]) { \
+      for (const ver of ["v0.8.7", "v0.8.8", "v0.8.9", "v0.8.10", "v0.8.11"]) { \
         const p = `/usr/local/bin/forc-${ver}`; \
         if (ver !== primary && fs.existsSync(p)) map[ver] = p; \
       } \

@@ -1,12 +1,125 @@
 import { BatchWriteCommand, GetCommand, PutCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { sha3_256 } from "@noble/hashes/sha3";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
+import { bech32m } from "@scure/base";
 import { describe, expect, it } from "vitest";
 import {
   batchPutWithClient,
   createIndexer,
   dedupeByKeys,
+  deriveFortAddressFromPubkey,
   sanitizeMetadataString,
+  verifyFinalityCertificateQuorum,
   type DdbLike,
 } from "./index.js";
+
+const te = new TextEncoder();
+const FORT_SIG_CONTEXT = te.encode("fort:sig:v1");
+const mlDsa65PublicSign = ml_dsa65.sign as unknown as (
+  secretKey: Uint8Array,
+  msg: Uint8Array,
+  ctx?: Uint8Array,
+  random?: Uint8Array
+) => Uint8Array;
+
+const TEST_VALIDATORS = [1, 2, 3, 4].map((i) => {
+  const seed = new Uint8Array(32).fill(i * 29);
+  const kp = ml_dsa65.keygen(seed);
+  return {
+    validator: deriveFortAddressFromPubkey(kp.publicKey),
+    publicKey: kp.publicKey,
+    secretKey: kp.secretKey,
+  };
+});
+const TEST_ROSTER = TEST_VALIDATORS.map((v) => v.validator);
+
+function makeSignedFinalityCert(opts: {
+  chainId?: number;
+  height: number;
+  genesisHashHex: string;
+  blockHashHex?: string;
+  signerCount?: number;
+  tamperSig?: boolean;
+}) {
+  const chainId = opts.chainId ?? 4314;
+  const genesis = Uint8Array.from(Buffer.from(opts.genesisHashHex, "hex"));
+  const blockHashHex = opts.blockHashHex ?? opts.height.toString(16).padStart(64, "0");
+  const blockHash = Uint8Array.from(Buffer.from(blockHashHex, "hex"));
+  const manifestHash = new Uint8Array(32).fill(0x55);
+  const stateRoot = new Uint8Array(32).fill(0x11);
+  const accountsRoot = new Uint8Array(32).fill(0x22);
+  const noteRoot = new Uint8Array(32).fill(0x33);
+  const nullifierRoot = new Uint8Array(32).fill(0x44);
+  const protocolVersion = 16;
+  const baseTs = 1798620000000;
+  const u32 = (n: number) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, n >>> 0, true);
+    return b;
+  };
+  const u64 = (n: number | bigint) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+    return b;
+  };
+  const roots = {
+    state_root: `0x${Buffer.from(stateRoot).toString("hex")}`,
+    accounts_root: `0x${Buffer.from(accountsRoot).toString("hex")}`,
+    note_root: `0x${Buffer.from(noteRoot).toString("hex")}`,
+    nullifier_root: `0x${Buffer.from(nullifierRoot).toString("hex")}`,
+  };
+  const count = opts.signerCount ?? 3;
+  const attestations = TEST_VALIDATORS.slice(0, count).map((v, idx) => {
+    const ts = baseTs + idx * 10;
+    const dec = bech32m.decode(v.validator as `${string}1${string}`, 128);
+    const valBytes = Uint8Array.from(bech32m.fromWords(dec.words));
+    const preimage = Buffer.concat([
+      Buffer.from("fort:ckpt:v2:", "utf8"),
+      Buffer.from(u64(chainId)),
+      Buffer.from(genesis),
+      Buffer.from(u32(protocolVersion)),
+      Buffer.from(u64(opts.height)),
+      Buffer.from(u64(ts)),
+      Buffer.from(blockHash),
+      Buffer.from(stateRoot),
+      Buffer.from(accountsRoot),
+      Buffer.from(noteRoot),
+      Buffer.from(nullifierRoot),
+      Buffer.from(manifestHash),
+      Buffer.from(valBytes),
+    ]);
+    const digest = sha3_256(preimage);
+    const sig = new Uint8Array(
+      mlDsa65PublicSign(v.secretKey, digest, FORT_SIG_CONTEXT, new Uint8Array(32))
+    );
+    if (opts.tamperSig && idx === 0) {
+      sig[0] ^= 0xff;
+    }
+    return {
+      chain_id: chainId,
+      genesis_hash: `0x${opts.genesisHashHex}`,
+      protocol_version: protocolVersion,
+      height: opts.height,
+      timestamp_ms: ts,
+      block_hash: `0x${blockHashHex}`,
+      roots,
+      manifest_hash: `0x${Buffer.from(manifestHash).toString("hex")}`,
+      validator: v.validator,
+      sig_alg: "MlDsa65",
+      pubkey: Buffer.from(v.publicKey).toString("hex"),
+      signature: Buffer.from(sig).toString("hex"),
+    };
+  });
+  return {
+    chain_id: chainId,
+    genesis_hash: `0x${opts.genesisHashHex}`,
+    height: opts.height,
+    block_hash: `0x${blockHashHex}`,
+    roots,
+    manifest_hash: `0x${Buffer.from(manifestHash).toString("hex")}`,
+    attestations,
+  };
+}
 
 class MockDdb implements DdbLike {
   tables = new Map<string, Map<string, Record<string, unknown>>>();
@@ -283,16 +396,11 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       retryBaseDelayMs: 0,
       allowChainResetPurge: true,
       resetConfirmPolls: 1,
+      trustedValidators: TEST_ROSTER,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 2, genesis_hash: newGenesis } as T;
         if (p === "/finality/latest") {
-          return {
-            chain_id: 4314,
-            height: 2,
-            genesis_hash: newGenesis,
-            block_hash: "02".padStart(64, "0"),
-            attestations: [{ validator: "fort1v1" }],
-          } as T;
+          return makeSignedFinalityCert({ height: 2, genesisHashHex: newGenesis }) as T;
         }
         if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
         if (p.startsWith("/blocks?")) {
@@ -358,16 +466,11 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       retryBaseDelayMs: 0,
       allowChainResetPurge: true,
       resetConfirmPolls: 1,
+      trustedValidators: TEST_ROSTER,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
         if (p === "/finality/latest") {
-          return {
-            chain_id: 4314,
-            height: 3,
-            genesis_hash: reusedGenesis,
-            block_hash: "03".padStart(64, "0"),
-            attestations: [{ validator: "fort1v1" }],
-          } as T;
+          return makeSignedFinalityCert({ height: 3, genesisHashHex: reusedGenesis }) as T;
         }
         if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
         if (p.startsWith("/blocks?from=1&to=3")) {
@@ -426,16 +529,11 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       enableTagActivityIndex: true,
       allowChainResetPurge: true,
       resetConfirmPolls: 1,
+      trustedValidators: TEST_ROSTER,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
         if (p === "/finality/latest") {
-          return {
-            chain_id: 4314,
-            height: 3,
-            genesis_hash: reusedGenesis,
-            block_hash: "03".padStart(64, "0"),
-            attestations: [{ validator: "fort1v1" }],
-          } as T;
+          return makeSignedFinalityCert({ height: 3, genesisHashHex: reusedGenesis }) as T;
         }
         if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
         if (p.startsWith("/blocks?from=1&to=3")) {
@@ -540,6 +638,7 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       retryBaseDelayMs: 0,
       allowChainResetPurge: true,
       resetConfirmPolls: 3,
+      trustedValidators: TEST_ROSTER,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") {
           if (mode === "tip0") return { finalized_height: 0, genesis_hash: newGenesis } as T;
@@ -547,13 +646,7 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
         }
         if (p === "/finality/latest") {
           if (mode === "badCert") return { height: 2, genesis_hash: oldGenesis, attestations: [] } as T;
-          return {
-            chain_id: 4314,
-            height: 2,
-            genesis_hash: newGenesis,
-            block_hash: "02".padStart(64, "0"),
-            attestations: [{ validator: "fort1v1" }],
-          } as T;
+          return makeSignedFinalityCert({ height: 2, genesisHashHex: newGenesis }) as T;
         }
         if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
         if (p.startsWith("/blocks?")) {
@@ -581,5 +674,62 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     expect(await guardedIndexer.catchUp()).toBe(2);
     expect(ddb.tables.get("fortscan_4314_commitments")?.size ?? 0).toBe(0);
     expect((await guardedIndexer.loadCursor()).genesis_hash).toBe(newGenesis);
+  });
+
+  it("EXPLORER-010: cryptographically rejects spoofed, unsigned, sub-quorum, tampered, or unpinned /finality/latest certs before purge", () => {
+    const genesis = "aa".repeat(32);
+
+    // Valid 3/4 ML-DSA-65 quorum passes
+    const validCert = makeSignedFinalityCert({ height: 10, genesisHashHex: genesis, signerCount: 3 });
+    const ok = verifyFinalityCertificateQuorum(validCert, 4314, genesis, TEST_ROSTER);
+    expect(ok.verifiedSigners).toHaveLength(3);
+    expect(ok.quorumRequired).toBe(3);
+
+    // Structurally valid but unsigned stub (old EXPLORER-008 bypass vector) MUST fail closed
+    expect(() =>
+      verifyFinalityCertificateQuorum(
+        {
+          chain_id: 4314,
+          height: 10,
+          genesis_hash: genesis,
+          block_hash: "0a".padStart(64, "0"),
+          roots: validCert.roots,
+          manifest_hash: validCert.manifest_hash,
+          attestations: [{ validator: TEST_ROSTER[0] }],
+        },
+        4314,
+        genesis,
+        TEST_ROSTER
+      )
+    ).toThrow(/EXPLORER-010.*0\/3/);
+
+    // Sub-quorum (2/4 valid ML-DSA-65 signers) MUST fail closed
+    const subQuorumCert = makeSignedFinalityCert({ height: 10, genesisHashHex: genesis, signerCount: 2 });
+    expect(() =>
+      verifyFinalityCertificateQuorum(subQuorumCert, 4314, genesis, TEST_ROSTER)
+    ).toThrow(/EXPLORER-010.*2\/3/);
+
+    // 1 tampered signature drops 3/4 -> 2/4 and MUST fail closed
+    const tamperedCert = makeSignedFinalityCert({
+      height: 10,
+      genesisHashHex: genesis,
+      signerCount: 3,
+      tamperSig: true,
+    });
+    expect(() =>
+      verifyFinalityCertificateQuorum(tamperedCert, 4314, genesis, TEST_ROSTER)
+    ).toThrow(/EXPLORER-010.*2\/3/);
+
+    // Empty validator roster MUST fail closed
+    expect(() => verifyFinalityCertificateQuorum(validCert, 4314, genesis, [])).toThrow(
+      /EXPLORER-010.*no pinned trusted validator roster/
+    );
+
+    // Different pinned roster MUST reject valid signatures from untrusted validators
+    expect(() =>
+      verifyFinalityCertificateQuorum(validCert, 4314, genesis, [
+        "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
+      ])
+    ).toThrow(/EXPLORER-010.*0\/1/);
   });
 });

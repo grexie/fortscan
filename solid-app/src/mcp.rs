@@ -39,7 +39,7 @@ fn format_iso_utc(secs: u64) -> String {
 pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
     json!({
         "name": "fortscan",
-        "version": "0.8.10",
+        "version": "0.8.11",
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": format!("{origin}/mcp"),
@@ -213,7 +213,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.8.10" },
+                    "forc_version": { "type": "string", "default": "v0.8.11" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -1666,7 +1666,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     },
                     "serverInfo": {
                         "name": "fortscan",
-                        "version": "0.8.10"
+                        "version": "0.8.11"
                     },
                     "instructions": format!(
                         "Fortscan MCP Server for Fortitude (FORT). Read the bundled skill resource `{SKILL_RESOURCE_URI}` (also at {public_origin}/skill/SKILL.md) for `forc`/`fort` compilation, FIP/FRC standards, Honeypot contract-deploy deep links (`fortscan_create_deploy_intent` -> https://honeypot.grexie.com/deploy?intent=...), temporary CLI verification keys (`fortscan_create_temp_api_key`, max 2 active, <= 30m), and verification limits (5/min per account). After deploying or verifying any contract, ALWAYS give the user clickable links to {public_origin}/tx/<tx_hash> and {public_origin}/contract/<fort1_address>#code."
@@ -1979,7 +1979,7 @@ pub fn openapi_json() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "Fortscan API & MCP",
-            "version": "0.8.10",
+            "version": "0.8.11",
             "description": "Passkey-authenticated REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, Honeypot deploy deep links, temporary CLI verification keys, holders, and tag32 activity."
         },
         "servers": [{ "url": "https://fortscan.grexie.com" }],
