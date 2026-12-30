@@ -5,6 +5,19 @@
 
 export type ChainId = 4314 | 4134;
 
+export interface VestingPoolContractDef {
+  role: 0 | 1 | 2 | 3 | 4;
+  key:
+    | "grexie_treasury"
+    | "ecosystem_grants"
+    | "community_adoption"
+    | "security_research"
+    | "sponsored_transactions";
+  label: string;
+  horizonYears: 10 | 20;
+  address: string;
+}
+
 export interface NetworkDef {
   chainId: ChainId;
   name: string;
@@ -15,6 +28,9 @@ export interface NetworkDef {
   rpcUrl: string;
   wsUrl: string;
   genesisHash: string;
+  /** Canonical FIP-101/FIP-116 vesting schedule genesis timestamp (ms); loaded from Role 0 storage if omitted. */
+  vestingGenesisMs?: number;
+  vestingContracts: readonly VestingPoolContractDef[];
   protocolVersion: number;
   consensusMode: string;
   trustedValidators: readonly string[];
@@ -35,6 +51,44 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
     rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     wsUrl: "wss://rpc.testnet-maranaia.fortitude.grexie.com/ws",
     genesisHash: "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
+    vestingGenesisMs: 1_798_484_400_000,
+    vestingContracts: [
+      {
+        role: 0,
+        key: "grexie_treasury",
+        label: "Grexie Development Treasury",
+        horizonYears: 10,
+        address: "fort16hq2jdgx8yuxwe73ru0wsan0p3k2g6vfmv025rpp8cafdrpvddjqq2m5vx",
+      },
+      {
+        role: 1,
+        key: "ecosystem_grants",
+        label: "DAO Pool 1: Ecosystem Development",
+        horizonYears: 20,
+        address: "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
+      },
+      {
+        role: 2,
+        key: "community_adoption",
+        label: "DAO Pool 2: Community Adoption",
+        horizonYears: 20,
+        address: "fort1f6k6u80mzafr5fkpyvx4faav0vq6nvmhkuq93cygswhw4wg9wt5sm7l6cl",
+      },
+      {
+        role: 3,
+        key: "security_research",
+        label: "DAO Pool 3: Security & Research",
+        horizonYears: 20,
+        address: "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
+      },
+      {
+        role: 4,
+        key: "sponsored_transactions",
+        label: "DAO Pool 4: Sponsored Transactions",
+        horizonYears: 20,
+        address: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
+      },
+    ],
     protocolVersion: 16,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [
@@ -58,6 +112,43 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
     rpcUrl: "https://rpc.mainnet.fortitude.grexie.com",
     wsUrl: "wss://rpc.mainnet.fortitude.grexie.com/ws",
     genesisHash: "",
+    vestingContracts: [
+      {
+        role: 0,
+        key: "grexie_treasury",
+        label: "Grexie Development Treasury",
+        horizonYears: 10,
+        address: "fort1ws36qfsnf78605j2g70kwqxrsy7868j9tkzm094l449f8yacvfeszalr78",
+      },
+      {
+        role: 1,
+        key: "ecosystem_grants",
+        label: "DAO Pool 1: Ecosystem Development",
+        horizonYears: 20,
+        address: "fort137tlhw0lxxzszpd5m9ct4waxd5xg542k89h45elq2wjdtacdnfds2a7te6",
+      },
+      {
+        role: 2,
+        key: "community_adoption",
+        label: "DAO Pool 2: Community Adoption",
+        horizonYears: 20,
+        address: "fort1gtm5mafsy52xtyfvcny5rvp0k89xkcrcae6qdn79vksdvktgwy8q8gzusd",
+      },
+      {
+        role: 3,
+        key: "security_research",
+        label: "DAO Pool 3: Security & Research",
+        horizonYears: 20,
+        address: "fort1ld4qq80kaw3swpajwh3rm3evs0pgkqt4gpnaa62zep88sq6htalqtrqvtc",
+      },
+      {
+        role: 4,
+        key: "sponsored_transactions",
+        label: "DAO Pool 4: Sponsored Transactions",
+        horizonYears: 20,
+        address: "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
+      },
+    ],
     protocolVersion: 16,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [],
@@ -142,8 +233,8 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "FortitudeGrantsDAO",
     interfaces: ["FIP116", "FIP115"],
     deploy_height: 0,
-    code_hash: "34ece2e3e984b8a97c93d370451cfb3f8a3c310c0a46410f35349ae3816236d8",
-    code_size: 64907,
+    code_hash: "8c10769e32a51930e443cc0526b289a072450fdba99e3709cd58f8d792b2340c",
+    code_size: 65273,
     verified: false,
     description: "FIP-116 30M FORT 20-year Grants DAO treasury, reputation governance, and Pool 4 sponsorship registry.",
   },

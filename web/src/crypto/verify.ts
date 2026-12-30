@@ -503,54 +503,258 @@ export function verifySupplySnapshotClientSide(
   };
 }
 
-export interface VestedSupplyBreakdown {
-  treasuryVested: bigint;
-  validatorRewards: bigint;
-  totalBurns: bigint;
-  circulatingVested: bigint;
-  lockedUnvested: bigint;
+/** 10 nominal 365-day years in ms (Role 0 Grexie Development Treasury). */
+export const VESTING_TERM_10Y_MS = 315_360_000_000n;
+/** 20 nominal 365-day years in ms (Roles 1..=4 Fortitude Grants DAO pools). */
+export const VESTING_TERM_20Y_MS = 630_720_000_000n;
+
+export type VestingPoolKey =
+  | "grexie_treasury"
+  | "ecosystem_grants"
+  | "community_adoption"
+  | "security_research"
+  | "sponsored_transactions";
+
+export interface Fip101VestingPoolSpec {
+  role: 0 | 1 | 2 | 3 | 4;
+  key: VestingPoolKey;
+  label: string;
+  horizonYears: 10 | 20;
+  termMs: bigint;
+  cap: bigint;
+}
+
+export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
+  {
+    role: 0,
+    key: "grexie_treasury",
+    label: "Grexie Development Treasury",
+    horizonYears: 10,
+    termMs: VESTING_TERM_10Y_MS,
+    cap: 10_000_000n * FORT_BASE,
+  },
+  {
+    role: 1,
+    key: "ecosystem_grants",
+    label: "DAO Pool 1: Ecosystem Development",
+    horizonYears: 20,
+    termMs: VESTING_TERM_20Y_MS,
+    cap: 15_000_000n * FORT_BASE,
+  },
+  {
+    role: 2,
+    key: "community_adoption",
+    label: "DAO Pool 2: Community Adoption",
+    horizonYears: 20,
+    termMs: VESTING_TERM_20Y_MS,
+    cap: 6_000_000n * FORT_BASE,
+  },
+  {
+    role: 3,
+    key: "security_research",
+    label: "DAO Pool 3: Security & Research",
+    horizonYears: 20,
+    termMs: VESTING_TERM_20Y_MS,
+    cap: 7_000_000n * FORT_BASE,
+  },
+  {
+    role: 4,
+    key: "sponsored_transactions",
+    label: "DAO Pool 4: Sponsored Transactions",
+    horizonYears: 20,
+    termMs: VESTING_TERM_20Y_MS,
+    cap: 2_000_000n * FORT_BASE,
+  },
+];
+
+/** Storage key `"fip101:v1:config"` hex-encoded for Role 0 vesting contract lookup. */
+export const FIP101_CONFIG_STORAGE_KEY_HEX = "6669703130313a76313a636f6e666967";
+
+/**
+ * Parses `genesis_ms` (u64 little-endian at bytes `[1..9]`) from on-chain Role 0
+ * `fip101:v1:config` storage (`role: u8 || genesis_ms: u64_le || ...`).
+ */
+export function parseFip101ConfigGenesisMs(valueHex: string | null | undefined): number | null {
+  if (!valueHex) return null;
+  const clean = valueHex.trim().replace(/^0x/i, "");
+  if (clean.length < 18 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  let ms = 0n;
+  for (let i = 0; i < 8; i++) {
+    const byteHex = clean.slice(2 + i * 2, 4 + i * 2);
+    ms |= BigInt(parseInt(byteHex, 16)) << BigInt(i * 8);
+  }
+  const num = Number(ms);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
 /**
- * Separates actually vested & circulating supply from time-locked unvested
- * genesis vesting principal (`genesis_initial_minted` = 40M prefunded schedule).
+ * Exact integer FIP-101 / FIP-116 cumulative vested entitlement matching
+ * `crates/fort-state/src/vesting.rs::vested` bit-for-bit:
+ *   10% initial tranche at genesis + 90% linear over `termMs` (clamped at `termMs`).
+ */
+export function computeFip101PoolVestedAt(
+  cap: bigint,
+  genesisMs: number | bigint,
+  blockTimestampMs: number | bigint,
+  termMs: bigint
+): bigint {
+  const g = BigInt(Math.trunc(Number(genesisMs)));
+  const t = BigInt(Math.trunc(Number(blockTimestampMs)));
+  if (t < g || termMs <= 0n) return 0n;
+  const elapsedRaw = t - g;
+  const elapsed = elapsedRaw > termMs ? termMs : elapsedRaw;
+  const initial = cap / 10n;
+  return initial + ((cap - initial) * elapsed) / termMs;
+}
+
+export interface VestingPoolBreakdown {
+  role: 0 | 1 | 2 | 3 | 4;
+  key: VestingPoolKey;
+  label: string;
+  horizonYears: 10 | 20;
+  cap: bigint;
+  /** Already claimed / released on-chain (reflected in `SupplySnapshot.*_emitted`). */
+  claimed: bigint;
+  /** Total vested (no longer time-locked) at the reference block timestamp (`max(claimed, scheduled)`). */
+  vested: bigint;
+  /** Unlocked & claimable at any time, still sitting inside the vesting contract (`vested - claimed`). */
+  unclaimedVested: bigint;
+  /** Strictly time-locked unvested principal (`cap - vested`). */
+  lockedUnvested: bigint;
+}
+
+export interface VestedSupplyScheduleOpts {
+  vestingGenesisMs?: number | null;
+  blockTimestampMs?: number | null;
+}
+
+export interface VestedSupplyBreakdown {
+  /** Sum of claimed/released genesis vesting across all 5 pools (`*_emitted`). */
+  treasuryClaimed: bigint;
+  /** Sum of already-vested, unlocked, claimable-now genesis vesting still sitting in the 5 contracts. */
+  treasuryUnclaimedVested: bigint;
+  /** Total vested (not time-locked) genesis allocation (`treasuryClaimed + treasuryUnclaimedVested`). */
+  treasuryVested: bigint;
+  validatorRewards: bigint;
+  totalBurns: bigint;
+  /** On-chain claimed/emitted supply net of burns (`treasuryClaimed + validatorRewards - totalBurns`). */
+  claimedCirculating: bigint;
+  /** Total vested circulating supply net of burns (`treasuryVested + validatorRewards - totalBurns`). */
+  circulatingVested: bigint;
+  /** Strictly time-locked unvested genesis principal (`scheduleCap - treasuryVested`). */
+  lockedUnvested: bigint;
+  /** Whether the consensus vesting schedule at `(vestingGenesisMs, blockTimestampMs)` was applied. */
+  scheduleApplied: boolean;
+  /** Per-pool breakdown across all 5 FIP-101 / FIP-116 immutable vesting contracts. */
+  pools: VestingPoolBreakdown[];
+}
+
+/**
+ * Separates total vested circulating supply (both already claimed on-chain AND already unlocked
+ * / no longer time-locked in the 5 immutable FIP-101/FIP-116 vesting contracts) from strictly
+ * time-locked unvested genesis principal.
  */
 export function computeVestedSupplyBreakdown(
-  snap?: SupplySnapshotJson | null
+  snap?: SupplySnapshotJson | null,
+  scheduleOpts?: VestedSupplyScheduleOpts
 ): VestedSupplyBreakdown {
+  const emptyPools: VestingPoolBreakdown[] = FIP101_VESTING_POOLS.map((p) => ({
+    role: p.role,
+    key: p.key,
+    label: p.label,
+    horizonYears: p.horizonYears,
+    cap: p.cap,
+    claimed: 0n,
+    vested: 0n,
+    unclaimedVested: 0n,
+    lockedUnvested: p.cap,
+  }));
   if (!snap) {
     return {
+      treasuryClaimed: 0n,
+      treasuryUnclaimedVested: 0n,
       treasuryVested: 0n,
       validatorRewards: 0n,
       totalBurns: 0n,
+      claimedCirculating: 0n,
       circulatingVested: 0n,
       lockedUnvested: 0n,
+      scheduleApplied: false,
+      pools: emptyPools,
     };
   }
+
+  const claimedByPool: Record<VestingPoolKey, bigint> = {
+    grexie_treasury: BigInt(snap.grexie_treasury_emitted || "0"),
+    ecosystem_grants: BigInt(snap.ecosystem_grants_emitted || "0"),
+    community_adoption: BigInt(snap.community_adoption_emitted || "0"),
+    security_research: BigInt(snap.security_research_emitted || "0"),
+    sponsored_transactions: BigInt(snap.sponsored_transactions_emitted || "0"),
+  };
+
+  const genesisMs = scheduleOpts?.vestingGenesisMs;
+  const blockMs = scheduleOpts?.blockTimestampMs;
+  const hasSchedule =
+    typeof genesisMs === "number" &&
+    Number.isFinite(genesisMs) &&
+    genesisMs > 0 &&
+    typeof blockMs === "number" &&
+    Number.isFinite(blockMs) &&
+    blockMs > 0;
+
+  let treasuryClaimed = 0n;
+  let treasuryVested = 0n;
+  const pools: VestingPoolBreakdown[] = FIP101_VESTING_POOLS.map((p) => {
+    const claimed = claimedByPool[p.key];
+    const scheduled = hasSchedule
+      ? computeFip101PoolVestedAt(p.cap, genesisMs!, blockMs!, p.termMs)
+      : claimed;
+    const vestedClamped = scheduled > p.cap ? p.cap : scheduled;
+    const vested = claimed > vestedClamped ? claimed : vestedClamped;
+    const unclaimedVested = vested > claimed ? vested - claimed : 0n;
+    const lockedUnvested = p.cap > vested ? p.cap - vested : 0n;
+    treasuryClaimed += claimed;
+    treasuryVested += vested;
+    return {
+      role: p.role,
+      key: p.key,
+      label: p.label,
+      horizonYears: p.horizonYears,
+      cap: p.cap,
+      claimed,
+      vested,
+      unclaimedVested,
+      lockedUnvested,
+    };
+  });
+
   const scheduleCap =
     BigInt(snap.genesis_initial_minted || "0") > 0n
       ? BigInt(snap.genesis_initial_minted || "0")
       : GENESIS_VESTING_CAP;
   const validatorRewards = BigInt(snap.validator_rewards_emitted || "0");
-  const treasuryVested =
-    BigInt(snap.ecosystem_grants_emitted || "0") +
-    BigInt(snap.community_adoption_emitted || "0") +
-    BigInt(snap.security_research_emitted || "0") +
-    BigInt(snap.sponsored_transactions_emitted || "0") +
-    BigInt(snap.grexie_treasury_emitted || "0");
   const totalBurns =
     BigInt(snap.total_base_fee_burned || "0") +
     BigInt(snap.total_contract_burned || "0");
+  const treasuryUnclaimedVested =
+    treasuryVested > treasuryClaimed ? treasuryVested - treasuryClaimed : 0n;
+  const grossClaimed = treasuryClaimed + validatorRewards;
+  const claimedCirculating = grossClaimed > totalBurns ? grossClaimed - totalBurns : 0n;
   const grossCirculating = treasuryVested + validatorRewards;
   const circulatingVested = grossCirculating > totalBurns ? grossCirculating - totalBurns : 0n;
-  const lockedUnvested =
-    scheduleCap > treasuryVested ? scheduleCap - treasuryVested : 0n;
+  const lockedUnvested = scheduleCap > treasuryVested ? scheduleCap - treasuryVested : 0n;
+
   return {
+    treasuryClaimed,
+    treasuryUnclaimedVested,
     treasuryVested,
     validatorRewards,
     totalBurns,
+    claimedCirculating,
     circulatingVested,
     lockedUnvested,
+    scheduleApplied: hasSchedule,
+    pools,
   };
 }
 

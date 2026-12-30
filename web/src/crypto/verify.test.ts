@@ -4,23 +4,30 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
 import {
   computeBaseStateRoot,
   computeBlockHeaderHash,
+  computeFip101PoolVestedAt,
   computeFip104SupplyRoot,
   computeFip104SupplyRootV2,
   computeFip104SupplyRootV3,
   computeFip104SupplyRootV4,
+  computeVestedSupplyBreakdown,
   computeWeightedCommitteeRoot,
   defaultGenesisHash,
   deriveFortAddressFromPubkey,
+  FORT_BASE,
+  GENESIS_VESTING_CAP,
   foldChainMetaIntoStateRoot,
   foldCustodyIntoStateRoot,
   foldCustodyNotesIntoStateRoot,
   foldDeferredIntoStateRoot,
   foldSponsorIntoStateRoot,
+  parseFip101ConfigGenesisMs,
   PROTOCOL_VERSION_V10_BFT,
   PROTOCOL_VERSION_V13_080,
   PROTOCOL_VERSION_V14_083,
   PROTOCOL_VERSION_V15_088,
   selectCommitteeForFinality,
+  VESTING_TERM_10Y_MS,
+  VESTING_TERM_20Y_MS,
   verifyFinalityCertificateClientSide,
   verifySupplySnapshotClientSide,
   type FinalityCertificateJson,
@@ -649,5 +656,97 @@ describe("client-side ML-DSA-65 FinalityCertificate verification (real consensus
         [genuineRoot]
       ).weightedSeats
     ).toBeUndefined();
+  });
+});
+
+describe("FIP-101 / FIP-116 deterministic vested circulating supply breakdown", () => {
+  const freshBlock0Snap: SupplySnapshotJson = {
+    genesis_initial_minted: "0",
+    validator_rewards_emitted: "0",
+    validator_pending_liabilities: "0",
+    ecosystem_grants_emitted: "0",
+    community_adoption_emitted: "0",
+    grexie_treasury_emitted: (1_000_000n * FORT_BASE).toString(),
+    security_research_emitted: "0",
+    sponsored_transactions_emitted: "0",
+    total_base_fee_burned: "0",
+    total_contract_burned: "0",
+    total_contract_custody: "0",
+    total_priority_tips_paid: "0",
+    legacy_v5_frozen_public_tips: "0",
+    total_emitted: (1_000_000n * FORT_BASE).toString(),
+    issued_net_of_burns: (1_000_000n * FORT_BASE).toString(),
+  };
+
+  it("parses live Maranaia Role 0 fip101:v1:config genesis_ms byte-for-byte", () => {
+    // Live storage prefix from Role 0 vesting contract on Maranaia 4314: role=0x00, genesis_ms=1798484400000 (u64 LE)
+    expect(parseFip101ConfigGenesisMs("00801706bea20100004d225245")).toBe(1_798_484_400_000);
+    expect(parseFip101ConfigGenesisMs("0x00801706bea2010000")).toBe(1_798_484_400_000);
+    expect(parseFip101ConfigGenesisMs(null)).toBeNull();
+    expect(parseFip101ConfigGenesisMs("00")).toBeNull();
+  });
+
+  it("counts all 4M unlocked genesis tokens as vested circulating at t = genesis and 36M as time-locked", () => {
+    const genesisMs = 1_798_484_400_000;
+    const res = computeVestedSupplyBreakdown(freshBlock0Snap, {
+      vestingGenesisMs: genesisMs,
+      blockTimestampMs: genesisMs,
+    });
+    expect(res.scheduleApplied).toBe(true);
+    expect(res.treasuryClaimed).toBe(1_000_000n * FORT_BASE);
+    expect(res.treasuryUnclaimedVested).toBe(3_000_000n * FORT_BASE);
+    expect(res.treasuryVested).toBe(4_000_000n * FORT_BASE);
+    expect(res.claimedCirculating).toBe(1_000_000n * FORT_BASE);
+    expect(res.circulatingVested).toBe(4_000_000n * FORT_BASE);
+    expect(res.lockedUnvested).toBe(36_000_000n * FORT_BASE);
+    expect(res.circulatingVested + res.lockedUnvested).toBe(GENESIS_VESTING_CAP);
+    expect(res.pools).toHaveLength(5);
+    expect(res.pools[0].claimed).toBe(1_000_000n * FORT_BASE);
+    expect(res.pools[0].unclaimedVested).toBe(0n);
+    expect(res.pools[1].unclaimedVested).toBe(1_500_000n * FORT_BASE);
+    expect(res.pools[2].unclaimedVested).toBe(600_000n * FORT_BASE);
+    expect(res.pools[3].unclaimedVested).toBe(700_000n * FORT_BASE);
+    expect(res.pools[4].unclaimedVested).toBe(200_000n * FORT_BASE);
+  });
+
+  it("matches multi-horizon linear vesting at 10y (Grexie 100%, DAO 55%) and 20y (all 40M vested, 0 locked)", () => {
+    const genesisMs = 1_798_484_400_000;
+    const at10y = computeVestedSupplyBreakdown(
+      {
+        ...freshBlock0Snap,
+        validator_rewards_emitted: (500_000n * FORT_BASE).toString(),
+        total_base_fee_burned: (25_000n * FORT_BASE).toString(),
+      },
+      {
+        vestingGenesisMs: genesisMs,
+        blockTimestampMs: genesisMs + Number(VESTING_TERM_10Y_MS),
+      }
+    );
+    // At 10y: Grexie = 10M (100%); DAO = 3M initial + 13.5M (half of 27M) = 16.5M -> 26.5M total vested, 13.5M locked
+    expect(at10y.treasuryVested).toBe(26_500_000n * FORT_BASE);
+    expect(at10y.lockedUnvested).toBe(13_500_000n * FORT_BASE);
+    expect(at10y.circulatingVested).toBe((26_500_000n + 500_000n - 25_000n) * FORT_BASE);
+    expect(at10y.circulatingVested + at10y.totalBurns + at10y.lockedUnvested).toBe(
+      GENESIS_VESTING_CAP + at10y.validatorRewards
+    );
+    expect(at10y.pools[0].lockedUnvested).toBe(0n);
+
+    // At 20y+: all 40M vested, 0 locked
+    const at25y = computeVestedSupplyBreakdown(freshBlock0Snap, {
+      vestingGenesisMs: genesisMs,
+      blockTimestampMs: genesisMs + Number(VESTING_TERM_20Y_MS) + 10_000_000,
+    });
+    expect(at25y.treasuryVested).toBe(GENESIS_VESTING_CAP);
+    expect(at25y.lockedUnvested).toBe(0n);
+    expect(computeFip101PoolVestedAt(10_000_000n * FORT_BASE, genesisMs, genesisMs - 1, VESTING_TERM_10Y_MS)).toBe(0n);
+  });
+
+  it("stays backwards-compatible (claimed-only) when scheduleOpts is omitted", () => {
+    const res = computeVestedSupplyBreakdown(freshBlock0Snap);
+    expect(res.scheduleApplied).toBe(false);
+    expect(res.treasuryClaimed).toBe(1_000_000n * FORT_BASE);
+    expect(res.treasuryUnclaimedVested).toBe(0n);
+    expect(res.circulatingVested).toBe(1_000_000n * FORT_BASE);
+    expect(res.lockedUnvested).toBe(39_000_000n * FORT_BASE);
   });
 });

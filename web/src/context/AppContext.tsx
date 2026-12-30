@@ -20,6 +20,7 @@ import {
   type WriteSessionGrant,
 } from "../wallet/client";
 import { normalizeHex } from "../codec/fip4";
+import { FIP101_CONFIG_STORAGE_KEY_HEX, parseFip101ConfigGenesisMs } from "../crypto/verify";
 
 export interface RecentTxSummary {
   tx_hash: string;
@@ -45,6 +46,8 @@ interface AppContextValue {
   toggleTheme: () => void;
   status: NodeStatus | null;
   supply: SupplyResponse | null;
+  vestingGenesisMs: number | null;
+  latestBlockTimestampMs: number | null;
   mempool: MempoolInfo | null;
   latestBlocks: BlockRpc[];
   latestTxs: RecentTxSummary[];
@@ -126,7 +129,12 @@ export function extractRecentTxsFromBlocks(blocks: BlockRpc[]): RecentTxSummary[
           const cm = s.output_commitments?.[idx]
             ? normalizeHex(s.output_commitments[idx], false)
             : undefined;
-          if (kem.length === 2176 && tag.length === 8 && ct.length === 288 && mac.length === 64) {
+          if (
+            (kem.length === 3136 || kem.length === 2176) &&
+            tag.length === 8 &&
+            ct.length === 288 &&
+            mac.length === 64
+          ) {
             encryptedNotes.push({
               outputIndex: idx,
               kemCiphertextHex: kem,
@@ -213,6 +221,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [status, setStatus] = useState<NodeStatus | null>(null);
   const [supply, setSupply] = useState<SupplyResponse | null>(null);
+  const [vestingGenesisMs, setVestingGenesisMs] = useState<number | null>(
+    () => NETWORKS[chainId].vestingGenesisMs ?? null
+  );
   const [mempool, setMempool] = useState<MempoolInfo | null>(null);
   const [latestBlocks, setLatestBlocks] = useState<BlockRpc[]>([]);
   const [latestTxs, setLatestTxs] = useState<RecentTxSummary[]>([]);
@@ -297,6 +308,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem("fortscan_chain", String(fromUrl));
       setStatus(null);
       setSupply(null);
+      setVestingGenesisMs(NETWORKS[fromUrl].vestingGenesisMs ?? null);
       setMempool(null);
       setLatestBlocks([]);
       setLatestTxs([]);
@@ -322,6 +334,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem("fortscan_chain", String(id));
       setStatus(null);
       setSupply(null);
+      setVestingGenesisMs(NETWORKS[id].vestingGenesisMs ?? null);
       setMempool(null);
       setLatestBlocks([]);
       setLatestTxs([]);
@@ -475,8 +488,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await refreshTipHttp();
   }, [chainId, refreshTipHttp]);
 
+  // Load authoritative on-chain FIP-101 vesting genesis timestamp from Role 0 config storage once per chain.
+  // Falls back immediately to `NETWORKS[chainId].vestingGenesisMs` so first paint has zero flicker.
+  useEffect(() => {
+    const net = NETWORKS[chainId];
+    setVestingGenesisMs(net.vestingGenesisMs ?? null);
+    if (!net.live) return;
+    const role0 = net.vestingContracts.find((c) => c.role === 0);
+    if (!role0) return;
+    let active = true;
+    fortscanApi
+      .getStorageAt(chainId, role0.address, FIP101_CONFIG_STORAGE_KEY_HEX)
+      .then((res) => {
+        if (!active) return;
+        const parsed = parseFip101ConfigGenesisMs(res?.value_hex);
+        if (parsed !== null) {
+          setVestingGenesisMs(parsed);
+        }
+      })
+      .catch(() => {
+        // Keep static fallback from NETWORKS[chainId].vestingGenesisMs
+      });
+    return () => {
+      active = false;
+    };
+  }, [chainId]);
+
   // 1. Fetch initial view ONCE over REST (cached status, supply, mempool, latest 25 blocks, and recent txs index).
-  // 2. Stream all subsequent live updates strictly over WebSocket (`newBlocks` + `newPendingTransactions`)
+  // 2. Stream all subsequent live updates strictly over WebSocket (`newBlocks` + `newPendingTransactions` + `fort_getSupply`)
   //    with zero ongoing REST polling.
   useEffect(() => {
     if (!NETWORKS[chainId].live) {
@@ -493,14 +532,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Immediate one-shot REST snapshot so all 25 recent blocks, KPIs, and supply render on first paint
     void refreshTipHttp();
 
+    let lastSupplyWsRefreshAt = 0;
+    let trailingSupplyTimer: number | null = null;
+    let hadConnectedOnce = false;
+
+    const scheduleSupplyWsRefresh = () => {
+      const now = Date.now();
+      const elapsed = now - lastSupplyWsRefreshAt;
+      if (elapsed >= 1_000) {
+        lastSupplyWsRefreshAt = now;
+        if (trailingSupplyTimer !== null) {
+          clearTimeout(trailingSupplyTimer);
+          trailingSupplyTimer = null;
+        }
+        void ws.refreshSupply();
+      } else if (trailingSupplyTimer === null) {
+        trailingSupplyTimer = window.setTimeout(() => {
+          trailingSupplyTimer = null;
+          lastSupplyWsRefreshAt = Date.now();
+          void ws.refreshSupply();
+        }, 1_000 - elapsed);
+      }
+    };
+
     const ws = new FortitudeWsClient(chainId, {
       onState: (next) => {
         setWsState(next);
         if (next === "polling") {
           initialRestLoadedRef.current = false;
-        } else if (next === "live" && !initialRestLoadedRef.current) {
-          // Backfill once over REST if initial load occurred while upstream RPC was restarting
-          void refreshTipHttp();
+        } else if (next === "live") {
+          if (!initialRestLoadedRef.current) {
+            // Backfill once over REST if initial load occurred while upstream RPC was restarting
+            void refreshTipHttp();
+          } else if (hadConnectedOnce) {
+            // Reconnected after a drop: resync status & supply immediately over WS
+            void ws.refreshStatusAndSupply();
+          }
+          hadConnectedOnce = true;
         }
       },
       onStatus: (st) => {
@@ -585,11 +653,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
 
-        // Refresh supply snapshot over the SAME WebSocket when txs execute or every ~30 blocks
-        const txCount = blk.tx_count ?? blk.txs?.length ?? 0;
-        if (txCount > 0 || h % 30 === 0) {
-          void ws.refreshSupply();
-        }
+        // Keep supply live over the SAME WebSocket on every new block (throttled to <=1 req/s during bursts)
+        scheduleSupplyWsRefresh();
       },
       onPendingTx: (txHash) => {
         pendingTxSetRef.current.add(normalizeHex(txHash, false));
@@ -610,6 +675,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ws.connect();
 
     return () => {
+      if (trailingSupplyTimer !== null) {
+        clearTimeout(trailingSupplyTimer);
+        trailingSupplyTimer = null;
+      }
       ws.disconnect();
       if (wsRef.current === ws) wsRef.current = null;
     };
@@ -719,6 +788,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ? Math.max(0, Math.ceil((viewSession.expiresAtMs - nowMs) / 60_000))
     : 0;
 
+  const latestBlockTimestampMs = useMemo(() => {
+    const blkTs = latestBlocks[0]?.header.timestamp_ms;
+    if (typeof blkTs === "number" && Number.isFinite(blkTs) && blkTs > 0) {
+      return blkTs;
+    }
+    const attTs = supply?.finality_certificate?.attestations?.[0]?.timestamp_ms;
+    if (typeof attTs === "number" && Number.isFinite(attTs) && attTs > 0) {
+      return attTs;
+    }
+    return null;
+  }, [latestBlocks, supply]);
+
   const value = useMemo<AppContextValue>(
     () => ({
       chainId,
@@ -729,6 +810,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       toggleTheme,
       status,
       supply,
+      vestingGenesisMs,
+      latestBlockTimestampMs,
       mempool,
       latestBlocks,
       latestTxs,
@@ -760,6 +843,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       toggleTheme,
       status,
       supply,
+      vestingGenesisMs,
+      latestBlockTimestampMs,
       mempool,
       latestBlocks,
       latestTxs,

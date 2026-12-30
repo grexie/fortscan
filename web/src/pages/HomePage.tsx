@@ -108,6 +108,8 @@ export const HomePage: React.FC = () => {
     netPath,
     status,
     supply,
+    vestingGenesisMs,
+    latestBlockTimestampMs,
     mempool,
     latestBlocks,
     latestTxs,
@@ -126,7 +128,10 @@ export const HomePage: React.FC = () => {
   const quorum = status?.quorum_threshold ?? network.quorumThreshold;
   const slotSec = status?.slot_ms ? (status.slot_ms / 1000).toFixed(1) : "2.0";
 
-  const breakdown = computeVestedSupplyBreakdown(supply?.snapshot);
+  const breakdown = computeVestedSupplyBreakdown(supply?.snapshot, {
+    vestingGenesisMs,
+    blockTimestampMs: latestBlockTimestampMs,
+  });
   const hasSupply = Boolean(supply?.snapshot);
   const custodyTotal = supply?.snapshot?.total_contract_custody;
 
@@ -171,7 +176,7 @@ export const HomePage: React.FC = () => {
                     <div className="fs-label">Finalized Block</div>
                     <div className="mt-0.5 flex items-baseline gap-1.5">
                       <Link
-                        to={finalizedHeight > 0 ? `/block/${finalizedHeight}` : "/blocks"}
+                        to={finalizedHeight > 0 ? netPath(`/block/${finalizedHeight}`) : netPath("/blocks")}
                         className="font-mono text-[15px] font-semibold tabular-nums text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
                       >
                         {finalizedHeight > 0

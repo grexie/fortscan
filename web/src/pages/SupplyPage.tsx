@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type { BlockHeaderJson, CommitteeResponse, SupplyResponse } from "../api/types";
 import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
-import { formatUnits } from "../codec/fip4";
+import { formatUnits, shortenHash } from "../codec/fip4";
 import {
   computeBlockHeaderHash,
   computeVestedSupplyBreakdown,
@@ -17,10 +18,20 @@ import {
 } from "../crypto/verify";
 
 export const SupplyPage: React.FC = () => {
-  const { chainId, network, supply: ctxSupply, wsState } = useApp();
+  const {
+    chainId,
+    network,
+    netPath,
+    supply: ctxSupply,
+    latestBlocks,
+    vestingGenesisMs,
+    latestBlockTimestampMs,
+    wsState,
+    loadingTip,
+  } = useApp();
   const [supply, setSupply] = useState<SupplyResponse | null>(ctxSupply);
   const [committee, setCommittee] = useState<CommitteeResponse | null>(null);
-  const [certHeader, setCertHeader] = useState<BlockHeaderJson | null>(null);
+  const [fetchedCertHeader, setFetchedCertHeader] = useState<BlockHeaderJson | null>(null);
   const [verifyResult, setVerifyResult] = useState<SupplyVerificationResult | null>(() => {
     if (!ctxSupply?.snapshot) return null;
     try {
@@ -41,6 +52,25 @@ export const SupplyPage: React.FC = () => {
   });
   const [certResult, setCertResult] = useState<FinalityVerificationResult | null>(null);
   const [loading, setLoading] = useState(!ctxSupply);
+
+  const certHeight = supply?.finality_certificate?.height ?? 0;
+
+  // Prefer the WebSocket-pushed BlockHeader from `latestBlocks` (zero extra REST polls on new blocks!)
+  const wsCertHeader = useMemo(
+    () =>
+      certHeight > 0
+        ? (latestBlocks.find((b) => Number(b.header.height) === Number(certHeight))?.header ?? null)
+        : null,
+    [latestBlocks, certHeight]
+  );
+
+  const certHeader = useMemo(() => {
+    if (wsCertHeader) return wsCertHeader;
+    if (fetchedCertHeader && Number(fetchedCertHeader.height) === Number(certHeight)) {
+      return fetchedCertHeader;
+    }
+    return null;
+  }, [wsCertHeader, fetchedCertHeader, certHeight]);
 
   const evaluateSupply = (
     res: SupplyResponse,
@@ -150,37 +180,42 @@ export const SupplyPage: React.FC = () => {
     };
   }, [chainId]);
 
-  // Fetch the certified block header matching `supply.finality_certificate.height` so we can
-  // cryptographically bind `computedSupplyRoot == header.supply_root` -> `computeBlockHeaderHash(header) == cert.block_hash`!
-  const certHeight = supply?.finality_certificate?.height ?? 0;
+  // Fetch the certified block header matching `supply.finality_certificate.height` ONLY when not already
+  // pushed over WebSocket in `latestBlocks`, so we cryptographically bind
+  // `computedSupplyRoot == header.supply_root` -> `computeBlockHeaderHash(header) == cert.block_hash`
+  // with zero redundant REST polling on live blocks.
   useEffect(() => {
     if (!certHeight || certHeight <= 0) {
-      setCertHeader(null);
+      setFetchedCertHeader(null);
+      return;
+    }
+    if (wsCertHeader) {
       return;
     }
     let active = true;
     fortscanApi
       .getBlock(chainId, certHeight, false)
       .then((blk) => {
-        if (active && blk?.header) setCertHeader(blk.header);
+        if (active && blk?.header) setFetchedCertHeader(blk.header);
       })
       .catch(() => {
-        if (active) setCertHeader(null);
+        if (active) setFetchedCertHeader(null);
       });
     return () => {
       active = false;
     };
-  }, [chainId, certHeight]);
+  }, [chainId, certHeight, wsCertHeader]);
 
+  // Sync live WebSocket / initial REST supply updates from AppContext
   useEffect(() => {
     if (!ctxSupply) return;
     setSupply(ctxSupply);
     setLoading(false);
-    evaluateSupply(ctxSupply, committee, certHeader);
-  }, [ctxSupply, committee, certHeader, network.trustedValidators, network.genesisHash]);
+  }, [ctxSupply]);
 
+  // Initial REST hydration fallback if SupplyPage mounted without a cached supply snapshot
   useEffect(() => {
-    if (ctxSupply || wsState === "live") return;
+    if (!network.live || ctxSupply || loadingTip) return;
     let active = true;
     const load = async () => {
       setLoading(true);
@@ -188,10 +223,9 @@ export const SupplyPage: React.FC = () => {
         const res = await fortscanApi.getSupply(chainId);
         if (active) {
           setSupply(res);
-          evaluateSupply(res, committee, certHeader);
         }
       } catch {
-        // retain ctxSupply if present
+        // retain prior supply if present
       } finally {
         if (active) setLoading(false);
       }
@@ -200,16 +234,41 @@ export const SupplyPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [chainId, ctxSupply, wsState, committee, certHeader, network.trustedValidators, network.genesisHash]);
+  }, [chainId, network.live, ctxSupply, loadingTip]);
+
+  // Re-verify supply_root & FinalityCertificate whenever live supply, committee, or bound block header updates
+  useEffect(() => {
+    if (!supply) return;
+    evaluateSupply(supply, committee, certHeader);
+  }, [supply, committee, certHeader, network.trustedValidators, network.trustedCommitteeRoots, network.genesisHash]);
 
   const snap = supply?.snapshot;
-  const breakdown = computeVestedSupplyBreakdown(snap);
+  const referenceTimestampMs =
+    latestBlockTimestampMs ??
+    certHeader?.timestamp_ms ??
+    supply?.finality_certificate?.attestations?.[0]?.timestamp_ms ??
+    null;
+  const referenceHeight =
+    latestBlocks[0]?.header.height ??
+    supply?.finalized_height ??
+    supply?.height ??
+    0;
+
+  const breakdown = computeVestedSupplyBreakdown(snap, {
+    vestingGenesisMs,
+    blockTimestampMs: referenceTimestampMs,
+  });
   const pending = BigInt(snap?.validator_pending_liabilities || "0");
 
   const circulatingPct = Math.min(
     100,
     Number((breakdown.circulatingVested * 10_000n) / MAX_SUPPLY_CAP) / 100
   );
+  const claimedPct = Math.min(
+    circulatingPct,
+    Number((breakdown.claimedCirculating * 10_000n) / MAX_SUPPLY_CAP) / 100
+  );
+  const unclaimedVestedPct = Math.max(0, circulatingPct - claimedPct);
   const lockedPct = Math.min(
     100 - circulatingPct,
     Number((breakdown.lockedUnvested * 10_000n) / MAX_SUPPLY_CAP) / 100
@@ -218,6 +277,15 @@ export const SupplyPage: React.FC = () => {
     100 - circulatingPct - lockedPct,
     Number((pending * 10_000n) / MAX_SUPPLY_CAP) / 100
   );
+  const unmintedPct = Math.max(0, 100 - circulatingPct - lockedPct - pendingPct);
+
+  const poolAddressByRole = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const c of network.vestingContracts) {
+      map.set(c.role, c.address);
+    }
+    return map;
+  }, [network.vestingContracts]);
 
   return (
     <div className="space-y-5">
@@ -227,12 +295,32 @@ export const SupplyPage: React.FC = () => {
             FIP-104 Certified Supply
           </h1>
           <p className="mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-            Vested circulating supply verified against the consensus header supply root. Unvested genesis vesting balances are tracked separately.
+            Vested circulating supply (claimed on-chain plus unlocked, releasable genesis vesting) verified against the consensus header supply root. Strictly time-locked unvested balances are tracked separately.
           </p>
         </div>
-        <span className="font-mono text-[12px] text-[#71717A]">
-          {verifyResult?.schemaVersion ?? "fort:supply:v2:"} (100M hard cap)
-        </span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {network.live && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E5E0] bg-[#F7F7F5] px-2.5 py-1 font-mono text-[11.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
+              <span
+                className={
+                  wsState === "live"
+                    ? "h-2 w-2 rounded-full bg-[#157347] dark:bg-[#6EE7B7]"
+                    : "h-2 w-2 rounded-full bg-[#D97706]"
+                }
+              />
+              {wsState === "live"
+                ? referenceHeight > 0
+                  ? `Live WS · Block #${referenceHeight.toLocaleString()}`
+                  : "Live WS"
+                : wsState === "connecting"
+                  ? "Connecting WS..."
+                  : "Fallback sync"}
+            </span>
+          )}
+          <span className="font-mono text-[12px] text-[#71717A]">
+            {verifyResult?.schemaVersion ?? "fort:supply:v3:"} (100M hard cap)
+          </span>
+        </div>
       </div>
 
       {/* 3-Allocation Monetary Policy Strip */}
@@ -277,12 +365,23 @@ export const SupplyPage: React.FC = () => {
                 / 100,000,000 FORT max
               </span>
             </div>
+            {snap && breakdown.scheduleApplied && (
+              <div className="mt-1 font-mono text-[12px] tabular-nums text-[#52525B] dark:text-[#9CA3AF]">
+                Claimed on-chain: {formatUnits(breakdown.claimedCirculating, 18, 4)} FORT · Vested &amp; unclaimed (releasable):{" "}
+                {formatUnits(breakdown.treasuryUnclaimedVested, 18, 4)} FORT
+              </div>
+            )}
           </div>
           <div className="text-right">
             <div className="fs-label">Time-Locked Vesting (Unvested)</div>
             <div className="mt-1 font-mono text-[15px] font-semibold tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
-              {snap ? `${formatUnits(breakdown.lockedUnvested, 18, 2)} FORT` : "-"}
+              {snap ? `${formatUnits(breakdown.lockedUnvested, 18, 4)} FORT` : "-"}
             </div>
+            {snap && breakdown.scheduleApplied && referenceHeight > 0 && (
+              <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                FIP-101 / FIP-116 schedule @ #{referenceHeight.toLocaleString()}
+              </div>
+            )}
           </div>
         </div>
 
@@ -290,13 +389,18 @@ export const SupplyPage: React.FC = () => {
           <div className="flex h-full">
             <div
               className="bg-[#111113] transition-all dark:bg-[#F4F4F5]"
-              style={{ width: `${Math.max(circulatingPct, snap ? 0.5 : 0)}%` }}
-              title="Vested circulating supply"
+              style={{ width: `${Math.max(claimedPct, snap && breakdown.claimedCirculating > 0n ? 0.5 : 0)}%` }}
+              title="Vested & claimed on-chain (net of burns)"
+            />
+            <div
+              className="bg-[#4E2A9E] transition-all dark:bg-[#A78BFA]"
+              style={{ width: `${unclaimedVestedPct}%` }}
+              title="Vested & unclaimed (unlocked, releasable at any time)"
             />
             <div
               className="bg-[#A1A1AA] transition-all dark:bg-[#52525B]"
               style={{ width: `${lockedPct}%` }}
-              title="Unvested time-locked vesting schedule"
+              title="Strictly time-locked unvested vesting schedule"
             />
             <div
               className="bg-[#157347] transition-all dark:bg-[#6EE7B7]"
@@ -309,7 +413,11 @@ export const SupplyPage: React.FC = () => {
         <div className="flex flex-wrap gap-5 text-[12px] text-[#52525B] dark:text-[#9CA3AF]">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-sm bg-[#111113] dark:bg-[#F4F4F5]" />
-            Vested circulating ({circulatingPct.toFixed(2)}%)
+            Vested &amp; claimed ({claimedPct.toFixed(2)}%)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#4E2A9E] dark:bg-[#A78BFA]" />
+            Vested &amp; unclaimed ({unclaimedVestedPct.toFixed(2)}%)
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-sm bg-[#A1A1AA] dark:bg-[#52525B]" />
@@ -321,7 +429,7 @@ export const SupplyPage: React.FC = () => {
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-sm bg-[#ECECE7] dark:bg-[#22252E]" />
-            Unminted rewards pool ({Math.max(0, 100 - circulatingPct - lockedPct - pendingPct).toFixed(2)}%)
+            Unminted rewards pool ({unmintedPct.toFixed(2)}%)
           </span>
         </div>
       </div>
@@ -397,6 +505,97 @@ export const SupplyPage: React.FC = () => {
         </div>
       )}
 
+      {/* 5-Pool Genesis Vesting Breakdown (FIP-101 / FIP-116) */}
+      <div className="fs-card overflow-hidden">
+        <div className="fs-card-header">
+          <div>
+            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+              Genesis Vesting Contracts (5 Pools · 40M FORT Cap)
+            </h2>
+            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
+              10% initial unlock at genesis + continuous per-block linear vesting (10y Grexie, 20y Grants DAO). Already-vested balances are no longer time-locked and are included in Vested Circulating Supply.
+            </p>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="fs-table">
+            <thead>
+              <tr>
+                <th>Vesting Pool</th>
+                <th className="text-right">Vested (Unlocked)</th>
+                <th className="text-right">Claimed On-Chain</th>
+                <th className="text-right">Unclaimed (Releasable)</th>
+                <th className="text-right">Time-Locked (Unvested)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {breakdown.pools.map((pool) => {
+                const addr = poolAddressByRole.get(pool.role);
+                return (
+                  <tr key={pool.key}>
+                    <td>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {addr ? (
+                          <Link
+                            to={netPath(`/contract/${addr}`)}
+                            className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
+                          >
+                            {pool.label}
+                          </Link>
+                        ) : (
+                          <span className="font-medium text-[#111113] dark:text-[#F4F4F5]">
+                            {pool.label}
+                          </span>
+                        )}
+                        <span className="rounded border border-[#E5E5E0] bg-[#F7F7F5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
+                          {pool.horizonYears}y
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                        {formatUnits(pool.cap, 18, 0)} FORT cap
+                        {addr ? ` · ${shortenHash(addr, 10, 6)}` : ""}
+                      </div>
+                    </td>
+                    <td className="text-right font-mono font-medium tabular-nums text-[#111113] dark:text-[#F4F4F5]">
+                      {snap ? `${formatUnits(pool.vested, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+                      {snap ? `${formatUnits(pool.claimed, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono font-medium tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+                      {snap ? `${formatUnits(pool.unclaimedVested, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono tabular-nums text-[#71717A] dark:text-[#9CA3AF]">
+                      {snap ? `${formatUnits(pool.lockedUnvested, 18, 4)} FORT` : "-"}
+                    </td>
+                  </tr>
+                );
+              })}
+              <tr className="bg-[#F7F7F5] font-semibold dark:bg-[#191C22]">
+                <td>
+                  <div className="text-[#111113] dark:text-white">Total Genesis Vesting</div>
+                  <div className="font-mono text-[11px] font-normal text-[#71717A]">
+                    40,000,000 FORT cap (5 immutable contracts)
+                  </div>
+                </td>
+                <td className="text-right font-mono tabular-nums text-[#111113] dark:text-white">
+                  {snap ? `${formatUnits(breakdown.treasuryVested, 18, 4)} FORT` : "-"}
+                </td>
+                <td className="text-right font-mono tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+                  {snap ? `${formatUnits(breakdown.treasuryClaimed, 18, 4)} FORT` : "-"}
+                </td>
+                <td className="text-right font-mono tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+                  {snap ? `${formatUnits(breakdown.treasuryUnclaimedVested, 18, 4)} FORT` : "-"}
+                </td>
+                <td className="text-right font-mono tabular-nums text-[#71717A] dark:text-[#9CA3AF]">
+                  {snap ? `${formatUnits(breakdown.lockedUnvested, 18, 4)} FORT` : "-"}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {/* Counter Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
@@ -416,12 +615,14 @@ export const SupplyPage: React.FC = () => {
             <tbody>
               {[
                 { k: "circulating_vested_derived", label: "Vested Circulating Supply (Net of Burns)", v: breakdown.circulatingVested.toString() },
+                { k: "vested_unclaimed_derived", label: "Vested & Unclaimed Genesis Allocation (Releasable Now)", v: breakdown.treasuryUnclaimedVested.toString() },
+                { k: "issued_net_of_burns", label: "On-Chain Claimed Supply (Net of Burns)", v: snap?.issued_net_of_burns ?? breakdown.claimedCirculating.toString() },
                 { k: "locked_unvested_derived", label: "Time-Locked Unvested Genesis Principal", v: breakdown.lockedUnvested.toString() },
-                { k: "ecosystem_grants_emitted", label: "DAO Pool 1: Ecosystem Development Vested (15M cap, 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
-                { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Vested (6M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
-                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Vested (7M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
-                { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Vested (2M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
-                { k: "grexie_treasury_emitted", label: "Grexie Development Treasury Vested (10M cap, 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
+                { k: "ecosystem_grants_emitted", label: "DAO Pool 1: Ecosystem Development Claimed On-Chain (15M cap, 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
+                { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Claimed On-Chain (6M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
+                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Claimed On-Chain (7M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
+                { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Claimed On-Chain (2M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
+                { k: "grexie_treasury_emitted", label: "Grexie Development Treasury Claimed On-Chain (10M cap, 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
                 { k: "validator_rewards_emitted", label: "Validator and Useful-Work Rewards (60M cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },
                 { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },
