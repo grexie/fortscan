@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:22-trixie-slim
 
 ARG FORC_VERSION=v0.8.11
 ARG FORC_BINARY_URL=""
