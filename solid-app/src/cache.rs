@@ -120,6 +120,8 @@ pub fn cache_policy_for_rpc(path: &str, status: u16, body: &[u8]) -> (&'static s
     if path == "/validators"
         || path == "/committee"
         || path == "/supply"
+        || path == "/deferred"
+        || path.starts_with("/deferred/")
         || path == "/prover/status"
         || path == "/archive/segments"
         || path == "/storage/status"

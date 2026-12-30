@@ -55,6 +55,9 @@ export interface SupplyResponse {
   header_supply_root: string | null;
   invariants_ok: boolean;
   snapshot: SupplySnapshotJson;
+  unspent_sponsor_budgets?: string;
+  testnet_genesis_liquid?: string;
+  deferred_escrow_total?: string;
   finality_certificate: FinalityCertificateJson | null;
 }
 

@@ -75,14 +75,84 @@ export interface SupplySnapshotJson {
   issued_net_of_burns: string;
 }
 
+export interface SupplyExtJson {
+  unspent_sponsor_budgets?: string;
+  testnet_genesis_liquid?: string;
+  deferred_escrow_total?: string;
+}
+
 export interface SupplyVerificationResult {
-  schemaVersion: "fort:supply:v1:" | "fort:supply:v2:";
+  schemaVersion: "fort:supply:v1:" | "fort:supply:v2:" | "fort:supply:v3:" | "fort:supply:v4:";
   computedSupplyRoot: string;
   computedSupplyRootV2: string;
   matchesReportedRoot: boolean;
   matchesHeaderRoot: boolean;
   invariantsPassed: boolean;
   checks: Array<{ label: string; passed: boolean; detail: string }>;
+}
+
+/**
+ * Recomputes `SHA3-256("fort:supply:v3:" || 17 x u128_le)` byte-for-byte
+ * matching `crates/fort-state/src/provider.rs::SupplyState::supply_root_v3`.
+ */
+export function computeFip104SupplyRootV3(
+  snap: SupplySnapshotJson,
+  ext?: SupplyExtJson
+): string {
+  const ordered = [
+    snap.genesis_initial_minted,
+    snap.validator_rewards_emitted,
+    snap.validator_pending_liabilities,
+    snap.ecosystem_grants_emitted,
+    snap.community_adoption_emitted,
+    snap.grexie_treasury_emitted,
+    snap.security_research_emitted,
+    snap.sponsored_transactions_emitted ?? "0",
+    snap.total_base_fee_burned,
+    snap.total_contract_burned ?? "0",
+    snap.total_contract_custody ?? "0",
+    snap.total_priority_tips_paid,
+    snap.legacy_v5_frozen_public_tips,
+    snap.total_emitted,
+    snap.issued_net_of_burns,
+    ext?.unspent_sponsor_budgets ?? "0",
+    ext?.testnet_genesis_liquid ?? "0",
+  ];
+  const chunks = [te.encode("fort:supply:v3:"), ...ordered.map((v) => u128le(v))];
+  return bytesToHex(sha3_256(concatBytes(...chunks)), true);
+}
+
+/**
+ * Recomputes `SHA3-256("fort:supply:v4:" || 18 x u128_le)` byte-for-byte
+ * matching `crates/fort-state/src/provider.rs::SupplyState::supply_root_v4`
+ * (FIP-117 Protocol V15 deferred execution escrow commitment).
+ */
+export function computeFip104SupplyRootV4(
+  snap: SupplySnapshotJson,
+  ext?: SupplyExtJson
+): string {
+  const ordered = [
+    snap.genesis_initial_minted,
+    snap.validator_rewards_emitted,
+    snap.validator_pending_liabilities,
+    snap.ecosystem_grants_emitted,
+    snap.community_adoption_emitted,
+    snap.grexie_treasury_emitted,
+    snap.security_research_emitted,
+    snap.sponsored_transactions_emitted ?? "0",
+    snap.total_base_fee_burned,
+    snap.total_contract_burned ?? "0",
+    snap.total_contract_custody ?? "0",
+    snap.total_priority_tips_paid,
+    snap.legacy_v5_frozen_public_tips,
+    snap.total_emitted,
+    snap.issued_net_of_burns,
+    ext?.unspent_sponsor_budgets ?? "0",
+    ext?.testnet_genesis_liquid ?? "0",
+    ext?.deferred_escrow_total ?? "0",
+  ];
+  const chunks = [te.encode("fort:supply:v4:"), ...ordered.map((v) => u128le(v))];
+  return bytesToHex(sha3_256(concatBytes(...chunks)), true);
 }
 
 /**
@@ -146,22 +216,47 @@ export function verifySupplySnapshotClientSide(
   snap: SupplySnapshotJson,
   chainId: number,
   reportedSupplyRoot?: string | null,
-  headerSupplyRoot?: string | null
+  headerSupplyRoot?: string | null,
+  ext?: SupplyExtJson
 ): SupplyVerificationResult {
   const sponsored = BigInt(snap.sponsored_transactions_emitted || "0");
+  const unspentSponsor = BigInt(ext?.unspent_sponsor_budgets || "0");
+  const testnetLiquid = BigInt(ext?.testnet_genesis_liquid || "0");
+  const deferredEscrow = BigInt(ext?.deferred_escrow_total || "0");
+
   const computedV1OrAuto = computeFip104SupplyRoot(snap);
   const computedV2 = computeFip104SupplyRootV2(snap);
+  const computedV3 = computeFip104SupplyRootV3(snap, ext);
+  const computedV4 = computeFip104SupplyRootV4(snap, ext);
 
   const normReported = reportedSupplyRoot ? normalizeHex(reportedSupplyRoot, true) : null;
   const normHeader = headerSupplyRoot ? normalizeHex(headerSupplyRoot, true) : null;
 
-  // Match either canonical auto root (v1 when sponsored==0, v2 when sponsored>0) or explicit v2 root
+  const matchedV4Explicit =
+    (normReported !== null && normReported === computedV4) ||
+    (normHeader !== null && normHeader === computedV4);
+  const matchedV3Explicit =
+    (normReported !== null && normReported === computedV3) ||
+    (normHeader !== null && normHeader === computedV3);
   const matchedV2Explicit =
     (normReported !== null && normReported === computedV2) ||
     (normHeader !== null && normHeader === computedV2);
-  const schemaVersion: "fort:supply:v1:" | "fort:supply:v2:" =
-    sponsored > 0n || matchedV2Explicit ? "fort:supply:v2:" : "fort:supply:v1:";
-  const computed = schemaVersion === "fort:supply:v2:" ? computedV2 : computedV1OrAuto;
+
+  let schemaVersion: "fort:supply:v1:" | "fort:supply:v2:" | "fort:supply:v3:" | "fort:supply:v4:";
+  let computed: string;
+  if (deferredEscrow > 0n || matchedV4Explicit) {
+    schemaVersion = "fort:supply:v4:";
+    computed = computedV4;
+  } else if (unspentSponsor > 0n || testnetLiquid > 0n || matchedV3Explicit) {
+    schemaVersion = "fort:supply:v3:";
+    computed = computedV3;
+  } else if (sponsored > 0n || matchedV2Explicit) {
+    schemaVersion = "fort:supply:v2:";
+    computed = computedV2;
+  } else {
+    schemaVersion = "fort:supply:v1:";
+    computed = computedV1OrAuto;
+  }
 
   const g = BigInt(snap.genesis_initial_minted || "0");
   const vr = BigInt(snap.validator_rewards_emitted || "0");

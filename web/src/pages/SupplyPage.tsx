@@ -25,7 +25,12 @@ export const SupplyPage: React.FC = () => {
           ctxSupply.snapshot,
           ctxSupply.chain_id,
           ctxSupply.supply_root,
-          ctxSupply.header_supply_root
+          ctxSupply.header_supply_root,
+          {
+            unspent_sponsor_budgets: ctxSupply.unspent_sponsor_budgets,
+            testnet_genesis_liquid: ctxSupply.testnet_genesis_liquid,
+            deferred_escrow_total: ctxSupply.deferred_escrow_total,
+          }
         )
       : null
   );
@@ -37,7 +42,12 @@ export const SupplyPage: React.FC = () => {
       res.snapshot,
       res.chain_id,
       res.supply_root,
-      res.header_supply_root
+      res.header_supply_root,
+      {
+        unspent_sponsor_budgets: res.unspent_sponsor_budgets,
+        testnet_genesis_liquid: res.testnet_genesis_liquid,
+        deferred_escrow_total: res.deferred_escrow_total,
+      }
     );
     setVerifyResult(sv);
     if (res.finality_certificate) {
@@ -334,6 +344,8 @@ export const SupplyPage: React.FC = () => {
                 { k: "validator_rewards_emitted", label: "Validator and Useful-Work Rewards (60M cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },
                 { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },
+                { k: "unspent_sponsor_budgets", label: "FIP-103 Unspent Paymaster Sponsor Budgets", v: supply?.unspent_sponsor_budgets ?? "0" },
+                { k: "deferred_escrow_total", label: "FIP-117 Pending Deferred Execution Escrow", v: supply?.deferred_escrow_total ?? "0" },
                 { k: "total_base_fee_burned", label: "Total Base Fees Burned (FIP-1559)", v: snap?.total_base_fee_burned ?? "0" },
                 { k: "total_contract_burned", label: "Total Contract Custody Burned (FIP-115)", v: snap?.total_contract_burned ?? "0" },
                 { k: "total_priority_tips_paid", label: "Cumulative Priority Tips (Supply-Neutral)", v: snap?.total_priority_tips_paid ?? "0" },

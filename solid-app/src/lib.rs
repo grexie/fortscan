@@ -220,7 +220,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "0.8.7",
+                    "version": "0.8.8",
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
@@ -1296,6 +1296,7 @@ pub fn is_allowed_rpc_subpath(subpath: &str) -> bool {
             | "/validators"
             | "/committee"
             | "/supply"
+            | "/deferred"
             | "/blocks"
             | "/logs"
             | "/notes"
@@ -1317,7 +1318,7 @@ pub fn is_allowed_rpc_subpath(subpath: &str) -> bool {
         ["block", "hash", h] => is_hex_64(h),
         ["block-header", h] => is_decimal_u64(h),
         ["finality", h] => is_decimal_u64(h),
-        ["tx", h] | ["receipt", h] | ["tx-status", h] | ["nullifier", h] | ["proof", h] => {
+        ["tx", h] | ["receipt", h] | ["tx-status", h] | ["nullifier", h] | ["proof", h] | ["deferred", h] => {
             is_hex_64(h)
         }
         ["proof", "storage", a, slot] => {

@@ -276,7 +276,7 @@ pub fn send_request(
         let fields = Fields::new();
         let _ = fields.set(
             &"user-agent".to_string(),
-            &[b"Fortscan/0.8.7 (SolidHosted)".to_vec()],
+            &[b"Fortscan/0.8.8 (SolidHosted)".to_vec()],
         );
         for (k, v) in headers_kv {
             let _ = fields.set(&k.to_ascii_lowercase(), &[v.as_bytes().to_vec()]);

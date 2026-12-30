@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
 const MAX_COMPILED_ARTIFACT_BYTES: usize = 256 * 1024;
-const DEFAULT_FORC_VERSION: &str = "v0.8.7";
+const DEFAULT_FORC_VERSION: &str = "v0.8.8";
 
 fn now_iso_utc() -> String {
     let secs = db::now_epoch_s();
