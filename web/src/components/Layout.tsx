@@ -383,7 +383,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <div className="rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] p-3 text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
                 <div className="font-semibold">Zero Key Exposure</div>
                 <p className="mt-1 leading-relaxed">
-                  Neither your ML-KEM-768 viewing key (<code>viewing_dk</code>) nor your spend key (
+                  Neither your ML-KEM-1024 viewing key (<code>viewing_dk</code>) nor your spend key (
                   <code>spend_sk</code>) ever enters Fortscan memory or servers. Decryption and
                   signing execute strictly inside <strong>honeypot.grexie.com</strong> over an
                   origin-isolated MessageChannel.

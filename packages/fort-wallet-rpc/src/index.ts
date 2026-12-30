@@ -231,7 +231,8 @@ export const HexDynamicSchema = z.string().regex(hexRe(), "expected even-length 
 
 export const EncryptedNoteWireSchema = z.object({
   outputIndex: z.number().int().min(0),
-  kemCiphertextHex: z.string().regex(hexRe(1088), "expected 1,088-byte ML-KEM-768 ciphertext"),
+  kemAlg: z.number().int().optional(),
+  kemCiphertextHex: z.string().regex(hexRe(1568), "expected 1,568-byte ML-KEM-1024 ciphertext"),
   ephemeralTagHex: z.string().regex(hexRe(4), "expected 4-byte ephemeral tag"),
   ciphertextHex: z.string().regex(hexRe(144), "expected 144-byte SHAKE256-CTR payload"),
   macHex: z.string().regex(hexRe(32), "expected 32-byte SHA3-256 MAC"),
@@ -240,7 +241,8 @@ export const EncryptedNoteWireSchema = z.object({
 
 export interface EncryptedNoteWire {
   outputIndex: number;
-  kemCiphertextHex: string; // 1,088 bytes ML-KEM-768 ciphertext
+  kemAlg?: number; // 2 = ML-KEM-1024 (FIP-118)
+  kemCiphertextHex: string; // 1,568 bytes ML-KEM-1024 ciphertext
   ephemeralTagHex: string; // 4 bytes per-tx ephemeral tag
   ciphertextHex: string; // 144 bytes SHAKE256-CTR payload
   macHex: string; // 32 bytes SHA3-256 MAC

@@ -134,6 +134,10 @@ export interface IndexerConfig {
   retryBaseDelayMs?: number;
   /** Opt-in gate for per-tag caller history indexing (`EXPLORER-006`). Default `false` unless FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1. */
   enableTagActivityIndex?: boolean;
+  /** Explicit opt-in for destructive chain-reset purge on non-mainnet chains (`EXPLORER-008`). ALWAYS refused on Mainnet 4134. */
+  allowChainResetPurge?: boolean;
+  /** Consecutive poll confirmations required before executing a testnet reset purge (`EXPLORER-008`, default 3). */
+  resetConfirmPolls?: number;
 }
 
 export function dedupeByKeys(
@@ -509,10 +513,68 @@ export function createIndexer(cfg: IndexerConfig) {
     }
   }
 
+  const allowResetPurge = cfg.allowChainResetPurge === true;
+  const requiredResetPolls = Math.max(1, Math.floor(cfg.resetConfirmPolls ?? 3));
+  let pendingResetFingerprint: string | null = null;
+  let pendingResetCount = 0;
+
+  async function verifyFinalityCertificateForReset(expectedGenesis: string): Promise<void> {
+    let rawCert: any;
+    try {
+      rawCert = await cfg.rpcFetch<any>("/finality/latest");
+    } catch (err: any) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest unavailable while confirming chain reset (${err?.message || err}); refusing destructive purge`
+      );
+    }
+    const cert = rawCert?.certificate ?? rawCert;
+    const certHeight = Number(cert?.height ?? cert?.checkpoint?.height ?? 0);
+    const certGenesis = normHex(cert?.genesis_hash ?? cert?.checkpoint?.genesis_hash ?? "");
+    const certBlockHash = normHex(cert?.block_hash ?? cert?.checkpoint?.block_hash ?? "");
+    const attestations = Array.isArray(cert?.attestations)
+      ? cert.attestations
+      : Array.isArray(cert?.signatures)
+        ? cert.signatures
+        : [];
+
+    if (!Number.isSafeInteger(certHeight) || certHeight < 1) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest returned invalid height (${cert?.height}); refusing destructive purge`
+      );
+    }
+    if (!/^[0-9a-f]{64}$/.test(certGenesis) || certGenesis !== expectedGenesis) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest genesis_hash (${certGenesis || "missing"}) != /status genesis_hash (${expectedGenesis}); refusing destructive purge`
+      );
+    }
+    if (!/^[0-9a-f]{64}$/.test(certBlockHash)) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest missing valid block_hash; refusing destructive purge`
+      );
+    }
+    if (cert?.chain_id !== undefined && Number(cert.chain_id) !== cfg.chainId) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest chain_id (${cert.chain_id}) != expected (${cfg.chainId}); refusing destructive purge`
+      );
+    }
+    if (attestations.length === 0) {
+      throw new Error(
+        `EXPLORER-008: /finality/latest has zero validator attestations; refusing destructive purge`
+      );
+    }
+  }
+
   /**
    * Detects chain resets by comparing stored `height > tip`, `genesis_hash`, `indexed_block1_hash`
    * (catches resets even when `genesis_hash` is reused and new tip >= old height!), and stored
-   * `block_hash` at `cursor.height` against live RPC (`EXPLORER-003`).
+   * `block_hash` at `cursor.height` against live RPC (`EXPLORER-003`, hardened by `EXPLORER-008`).
+   *
+   * Safety guards (`EXPLORER-008`):
+   * 1. Rejects malformed `/status` or transient `tip === 0` responses without purging.
+   * 2. UNCONDITIONALLY refuses destructive purge on Mainnet (`chainId === 4134`).
+   * 3. On non-mainnet chains, requires explicit `ALLOW_CHAIN_RESET_PURGE=1`, a verified
+   *    `/finality/latest` certificate matching `liveGenesis` & `chainId`, AND `resetConfirmPolls`
+   *    (default 3) consecutive matching polls before wiping DynamoDB.
    */
   async function ensureChainContinuity(): Promise<{
     cursor: IndexerCursor;
@@ -521,10 +583,26 @@ export function createIndexer(cfg: IndexerConfig) {
     block1Hash: string;
   }> {
     const status = await cfg.rpcFetch<any>("/status");
-    const tip = Number(status.finalized_height ?? status.height ?? 0);
-    const liveGenesis = normHex(status.genesis_hash || "");
-    const liveBlock1Hash = tip >= 1 ? await fetchBlockHashAt(1) : "";
+    const rawTip = status?.finalized_height ?? status?.height;
+    const tip = Number(rawTip);
+    if (rawTip === undefined || rawTip === null || !Number.isSafeInteger(tip) || tip < 0) {
+      throw new Error(
+        `EXPLORER-008: malformed /status response missing valid finalized_height/height (${String(rawTip)})`
+      );
+    }
+    const liveGenesis = normHex(status?.genesis_hash || "");
+    if (!/^[0-9a-f]{64}$/.test(liveGenesis)) {
+      throw new Error(
+        `EXPLORER-008: malformed /status response missing valid 64-hex genesis_hash`
+      );
+    }
     let cur = await loadCursor();
+    if (cur.height > 0 && tip === 0) {
+      throw new Error(
+        `EXPLORER-008: RPC reported tip=0 while cursor is at height ${cur.height} (likely restarting/lagging replica); refusing destructive purge`
+      );
+    }
+    const liveBlock1Hash = tip >= 1 ? await fetchBlockHashAt(1) : "";
 
     let resetNeeded = false;
     let resetReason = "";
@@ -546,8 +624,54 @@ export function createIndexer(cfg: IndexerConfig) {
     }
 
     if (resetNeeded) {
+      // EXPLORER-008 Rule 1: NEVER auto-purge Mainnet (Chain 4134) under any circumstances!
+      if (cfg.chainId === 4134) {
+        pendingResetFingerprint = null;
+        pendingResetCount = 0;
+        console.error(
+          `[index-worker] CRITICAL EXPLORER-008: Chain discontinuity detected on MAINNET 4134 (${resetReason}). Refusing automatic destructive DynamoDB purge; manual operator intervention required.`
+        );
+        throw new Error(
+          `EXPLORER-008: refusing automatic destructive DynamoDB purge on Mainnet chain 4134 (${resetReason})`
+        );
+      }
+
+      // EXPLORER-008 Rule 2: Require explicit opt-in ALLOW_CHAIN_RESET_PURGE=1 even on testnet.
+      if (!allowResetPurge) {
+        pendingResetFingerprint = null;
+        pendingResetCount = 0;
+        console.error(
+          `[index-worker] EXPLORER-008: Chain reset detected on chain ${cfg.chainId} (${resetReason}) but ALLOW_CHAIN_RESET_PURGE is disabled; refusing destructive purge.`
+        );
+        throw new Error(
+          `EXPLORER-008: chain reset detected on chain ${cfg.chainId} (${resetReason}) but ALLOW_CHAIN_RESET_PURGE is disabled`
+        );
+      }
+
+      // EXPLORER-008 Rule 3: Cross-check verified /finality/latest before counting confirmation.
+      await verifyFinalityCertificateForReset(liveGenesis);
+
+      // EXPLORER-008 Rule 4: Require consecutive matching polls before executing destructive purge.
+      const fingerprint = `${liveGenesis}:${liveBlock1Hash}:${resetReason}`;
+      if (pendingResetFingerprint === fingerprint) {
+        pendingResetCount += 1;
+      } else {
+        pendingResetFingerprint = fingerprint;
+        pendingResetCount = 1;
+      }
+      if (pendingResetCount < requiredResetPolls) {
+        console.warn(
+          `[index-worker] EXPLORER-008: Chain reset candidate on chain ${cfg.chainId} (${resetReason}); confirmation ${pendingResetCount}/${requiredResetPolls} — deferring purge.`
+        );
+        throw new Error(
+          `EXPLORER-008: chain reset confirmation pending (${pendingResetCount}/${requiredResetPolls}) on chain ${cfg.chainId}: ${resetReason}`
+        );
+      }
+
+      pendingResetFingerprint = null;
+      pendingResetCount = 0;
       console.warn(
-        `[index-worker] Chain reset detected on chain ${cfg.chainId} (${resetReason}). Purging stale rows and resetting cursor.`
+        `[index-worker] Confirmed chain reset on chain ${cfg.chainId} (${resetReason}) after ${requiredResetPolls} polls + finality verification. Purging stale rows and resetting cursor.`
       );
       contractInterfacesCache.clear();
       await purgeStaleTablesOnReset();
@@ -568,6 +692,8 @@ export function createIndexer(cfg: IndexerConfig) {
         })
       );
     } else {
+      pendingResetFingerprint = null;
+      pendingResetCount = 0;
       let updated = false;
       if (!cur.genesis_hash && liveGenesis) {
         cur = { ...cur, genesis_hash: liveGenesis };
@@ -933,6 +1059,8 @@ const defaultIndexer = createIndexer({
   tablePrefix: TABLE_PREFIX,
   ddb: defaultDdb,
   rpcFetch: defaultRpcFetch,
+  allowChainResetPurge: process.env.ALLOW_CHAIN_RESET_PURGE === "1",
+  resetConfirmPolls: Math.max(1, Number(process.env.FORTSCAN_RESET_CONFIRM_POLLS || "3")),
 });
 
 export const indexBlock = defaultIndexer.indexBlock;

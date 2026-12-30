@@ -457,7 +457,7 @@ export const TxDetailPage: React.FC = () => {
                         <span className="font-mono font-medium text-[#71717A]">Output #{idx}</span>
                         {note && (
                           <span className="fs-pill-shielded font-mono">
-                            Tag 0x{note.ephemeralTagHex}, 1,268B
+                            Tag 0x{note.ephemeralTagHex}, {(note.kemCiphertextHex.length / 2 + 180).toLocaleString()}B
                           </span>
                         )}
                       </div>
@@ -466,7 +466,7 @@ export const TxDetailPage: React.FC = () => {
                       </div>
                       {note && (
                         <div className="mt-1.5 font-mono text-[11px] text-[#71717A] dark:text-[#8B949E]">
-                          ML-KEM-768: 1,088B, Tag: 4B, SHAKE256-CTR: 144B, MAC: 32B
+                          {note.kemCiphertextHex.length / 2 === 1568 ? "ML-KEM-1024: 1,568B" : `ML-KEM-768: ${(note.kemCiphertextHex.length / 2).toLocaleString()}B`}, Tag: 4B, SHAKE256-CTR: 144B, MAC: 32B
                         </div>
                       )}
                     </div>

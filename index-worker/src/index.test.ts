@@ -281,8 +281,20 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       tablePrefix: "fortscan",
       ddb,
       retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 1,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 2, genesis_hash: newGenesis } as T;
+        if (p === "/finality/latest") {
+          return {
+            chain_id: 4314,
+            height: 2,
+            genesis_hash: newGenesis,
+            block_hash: "02".padStart(64, "0"),
+            attestations: [{ validator: "fort1v1" }],
+          } as T;
+        }
+        if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
         if (p.startsWith("/blocks?")) {
           return {
             blocks: [
@@ -344,8 +356,19 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       tablePrefix: "fortscan",
       ddb,
       retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 1,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
+        if (p === "/finality/latest") {
+          return {
+            chain_id: 4314,
+            height: 3,
+            genesis_hash: reusedGenesis,
+            block_hash: "03".padStart(64, "0"),
+            attestations: [{ validator: "fort1v1" }],
+          } as T;
+        }
         if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
         if (p.startsWith("/blocks?from=1&to=3")) {
           return {
@@ -401,8 +424,19 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
       ddb,
       retryBaseDelayMs: 0,
       enableTagActivityIndex: true,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 1,
       rpcFetch: async <T>(p: string): Promise<T> => {
         if (p === "/status") return { finalized_height: 3, genesis_hash: reusedGenesis } as T;
+        if (p === "/finality/latest") {
+          return {
+            chain_id: 4314,
+            height: 3,
+            genesis_hash: reusedGenesis,
+            block_hash: "03".padStart(64, "0"),
+            attestations: [{ validator: "fort1v1" }],
+          } as T;
+        }
         if (p.startsWith("/block/1")) return { block_hash: newBlk1Hash } as T;
         if (p.startsWith("/blocks?from=1&to=3")) {
           return {
@@ -427,5 +461,125 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     expect(cms[0].block_height).toBe(1);
     // With explicit enableTagActivityIndex: true, tag_activity IS recorded
     expect(ddb.tables.get("fortscan_4314_tag_activity")?.size).toBe(1);
+  });
+
+  it("EXPLORER-008: unconditionally refuses destructive purge on Mainnet 4134 even if allowChainResetPurge=true", async () => {
+    const ddb = new MockDdb();
+    const oldGenesis = "11".repeat(32);
+    const newGenesis = "22".repeat(32);
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4134_meta",
+        Item: { key: "indexer_cursor", height: 500, block_hash: "aa".repeat(32), genesis_hash: oldGenesis },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4134_commitments",
+        Item: { commitment: "de".repeat(32), block_height: 499, tx_hash: "ab".repeat(32), output_index: 0 },
+      })
+    );
+
+    const indexer = createIndexer({
+      chainId: 4134,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 1,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p === "/status") return { finalized_height: 10, genesis_hash: newGenesis } as T;
+        if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    await expect(indexer.catchUp()).rejects.toThrow(/EXPLORER-008.*Mainnet chain 4134/);
+    expect(ddb.tables.get("fortscan_4134_commitments")?.size).toBe(1);
+    expect((await indexer.loadCursor()).height).toBe(500);
+  });
+
+  it("EXPLORER-008: refuses purge on missing opt-in, malformed/tip=0 status, missing finality cert, and requires 3 consecutive confirming polls", async () => {
+    const ddb = new MockDdb();
+    const oldGenesis = "11".repeat(32);
+    const newGenesis = "99".repeat(32);
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_meta",
+        Item: { key: "indexer_cursor", height: 100, block_hash: "aa".repeat(32), genesis_hash: oldGenesis },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_commitments",
+        Item: { commitment: "de".repeat(32), block_height: 99, tx_hash: "ab".repeat(32), output_index: 0 },
+      })
+    );
+
+    // 1. Default allowChainResetPurge=false MUST refuse purge on testnet
+    const disabledIndexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p === "/status") return { finalized_height: 5, genesis_hash: newGenesis } as T;
+        if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+    await expect(disabledIndexer.catchUp()).rejects.toThrow(/ALLOW_CHAIN_RESET_PURGE is disabled/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    // 2. Restarting/lagging replica returning tip=0 or missing /finality/latest MUST NOT purge
+    let mode: "tip0" | "badCert" | "confirm" = "tip0";
+    const guardedIndexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 3,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p === "/status") {
+          if (mode === "tip0") return { finalized_height: 0, genesis_hash: newGenesis } as T;
+          return { finalized_height: 2, genesis_hash: newGenesis } as T;
+        }
+        if (p === "/finality/latest") {
+          if (mode === "badCert") return { height: 2, genesis_hash: oldGenesis, attestations: [] } as T;
+          return {
+            chain_id: 4314,
+            height: 2,
+            genesis_hash: newGenesis,
+            block_hash: "02".padStart(64, "0"),
+            attestations: [{ validator: "fort1v1" }],
+          } as T;
+        }
+        if (p.startsWith("/block/1")) return { block_hash: "01".padStart(64, "0") } as T;
+        if (p.startsWith("/blocks?")) {
+          return { blocks: [makeBlock(1, { withTx: false }), makeBlock(2, { withTx: false })] } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    await expect(guardedIndexer.catchUp()).rejects.toThrow(/tip=0/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    mode = "badCert";
+    await expect(guardedIndexer.catchUp()).rejects.toThrow(/finality\/latest/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    // 3. Requires 3 consecutive matching polls before actually purging!
+    mode = "confirm";
+    await expect(guardedIndexer.catchUp()).rejects.toThrow(/confirmation pending \(1\/3\)/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+    await expect(guardedIndexer.catchUp()).rejects.toThrow(/confirmation pending \(2\/3\)/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    // 3rd consecutive confirming poll executes the purge and indexes cleanly
+    expect(await guardedIndexer.catchUp()).toBe(2);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size ?? 0).toBe(0);
+    expect((await guardedIndexer.loadCursor()).genesis_hash).toBe(newGenesis);
   });
 });

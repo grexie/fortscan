@@ -39,10 +39,11 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     ).toBe(false);
   });
 
-  it("enforces 64-note cap and exact 1,268B EncryptedNote wire lengths", () => {
+  it("enforces 64-note cap and exact 1,748B FIP-118 ML-KEM-1024 EncryptedNote wire lengths", () => {
     const validNote = {
       outputIndex: 0,
-      kemCiphertextHex: makeHex(1088),
+      kemAlg: 2,
+      kemCiphertextHex: makeHex(1568),
       ephemeralTagHex: makeHex(4),
       ciphertextHex: makeHex(144),
       macHex: makeHex(32),

@@ -596,7 +596,7 @@ export const ContractDetailPage: React.FC = () => {
                   <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">
                     This contract implements{" "}
                     <code className="font-mono">{interfaces.filter((i) => i !== "FRC165").join(", ")}</code>{" "}
-                    (FIP-114 Level 2). Balances and ownership notes are encrypted with ML-KEM-768 and
+                    (FIP-114 Level 2). Balances and ownership notes are encrypted with ML-KEM-1024 and
                     verified via ZK-STARKs. Use Honeypot to decrypt only your own holdings inside its
                     isolated origin.
                   </p>

@@ -1,6 +1,6 @@
 /**
  * Fortitude Network Definitions (Maranaia Testnet 4314 & Mainnet 4134)
- * plus pinned Maranaia v0.8.9 (Protocol V16) fixtures from specs/FIXTURES.json.
+ * plus pinned Maranaia v0.8.10 (Protocol V16 / FIP-118) fixtures from specs/FIXTURES.json.
  */
 
 export type ChainId = 4314 | 4134;
@@ -34,7 +34,7 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
     live: true,
     rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     wsUrl: "wss://rpc.testnet-maranaia.fortitude.grexie.com/ws",
-    genesisHash: "79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd",
+    genesisHash: "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad",
     protocolVersion: 16,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [

@@ -38,7 +38,7 @@ const MIN_AUTH_TOKEN_BYTES = 32;
 const MAX_SOURCE_FILES = 64;
 const MAX_TOTAL_SOURCE_BYTES = 1_500_000;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
-export const DEFAULT_FORC_VERSION = "v0.8.9";
+export const DEFAULT_FORC_VERSION = "v0.8.10";
 
 /**
  * Extracts normalized `vX.Y.Z` compiler version from `forc --version` stdout
@@ -913,6 +913,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
 
 const PER_VERSION_BIN_ENV: ReadonlyArray<readonly [string, string]> = [
   ["v0.8.9", "FORC_BIN_V0_8_9"],
+  ["v0.8.10", "FORC_BIN_V0_8_10"],
   ["v0.8.8", "FORC_BIN_V0_8_8"],
   ["v0.8.7", "FORC_BIN_V0_8_7"],
   ["v0.8.4", "FORC_BIN_V0_8_4"],
