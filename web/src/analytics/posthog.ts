@@ -42,6 +42,7 @@ export interface PostHogClientLike {
         }
       | true,
   ): void;
+  set_config?(config: Record<string, unknown>): void;
   stopSessionRecording?(): void;
   sessionRecordingStarted?(): boolean;
   get_session_id?(): string;
@@ -66,6 +67,7 @@ export interface GrexieSupportReplayBridge {
   optOutSessionReplay(): void;
   isSessionReplayActive(): boolean;
   getSessionId(): string | null;
+  getReplayUrl(): string | null;
 }
 
 declare global {
@@ -289,6 +291,7 @@ export function createSupportReplayBridge(
           replayUrl: null,
         };
       }
+      client.set_config?.({ enable_recording_console_log: true });
       client.startSessionRecording?.({
         sampling: true,
         linked_flag: true,
@@ -316,6 +319,7 @@ export function createSupportReplayBridge(
     },
     optOutSessionReplay(): void {
       const client = getClient();
+      client?.set_config?.({ enable_recording_console_log: false });
       client?.stopSessionRecording?.();
     },
     isSessionReplayActive(): boolean {
@@ -327,6 +331,22 @@ export function createSupportReplayBridge(
       if (!client) return null;
       const sid = client.get_session_id?.() ?? "";
       return sid.trim() ? sid.trim() : null;
+    },
+    getReplayUrl(): string | null {
+      const client = getClient();
+      if (!client) return null;
+      if (typeof client.get_session_replay_url === "function") {
+        try {
+          const url = client.get_session_replay_url({ withTimestamp: true });
+          if (typeof url === "string" && /^https:\/\//i.test(url.trim())) {
+            return url.trim();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const sid = client.get_session_id?.() ?? "";
+      return sid.trim() ? `posthog-session:${sid.trim()}` : null;
     },
   };
   return Object.freeze(bridge);

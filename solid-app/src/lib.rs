@@ -51,7 +51,7 @@ const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 #[cfg(target_arch = "wasm32")]
 const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 fn escape_html_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -3223,10 +3223,14 @@ mod tests {
         let script_src = directives.get("script-src").expect("script-src directive");
         assert!(script_src.contains("'self'"));
         assert!(script_src.contains("https://p.grexie.com"));
+        assert!(script_src.contains("https://hello.grexie.com"));
         assert!(!script_src.contains("us-assets.i.posthog.com"));
         assert!(!script_src.contains("us.i.posthog.com"));
         assert!(!script_src.contains("'unsafe-inline'"));
         assert!(!script_src.contains("blob:"));
+
+        let style_src = directives.get("style-src").expect("style-src directive");
+        assert!(style_src.contains("https://hello.grexie.com"));
 
         let worker_src = directives.get("worker-src").expect("worker-src directive");
         assert!(worker_src.contains("'self'"));
@@ -3234,6 +3238,8 @@ mod tests {
 
         let connect_src = directives.get("connect-src").expect("connect-src directive");
         assert!(connect_src.contains("https://p.grexie.com"));
+        assert!(connect_src.contains("https://hello.grexie.com"));
+        assert!(connect_src.contains("wss://hello.grexie.com"));
         assert!(!connect_src.contains("us-assets.i.posthog.com"));
         assert!(!connect_src.contains("us.i.posthog.com"));
         assert!(!connect_src.contains("blob:"));
