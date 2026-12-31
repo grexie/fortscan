@@ -595,13 +595,13 @@ pub fn finish_login(
         return Err((401, "user presence (UP) flag not set".to_string()));
     }
     let uv = (flags & 0x04) != 0;
-    let is_oauth_stepup = pending.purpose.as_deref() == Some("oauth_approve");
-    if is_oauth_stepup && !uv {
+    if !uv {
         return Err((
             401,
-            "user verification (UV) is required to authorize OAuth access".to_string(),
+            "user verification (UV) is required for passkey sign-in".to_string(),
         ));
     }
+    let is_oauth_stepup = pending.purpose.as_deref() == Some("oauth_approve");
 
     let new_sign_count =
         u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
@@ -1041,9 +1041,14 @@ fn verify_client_data(
         kind: String,
         challenge: String,
         origin: String,
+        #[serde(rename = "crossOrigin", default)]
+        cross_origin: Option<bool>,
     }
     let cd: ClientData = serde_json::from_slice(client_data_bytes)
         .map_err(|e| format!("malformed clientDataJSON: {e}"))?;
+    if cd.cross_origin == Some(true) {
+        return Err("cross-origin WebAuthn ceremonies are disallowed".to_string());
+    }
     if cd.kind != expected_type {
         return Err(format!(
             "unexpected clientData type '{}' (expected '{}')",
@@ -1589,5 +1594,99 @@ mod tests {
         // 4. RP ID allowlist aligns to .com & .solid.grexie.com (never .dev)
         assert_eq!(resolve_rp_id(Some("fortscan.solid.grexie.com")), "fortscan.solid.grexie.com");
         assert_eq!(resolve_rp_id(Some("fortscan.grexie.dev")), "fortscan.grexie.com");
+    }
+
+    #[test]
+    fn finish_login_enforces_uv_unconditionally_and_rejects_cross_origin() {
+        let _env_guard = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rp_id = "fortscan.grexie.com";
+        let cred_id = "cred_uv_login_test";
+        // Valid NIST P-256 generator G as SEC1 uncompressed point (0x04 || Gx || Gy)
+        let gx_gy = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+        db::put_json(
+            TABLE_AUTH,
+            &format!("CRED#{cred_id}"),
+            None,
+            &PasskeyCredential {
+                credential_id: cred_id.to_string(),
+                account_id: "acct_uv_test".to_string(),
+                rp_id: rp_id.to_string(),
+                alg: -7,
+                public_key_hex: gx_gy.to_string(),
+                sign_count: 1,
+                label: "uv-test".to_string(),
+                created_at_s: 1,
+            },
+        )
+        .unwrap();
+
+        // 1. Login with flags = 0x01 (UP=1, UV=0) for standard purpose = "login" MUST fail 401 (`FORTSCAN-002`)
+        let ch = begin_login(rp_id, Some("login")).unwrap()["challenge"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": ch,
+            "origin": "https://fortscan.grexie.com"
+        });
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(0x01); // UP=1, UV=0
+        auth_data.extend_from_slice(&2u32.to_be_bytes());
+        let err_no_uv = finish_login(
+            rp_id,
+            LoginVerifyReq {
+                challenge: ch,
+                id: cred_id.to_string(),
+                client_data_json: B64U.encode(cd.to_string()),
+                authenticator_data: B64U.encode(&auth_data),
+                signature: B64U.encode([0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]),
+            },
+        )
+        .err()
+        .expect("standard login without UV must be rejected");
+        assert_eq!(err_no_uv.0, 401);
+        assert!(err_no_uv.1.contains("UV"));
+
+        // 2. crossOrigin: true MUST be rejected in verify_client_data and finish_login (`FORTSCAN-002`)
+        let ch_co = begin_login(rp_id, Some("login")).unwrap()["challenge"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cd_co = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": ch_co,
+            "origin": "https://fortscan.grexie.com",
+            "crossOrigin": true
+        });
+        assert!(verify_client_data(
+            cd_co.to_string().as_bytes(),
+            "webauthn.get",
+            &ch_co,
+            rp_id
+        )
+        .is_err());
+
+        let mut auth_data_uv = Vec::new();
+        auth_data_uv.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data_uv.push(0x05); // UP=1, UV=1
+        auth_data_uv.extend_from_slice(&2u32.to_be_bytes());
+        let err_co = finish_login(
+            rp_id,
+            LoginVerifyReq {
+                challenge: ch_co,
+                id: cred_id.to_string(),
+                client_data_json: B64U.encode(cd_co.to_string()),
+                authenticator_data: B64U.encode(&auth_data_uv),
+                signature: B64U.encode([0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]),
+            },
+        )
+        .err()
+        .expect("crossOrigin=true must be rejected");
+        assert_eq!(err_co.0, 400);
+        assert!(err_co.1.contains("cross-origin"));
     }
 }

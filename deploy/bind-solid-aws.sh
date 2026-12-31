@@ -70,12 +70,20 @@ POLICY_JSON=$(cat <<EOF
       ]
     },
     {
-      "Sid": "S3SourcesReadWrite",
+      "Sid": "S3SourcesReadAndPublish",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject", "s3:DeleteObject"],
+      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject"],
       "Resource": [
         "arn:aws:s3:::${BUCKET}",
         "arn:aws:s3:::${BUCKET}/sources/*"
+      ]
+    },
+    {
+      "Sid": "S3DeployIntentsDelete",
+      "Effect": "Allow",
+      "Action": ["s3:DeleteObject"],
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}/sources/deploy-intents/*"
       ]
     }
   ]

@@ -1,17 +1,19 @@
 //! Durable self-indexing recent transactions cache backed by `solid:db`
-//! and autonomous on-demand DynamoDB tip catch-up with chain-reset auto-heal.
+//! and strictly forward-only on-demand DynamoDB tip catch-up (`FORTSCAN-001`).
 //!
 //! Security & correctness invariants:
+//! - Public HTTP `GET` routes and read-only MCP tools NEVER invoke `purge_stale_dynamodb_tables`
+//!   or `check_cursor_reset`, and NEVER modify `"indexer_cursor"`.
+//! - Destructive table purges are unconditionally prohibited on Mainnet (`chain_id == 4134`),
+//!   even when `force_reset = true` is passed to admin reconciliation (`FORTSCAN-001`).
+//! - Transient RPC errors (`503`/timeout) and `tip = 0` / lagging RPC tips (`tip < cursor`)
+//!   NEVER trigger table purges and NEVER delete `verified_sources` rows (only confirmed
+//!   `Ok(OnchainCodeMeta { has_code: false })` or confirmed hash mismatch prunes stale rows).
+//! - Architectural defense-in-depth: in live AWS, the `fortscan-solid-runtime` IAM user/role
+//!   intentionally blocks `dynamodb:Scan`, `dynamodb:DeleteItem` (on indexed tables), and
+//!   `dynamodb:BatchWriteItem` so runtime WASI workers cannot perform bulk table wipes.
 //! - Uses a separate `"on_demand_cursor"` in DynamoDB `meta` table during normal steady-state
 //!   syncing (NEVER collides with a healthy `index-worker`'s `"indexer_cursor"`) (`Astra FORTSCAN-004`).
-//! - Stores `indexed_block1_hash` alongside the cursor and compares BOTH `cursor_height > live_tip`
-//!   AND live block #1 hash != `indexed_block1_hash` (as well as `genesis_hash` & legacy cursor
-//!   `block_hash` checks), detecting chain resets even when `genesis_hash` is reused and the new
-//!   chain has passed the old height (`EXPLORER-003`).
-//! - On chain reset, cleanly purges stale indexed DynamoDB rows (commitments, nullifiers, txs,
-//!   tag_activity, token_holders, nft_items, contracts, directory, and non-matching verified_sources),
-//!   resets cursors to `0` anchored to the new `indexed_block1_hash`, clears local caches, and
-//!   autonomously re-indexes from height `1` even when `index-worker` is not running (`EXPLORER-003`).
 //! - Verifies EVERY DynamoDB write result and advances `"on_demand_cursor"` ONLY through the
 //!   highest contiguous height where all writes succeeded (`Astra FORTSCAN-004`).
 //! - Preserves `verified: true` on `contracts` and `directory` via `UpdateItem` with
@@ -598,15 +600,18 @@ pub fn get_recent_txs(chain_id: u64, limit: usize) -> Result<Value, String> {
         .flatten()
         .unwrap_or_default();
 
-    // Detect chain reset via tip rollback, genesis_hash mismatch, OR block #1 hash mismatch (`EXPLORER-003`)
-    let block1_mismatch = !live_block1_hash.is_empty()
+    // Only reset local solid:db RecentTxStore when live tip > 0 proves a new genesis or block #1 hash.
+    // Never discard local cache on transient `tip == 0` or minor RPC replica lag (`FORTSCAN-001`).
+    let block1_mismatch = tip > 0
+        && !live_block1_hash.is_empty()
         && !store.indexed_block1_hash.is_empty()
         && store.indexed_block1_hash != live_block1_hash;
-    let genesis_mismatch = !genesis_hash.is_empty()
+    let genesis_mismatch = tip > 0
+        && !genesis_hash.is_empty()
         && !store.genesis_hash.is_empty()
         && store.genesis_hash != genesis_hash;
 
-    if store.highest_scanned > tip || genesis_mismatch || block1_mismatch {
+    if genesis_mismatch || block1_mismatch {
         store = RecentTxStore {
             genesis_hash: genesis_hash.clone(),
             indexed_block1_hash: live_block1_hash.clone(),
@@ -761,12 +766,20 @@ fn format_now_iso_utc() -> String {
     )
 }
 
-/// Purges stale secondary rows across all 8 chain-indexed DynamoDB tables AND prunes any
-/// `verified_sources` records whose address no longer matches live on-chain bytecode (`EXPLORER-003`).
+/// Purges stale secondary rows across all 8 chain-indexed DynamoDB tables AND prunes
+/// `verified_sources` records ONLY when Archive RPC explicitly confirms the contract has no live
+/// code (`Ok(has_code: false)`) or mismatched `code_hash`. Transient RPC errors (`Err`) NEVER delete
+/// `verified_sources`, and Mainnet (`4134`) is unconditionally refused (`FORTSCAN-001`).
 fn purge_stale_dynamodb_tables(
     chain_id: u64,
     ddb: &dynamodb::DynamoConfig,
 ) -> Result<Vec<String>, String> {
+    if chain_id == 4134 {
+        return Err(
+            "FORTSCAN-001: destructive DynamoDB purge is unconditionally prohibited on Mainnet (chain_id 4134)"
+                .to_string(),
+        );
+    }
     const TABLES: &[(&str, &[&str])] = &[
         ("commitments", &["commitment"]),
         ("nullifiers", &["nullifier"]),
@@ -838,17 +851,28 @@ fn purge_stale_dynamodb_tables(
                 .and_then(|v| v.as_str())
                 .map(clean_hash_str)
                 .filter(|s| s.len() == 64);
-            let live_matches = match (verify::fetch_onchain_code_meta(chain_id, &addr), stored_hash) {
-                (Some(cm), Some(sh)) if cm.has_code => cm
-                    .code_hash
-                    .as_deref()
-                    .or(cm.code_sha256.as_deref())
-                    .map(clean_hash_str)
-                    .as_deref()
-                    == Some(sh.as_str()),
-                _ => false,
+            let is_confirmed_stale = match (verify::fetch_onchain_code_meta_checked(chain_id, &addr), stored_hash) {
+                (Ok(cm), Some(sh)) => {
+                    if !cm.has_code {
+                        true
+                    } else if let Some(live_hash) = cm
+                        .code_hash
+                        .as_deref()
+                        .or(cm.code_sha256.as_deref())
+                        .map(clean_hash_str)
+                        .filter(|s| s.len() == 64)
+                    {
+                        live_hash != sh
+                    } else {
+                        false
+                    }
+                }
+                // Explicitly confirm no-code deletion even if stored_hash was missing/corrupt
+                (Ok(cm), None) => !cm.has_code,
+                // Transient RPC error (HTTP 503, timeout, etc.): NEVER delete `verified_sources` (`FORTSCAN-001`)!
+                (Err(_), _) => false,
             };
-            if !live_matches {
+            if is_confirmed_stale {
                 stale_keys.push(json!({ "address": addr }));
             }
         }
@@ -913,8 +937,9 @@ fn check_cursor_reset(
     None
 }
 
-/// Safe throttled on-demand tip catch-up & automatic chain-reset self-heal for Fortscan's
-/// DynamoDB secondary tables (`fortscan_<chain>_*`).
+/// Strictly forward-only throttled on-demand tip catch-up for public HTTP `GET` routes and
+/// read-only MCP tools (`FORTSCAN-001`): NEVER calls `check_cursor_reset` or
+/// `purge_stale_dynamodb_tables`, and NEVER modifies `indexer_cursor`.
 pub fn sync_tip_to_dynamodb(chain_id: u64, ddb: &dynamodb::DynamoConfig) {
     let throttle_key = format!("ddb_tip_sync:{chain_id}");
     let t_now = crate::now_ms();
@@ -930,17 +955,39 @@ pub fn sync_tip_to_dynamodb(chain_id: u64, ddb: &dynamodb::DynamoConfig) {
         expires_at_ms: t_now.saturating_add(10_000),
     });
 
-    let _ = reconcile_dynamodb_index(chain_id, ddb, false, DEFAULT_ON_DEMAND_MAX_BLOCKS);
+    if let Ok((tip, genesis_hash)) = fetch_tip_and_genesis(chain_id) {
+        let live_block1_hash = if tip > 0 {
+            fetch_block1_hash(chain_id, false)
+        } else {
+            String::new()
+        };
+        let _ = sync_tip_to_dynamodb_inner(
+            chain_id,
+            ddb,
+            tip,
+            &genesis_hash,
+            &live_block1_hash,
+            false,
+            DEFAULT_ON_DEMAND_MAX_BLOCKS,
+            false,
+        );
+    }
 }
 
-/// Explicit or automatic chain-continuity reconciliation + autonomous catch-up indexer (`EXPLORER-003`).
-/// Used by both throttled `sync_tip_to_dynamodb` and `POST /api/v1/admin/reconcile`.
+/// Explicit admin-only chain-continuity reconciliation (`POST /api/v1/admin/reconcile`).
+/// Unconditionally refuses resets/purges on Mainnet (`chain_id == 4134`).
 pub fn reconcile_dynamodb_index(
     chain_id: u64,
     ddb: &dynamodb::DynamoConfig,
     force_reset: bool,
     max_blocks: u64,
 ) -> Result<SyncReport, String> {
+    if chain_id == 4134 && force_reset {
+        return Err(
+            "FORTSCAN-001: forced chain resets and destructive DynamoDB purges are unconditionally prohibited on Mainnet (chain_id 4134)"
+                .to_string(),
+        );
+    }
     let (tip, genesis_hash) = fetch_tip_and_genesis(chain_id)?;
     let live_block1_hash = if tip > 0 {
         fetch_block1_hash(chain_id, force_reset)
@@ -955,6 +1002,7 @@ pub fn reconcile_dynamodb_index(
         &live_block1_hash,
         force_reset,
         max_blocks.clamp(1, 200),
+        true,
     )
 }
 
@@ -966,7 +1014,15 @@ fn sync_tip_to_dynamodb_inner(
     live_block1_hash: &str,
     force_reset: bool,
     max_blocks: u64,
+    allow_reset: bool,
 ) -> Result<SyncReport, String> {
+    if chain_id == 4134 && force_reset {
+        return Err(
+            "FORTSCAN-001: forced chain resets and destructive DynamoDB purges are unconditionally prohibited on Mainnet (chain_id 4134)"
+                .to_string(),
+        );
+    }
+
     let od_item = dynamodb::get_item_pk(ddb, chain_id, "meta", "key", ON_DEMAND_CURSOR_KEY)
         .ok()
         .flatten();
@@ -978,15 +1034,47 @@ fn sync_tip_to_dynamodb_inner(
     let idx_h = idx_item.as_ref().and_then(|v| v["height"].as_u64()).unwrap_or(0);
     let previous_height = od_h.max(idx_h);
 
-    let od_reset_reason = check_cursor_reset(chain_id, od_item.as_ref(), tip, genesis_hash, live_block1_hash);
-    let idx_reset_reason = check_cursor_reset(chain_id, idx_item.as_ref(), tip, genesis_hash, live_block1_hash);
-
-    let reset_reason = if force_reset {
-        Some("admin force_reset requested".to_string())
+    let (od_reset_reason, idx_reset_reason) = if allow_reset {
+        (
+            check_cursor_reset(chain_id, od_item.as_ref(), tip, genesis_hash, live_block1_hash),
+            check_cursor_reset(chain_id, idx_item.as_ref(), tip, genesis_hash, live_block1_hash),
+        )
     } else {
-        od_reset_reason.clone().or_else(|| idx_reset_reason.clone())
+        (None, None)
     };
-    let reset_performed = reset_reason.is_some();
+
+    let reset_reason = if allow_reset && force_reset {
+        Some("admin force_reset requested".to_string())
+    } else if allow_reset && tip > 0 {
+        od_reset_reason.clone().or_else(|| idx_reset_reason.clone())
+    } else {
+        None
+    };
+
+    if chain_id == 4134 && (reset_reason.is_some() || od_reset_reason.is_some() || idx_reset_reason.is_some()) {
+        return Err(
+            "FORTSCAN-001: automatic or forced chain resets are unconditionally prohibited on Mainnet (chain_id 4134)"
+                .to_string(),
+        );
+    }
+
+    if allow_reset && tip == 0 && !force_reset {
+        return Ok(SyncReport {
+            chain_id,
+            tip_height: 0,
+            genesis_hash: genesis_hash.to_string(),
+            indexed_block1_hash: live_block1_hash.to_string(),
+            reset_performed: false,
+            reset_reason: None,
+            purged_tables: Vec::new(),
+            previous_height,
+            new_height: previous_height,
+            blocks_indexed: 0,
+            remaining_blocks: 0,
+        });
+    }
+
+    let reset_performed = allow_reset && reset_reason.is_some();
 
     let mut purged_tables: Vec<String> = Vec::new();
     let cur_h: u64;
@@ -994,7 +1082,7 @@ fn sync_tip_to_dynamodb_inner(
     let mut needs_block1_anchor_backfill = false;
 
     if reset_performed {
-        // Purge all stale secondary tables & non-matching verified_sources before resetting cursors (`EXPLORER-003`)
+        // Purge all stale secondary tables & confirmed-stale verified_sources before resetting cursors
         purged_tables = purge_stale_dynamodb_tables(chain_id, ddb)?;
         cache::clear();
         let fresh_store = RecentTxStore {
@@ -1015,8 +1103,7 @@ fn sync_tip_to_dynamodb_inner(
         });
         dynamodb::put_item(ddb, chain_id, "meta", &zero_od)?;
 
-        // Heal stale pre-reset `indexer_cursor` (e.g. stuck at 3522!) so `/api/v1/indexer/status`
-        // and any future `index-worker` restart cleanly on the new chain!
+        // Heal stale pre-reset `indexer_cursor` on explicit non-mainnet admin reset
         if idx_reset_reason.is_some() || force_reset {
             let zero_idx = json!({
                 "key": WORKER_CURSOR_KEY,
@@ -1030,8 +1117,8 @@ fn sync_tip_to_dynamodb_inner(
         }
         cur_h = 0;
     } else {
-        // Normal non-reset path: NEVER touch a healthy `indexer_cursor` (`Astra FORTSCAN-004`).
-        // Adopt healthy `idx_h` as starting floor only if `od_h == 0`, otherwise start autonomously from 0!
+        // Normal forward-only path: NEVER touch `indexer_cursor` and NEVER fall back to 0 when
+        // `idx_h > tip` (e.g. 1-block RPC lag or restarting RPC `tip = 0`) (`FORTSCAN-001`).
         if od_h > 0 {
             cur_h = od_h;
             last_hash = od_item
@@ -1046,7 +1133,7 @@ fn sync_tip_to_dynamodb_inner(
             if od_blk1.is_empty() && !live_block1_hash.is_empty() {
                 needs_block1_anchor_backfill = true;
             }
-        } else if idx_h > 0 && idx_h <= tip {
+        } else if idx_h > 0 {
             cur_h = idx_h;
             last_hash = idx_item
                 .as_ref()
@@ -1054,15 +1141,14 @@ fn sync_tip_to_dynamodb_inner(
                 .unwrap_or("")
                 .to_string();
         } else {
-            // Autonomous catch-up from height 1 even when `index-worker` is absent (`EXPLORER-003`)!
             cur_h = 0;
         }
     }
 
-    if tip == 0 {
+    if tip == 0 || cur_h >= tip {
         return Ok(SyncReport {
             chain_id,
-            tip_height: 0,
+            tip_height: tip,
             genesis_hash: genesis_hash.to_string(),
             indexed_block1_hash: live_block1_hash.to_string(),
             reset_performed,
@@ -1488,7 +1574,7 @@ mod tests {
         });
 
         let cfg = test_ddb_cfg();
-        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 12, "gen1", &blk1, false, 24).unwrap();
+        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 12, "gen1", &blk1, false, 24, false).unwrap();
         assert!(!rep.reset_performed);
         assert_eq!(rep.new_height, 11);
 
@@ -1570,7 +1656,7 @@ mod tests {
         });
 
         let cfg = test_ddb_cfg();
-        let _ = sync_tip_to_dynamodb_inner(4314, &cfg, 21, "gen2", &blk1, false, 24).unwrap();
+        let _ = sync_tip_to_dynamodb_inner(4314, &cfg, 21, "gen2", &blk1, false, 24, false).unwrap();
 
         // Block 21 failed `fetch_onchain_code_meta` so `on_demand_cursor` MUST NOT advance to 21!
         CURSORS_WRITTEN.with(|v| assert!(v.borrow().is_empty()));
@@ -1718,7 +1804,7 @@ mod tests {
         });
 
         let cfg = test_ddb_cfg();
-        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 3, same_genesis, &new_blk1, false, 24).unwrap();
+        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 3, same_genesis, &new_blk1, false, 24, true).unwrap();
 
         assert!(rep.reset_performed);
         assert_eq!(rep.previous_height, 3522);
@@ -1874,7 +1960,7 @@ mod tests {
         });
 
         let cfg = test_ddb_cfg();
-        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 3, same_genesis, &new_blk1, false, 24).unwrap();
+        let rep = sync_tip_to_dynamodb_inner(4314, &cfg, 3, same_genesis, &new_blk1, false, 24, true).unwrap();
 
         assert!(rep.reset_performed);
         assert!(rep.reset_reason.as_deref().unwrap_or("").contains("indexed_block1_hash"));
@@ -1933,7 +2019,7 @@ mod tests {
                 ))
             });
             let cfg = test_ddb_cfg();
-            let _ = sync_tip_to_dynamodb_inner(4314, &cfg, 1, "gen_tag", &blk1, false, 24).unwrap();
+            let _ = sync_tip_to_dynamodb_inner(4314, &cfg, 1, "gen_tag", &blk1, false, 24, false).unwrap();
             http_client::mock_http::clear_handler();
             TAG_WRITES.with(|c| *c.borrow())
         };
@@ -1948,5 +2034,272 @@ mod tests {
         assert!(tag_activity_indexing_enabled());
         assert_eq!(run_pass(), 1);
         std::env::remove_var("FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX");
+    }
+
+    #[test]
+    fn fortscan_001_public_get_sync_never_purges_on_tip_zero_or_1_block_lag() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache::clear();
+        thread_local! {
+            static DESTRUCTIVE_OPS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+            static INDEXER_CURSOR_HEIGHT: RefCell<u64> = const { RefCell::new(100) };
+        }
+        DESTRUCTIVE_OPS.with(|v| v.borrow_mut().clear());
+        INDEXER_CURSOR_HEIGHT.with(|h| *h.borrow_mut() = 100);
+
+        let scenario = |tip: u64| {
+            cache::clear();
+            DESTRUCTIVE_OPS.with(|v| v.borrow_mut().clear());
+            http_client::mock_http::set_handler(move |_, url, headers, body| {
+                if url.contains("amazonaws.com") {
+                    let target = headers
+                        .iter()
+                        .find(|(k, _)| *k == "x-amz-target")
+                        .map(|(_, v)| *v)
+                        .unwrap_or("");
+                    let val: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap();
+                    let tbl = val["TableName"].as_str().unwrap_or("");
+                    if target.ends_with(".Scan")
+                        || target.ends_with(".DeleteItem")
+                        || target.ends_with(".BatchWriteItem")
+                    {
+                        DESTRUCTIVE_OPS.with(|v| v.borrow_mut().push(format!("{target}:{tbl}")));
+                        return Ok((403, b"AccessDeniedException".to_vec()));
+                    }
+                    if target.ends_with(".GetItem") && tbl.ends_with("_meta") {
+                        let key = val["Key"]["key"]["S"].as_str().unwrap_or("");
+                        if key == "indexer_cursor" {
+                            let cur = INDEXER_CURSOR_HEIGHT.with(|h| *h.borrow());
+                            return Ok((
+                                200,
+                                serde_json::to_vec(&json!({
+                                    "Item": {
+                                        "key": { "S": "indexer_cursor" },
+                                        "height": { "N": cur.to_string() },
+                                        "genesis_hash": { "S": "gen_live" },
+                                        "indexed_block1_hash": { "S": "01".repeat(32) }
+                                    }
+                                }))
+                                .unwrap(),
+                            ));
+                        }
+                        return Ok((200, b"{}".to_vec()));
+                    }
+                    if target.ends_with(".PutItem") && tbl.ends_with("_meta") {
+                        let key = val["Item"]["key"]["S"].as_str().unwrap_or("");
+                        if key == "indexer_cursor" {
+                            let h = val["Item"]["height"]["N"]
+                                .as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            INDEXER_CURSOR_HEIGHT.with(|c| *c.borrow_mut() = h);
+                            DESTRUCTIVE_OPS.with(|v| v.borrow_mut().push(format!("overwrite_indexer_cursor:{h}")));
+                        }
+                        return Ok((200, b"{}".to_vec()));
+                    }
+                    return Ok((200, b"{}".to_vec()));
+                }
+                if url.contains("/status") {
+                    return Ok((
+                        200,
+                        serde_json::to_vec(&json!({
+                            "height": tip,
+                            "finalized_height": tip,
+                            "genesis_hash": "different_genesis_from_lagging_rpc"
+                        }))
+                        .unwrap(),
+                    ));
+                }
+                if url.contains("/block/1") {
+                    return Ok((
+                        200,
+                        serde_json::to_vec(&json!({ "block_hash": "ff".repeat(32) })).unwrap(),
+                    ));
+                }
+                Ok((200, serde_json::to_vec(&json!({ "blocks": [] })).unwrap()))
+            });
+
+            let cfg = test_ddb_cfg();
+            // Simulate public GET route calling sync_tip_to_dynamodb AND get_recent_txs
+            sync_tip_to_dynamodb(4314, &cfg);
+            let _ = get_recent_txs(4314, 10);
+            http_client::mock_http::clear_handler();
+        };
+
+        // 1. Restarting RPC returning tip = 0 MUST perform zero DynamoDB deletes and keep indexer_cursor == 100
+        scenario(0);
+        DESTRUCTIVE_OPS.with(|v| assert!(v.borrow().is_empty(), "unexpected ops on tip=0: {:?}", v.borrow()));
+        assert_eq!(INDEXER_CURSOR_HEIGHT.with(|h| *h.borrow()), 100);
+
+        // 2. 1-block lag (tip = 99 < indexer_cursor = 100) MUST perform zero DynamoDB deletes and keep indexer_cursor == 100
+        scenario(99);
+        DESTRUCTIVE_OPS.with(|v| assert!(v.borrow().is_empty(), "unexpected ops on tip=99: {:?}", v.borrow()));
+        assert_eq!(INDEXER_CURSOR_HEIGHT.with(|h| *h.borrow()), 100);
+    }
+
+    #[test]
+    fn fortscan_001_mainnet_4134_unconditionally_refuses_force_reset_and_auto_reset() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache::clear();
+        thread_local! {
+            static DDB_MUTATIONS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        }
+        DDB_MUTATIONS.with(|v| v.borrow_mut().clear());
+
+        http_client::mock_http::set_handler(|_, url, headers, body| {
+            if url.contains("amazonaws.com") {
+                let target = headers
+                    .iter()
+                    .find(|(k, _)| *k == "x-amz-target")
+                    .map(|(_, v)| *v)
+                    .unwrap_or("");
+                let val: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap();
+                let tbl = val["TableName"].as_str().unwrap_or("");
+                if target.ends_with(".Scan")
+                    || target.ends_with(".DeleteItem")
+                    || target.ends_with(".BatchWriteItem")
+                    || target.ends_with(".PutItem")
+                {
+                    DDB_MUTATIONS.with(|v| v.borrow_mut().push(format!("{target}:{tbl}")));
+                }
+                if target.ends_with(".GetItem") && tbl.ends_with("_meta") {
+                    return Ok((
+                        200,
+                        serde_json::to_vec(&json!({
+                            "Item": {
+                                "key": { "S": "indexer_cursor" },
+                                "height": { "N": "100" },
+                                "genesis_hash": { "S": "mainnet_gen" },
+                                "indexed_block1_hash": { "S": "01".repeat(32) }
+                            }
+                        }))
+                        .unwrap(),
+                    ));
+                }
+                return Ok((200, b"{}".to_vec()));
+            }
+            if url.contains("/status") {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "height": 50,
+                        "finalized_height": 50,
+                        "genesis_hash": "mainnet_gen"
+                    }))
+                    .unwrap(),
+                ));
+            }
+            Ok((200, b"{}".to_vec()))
+        });
+
+        let cfg = test_ddb_cfg();
+        // Admin force_reset = true MUST fail closed on Mainnet 4134
+        let err_force = reconcile_dynamodb_index(4134, &cfg, true, 24).unwrap_err();
+        assert!(err_force.contains("4134"));
+        // Even auto-reset detection with allow_reset = true MUST fail closed on Mainnet 4134
+        let err_auto = sync_tip_to_dynamodb_inner(
+            4134,
+            &cfg,
+            50,
+            "mainnet_gen",
+            &"01".repeat(32),
+            false,
+            24,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_auto.contains("4134"));
+        DDB_MUTATIONS.with(|v| assert!(v.borrow().is_empty()));
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn fortscan_001_purge_never_deletes_verified_sources_on_transient_rpc_503() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache::clear();
+        thread_local! {
+            static DELETED_VS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        }
+        DELETED_VS.with(|v| v.borrow_mut().clear());
+
+        let addr_503 = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        let addr_live = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+        let addr_gone = "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce";
+        let matching_hash = "aa".repeat(32);
+        let matching_hash_c = matching_hash.clone();
+
+        http_client::mock_http::set_handler(move |_, url, headers, body| {
+            if url.contains("amazonaws.com") {
+                let target = headers
+                    .iter()
+                    .find(|(k, _)| *k == "x-amz-target")
+                    .map(|(_, v)| *v)
+                    .unwrap_or("");
+                let val: Value = serde_json::from_slice(body.unwrap_or(b"{}")).unwrap();
+                let tbl = val["TableName"].as_str().unwrap_or("");
+                if target.ends_with(".Scan") && tbl.ends_with("_verified_sources") {
+                    return Ok((
+                        200,
+                        serde_json::to_vec(&json!({
+                            "Items": [
+                                { "address": { "S": addr_503 }, "code_hash": { "S": matching_hash_c } },
+                                { "address": { "S": addr_live }, "code_hash": { "S": matching_hash_c } },
+                                { "address": { "S": addr_gone }, "code_hash": { "S": matching_hash_c } }
+                            ]
+                        }))
+                        .unwrap(),
+                    ));
+                }
+                if target.ends_with(".Scan") {
+                    return Ok((200, serde_json::to_vec(&json!({ "Items": [] })).unwrap()));
+                }
+                if target.ends_with(".BatchWriteItem") {
+                    if let Some(reqs) = val["RequestItems"]["fortscan_4314_verified_sources"].as_array() {
+                        for r in reqs {
+                            if let Some(a) = r["DeleteRequest"]["Key"]["address"]["S"].as_str() {
+                                DELETED_VS.with(|v| v.borrow_mut().push(a.to_string()));
+                            }
+                        }
+                    }
+                }
+                return Ok((200, b"{}".to_vec()));
+            }
+            if url.contains(addr_503) {
+                return Ok((503, b"service unavailable".to_vec()));
+            }
+            if url.contains(addr_live) {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "has_code": true,
+                        "code_hash": matching_hash_c,
+                        "code_size": 100
+                    }))
+                    .unwrap(),
+                ));
+            }
+            if url.contains(addr_gone) {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "has_code": false,
+                        "code_hash": null,
+                        "code_size": 0
+                    }))
+                    .unwrap(),
+                ));
+            }
+            Ok((404, b"{}".to_vec()))
+        });
+
+        let cfg = test_ddb_cfg();
+        let purged = purge_stale_dynamodb_tables(4314, &cfg).unwrap();
+        assert_eq!(purged, vec!["verified_sources".to_string()]);
+        // ONLY addr_gone (`has_code: false`) may be deleted; addr_503 (RPC 503) and addr_live MUST NEVER be deleted!
+        DELETED_VS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[addr_gone.to_string()]);
+        });
+
+        http_client::mock_http::clear_handler();
     }
 }

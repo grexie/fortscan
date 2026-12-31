@@ -302,17 +302,18 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
   });
 
   it("maps each forc version strictly to its own distinct binary without aliasing and fails closed on binary mismatch (EXPLORER-001, R5-2)", async () => {
-    expect(DEFAULT_FORC_VERSION).toBe("v0.8.11");
+    expect(DEFAULT_FORC_VERSION).toBe("v0.9.0");
 
-    // Default config maps ONLY the default version (v0.8.11) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8/v0.8.9/v0.8.10!
+    // Default config maps ONLY the default version (v0.9.0) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8/v0.8.9/v0.8.10/v0.8.11!
     const defaultMap = parseForcBinMap({});
-    expect(defaultMap).toEqual({ "v0.8.11": "forc" });
+    expect(defaultMap).toEqual({ "v0.9.0": "forc" });
     expect(defaultMap["v0.8.3"]).toBeUndefined();
     expect(defaultMap["v0.8.4"]).toBeUndefined();
     expect(defaultMap["v0.8.7"]).toBeUndefined();
     expect(defaultMap["v0.8.8"]).toBeUndefined();
     expect(defaultMap["v0.8.9"]).toBeUndefined();
     expect(defaultMap["v0.8.10"]).toBeUndefined();
+    expect(defaultMap["v0.8.11"]).toBeUndefined();
 
     // Explicit per-version env vars add distinct binaries cleanly
     const multiMap = parseForcBinMap({
@@ -347,7 +348,7 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(parseForcVersionOutput("forc 0.8.8")).toBe("v0.8.8");
     expect(parseForcVersionOutput("forc v0.8.9 (abcdef12 2026-12-30)")).toBe("v0.8.9");
     expect(parseForcVersionOutput("forc 0.8.9-rc.1")).toBe("v0.8.9-rc.1");
-    expect(parseForcVersionOutput("")).toBe("v0.8.11");
+    expect(parseForcVersionOutput("")).toBe("v0.9.0");
 
     const expectedHash = computeConsensusCodeHash(FAKE_WASM);
     const deps: VerifierDeps = {
@@ -373,7 +374,9 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       },
       execForcFn: async (_bin, args) => {
         const outWasm = args[args.indexOf("-o") + 1];
+        const outAbi = args[args.indexOf("--abi") + 1];
         await fs.writeFile(outWasm, FAKE_WASM);
+        await fs.writeFile(outAbi, JSON.stringify([]));
         return { stdout: "", stderr: "" };
       },
     };
@@ -438,7 +441,9 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       execForcFn: async (_bin, args) => {
         legacyArgs = args;
         const outWasm = args[args.indexOf("-o") + 1];
+        const outAbi = args[args.indexOf("--abi") + 1];
         await fs.writeFile(outWasm, FAKE_WASM);
+        await fs.writeFile(outAbi, JSON.stringify([]));
         return { stdout: "", stderr: "" };
       },
     });
@@ -452,5 +457,135 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     });
     expect(resLegacy.status).toBe(200);
     expect(legacyArgs).not.toContain("--layout");
+  });
+
+  it("FORTSCAN-003: fails closed on corrupt abi.json, rejects ambiguous dual-target imports, and skips deploy_height=0 directory rows or caller name/symbol", async () => {
+    const expectedHash = computeConsensusCodeHash(FAKE_WASM);
+
+    // 1. Ambiguous dual-target import (`src/Lib.for` AND `Lib.for` both present) MUST throw
+    expect(() =>
+      computeReachableFiles("src/Main.for", {
+        "src/Main.for": 'import "Lib.for"; contract Main {}',
+        "src/Lib.for": "library RealLib {}",
+        "Lib.for": "library DecoyLib {}",
+      })
+    ).toThrow(/Ambiguous dual-target import/);
+
+    // 2. Corrupt outAbi MUST fail closed with 500 instead of persisting empty [] ABI
+    const corruptAbiHandler = createVerifyHandler({
+      rpc4314: "https://rpc.testnet.example",
+      rpc4134: "https://rpc.mainnet.example",
+      tablePrefix: "fortscan",
+      sourcesBucket: "",
+      sourcesPrefix: "sources",
+      forcBins: { "v0.9.0": "/usr/local/bin/forc" },
+      defaultForcVersion: "v0.9.0",
+      useBwrap: false,
+      maxConcurrentCompiles: 2,
+      safePathEnv: "/usr/bin:/bin",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ has_code: true, code_hash: expectedHash }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+      getBinaryDigestFn: async () => ({ version: "v0.9.0", sha256: "9".repeat(64) }),
+      execForcFn: async (_bin, args) => {
+        const outWasm = args[args.indexOf("-o") + 1];
+        const outAbi = args[args.indexOf("--abi") + 1];
+        await fs.writeFile(outWasm, FAKE_WASM);
+        await fs.writeFile(outAbi, "{corrupt json");
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const badAbiRes = await corruptAbiHandler({
+      chainId: 4314,
+      address: VALID_ADDR,
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(badAbiRes.status).toBe(500);
+
+    // 3. Zero-height deploy_height MUST NOT insert directory rows, and caller name/symbol must not be persisted
+    let dirCalls = 0;
+    let passedMeta: unknown = "unset";
+    const zeroHeightHandler = createVerifyHandler({
+      rpc4314: "https://rpc.testnet.example",
+      rpc4134: "https://rpc.mainnet.example",
+      tablePrefix: "fortscan",
+      sourcesBucket: "",
+      sourcesPrefix: "sources",
+      forcBins: { "v0.9.0": "/usr/local/bin/forc" },
+      defaultForcVersion: "v0.9.0",
+      useBwrap: false,
+      maxConcurrentCompiles: 2,
+      safePathEnv: "/usr/bin:/bin",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ has_code: true, code_hash: expectedHash }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+      getBinaryDigestFn: async () => ({ version: "v0.9.0", sha256: "9".repeat(64) }),
+      execForcFn: async (_bin, args) => {
+        const outWasm = args[args.indexOf("-o") + 1];
+        const outAbi = args[args.indexOf("--abi") + 1];
+        await fs.writeFile(outWasm, FAKE_WASM);
+        await fs.writeFile(outAbi, "[]");
+        return { stdout: "", stderr: "" };
+      },
+      updateContractVerifiedFn: async (_t, _a, _h, _l, meta) => {
+        passedMeta = meta;
+        return { deploy_height: 0, interfaces: ["FRC165"] };
+      },
+      updateDirectoryVerifiedFn: async () => {
+        dirCalls++;
+      },
+    });
+    const okZero = await zeroHeightHandler({
+      chainId: 4314,
+      address: VALID_ADDR,
+      name: "SpoofedCallerName",
+      symbol: "FAKE",
+      entryFile: "src/Main.for",
+      files: { "src/Main.for": "contract Main {}" },
+    });
+    expect(okZero.status).toBe(200);
+    expect(dirCalls).toBe(0);
+    expect(passedMeta).toBeUndefined();
+  });
+
+  it("AWS-010: Terraform, IAM policies, provision-aws.sh, and solid-stack.yml enforce ttl_epoch_s, non-:root trust, scoped s3:DeleteObject, and writable /sources VFS", async () => {
+    const deployDir = path.resolve(import.meta.dirname, "../../deploy");
+    const tfMain = await fs.readFile(path.join(deployDir, "terraform/main.tf"), "utf8");
+    const tfVars = await fs.readFile(path.join(deployDir, "terraform/variables.tf"), "utf8");
+    const provSh = await fs.readFile(path.join(deployDir, "provision-aws.sh"), "utf8");
+    const stackYml = await fs.readFile(path.join(deployDir, "solid-stack.yml"), "utf8");
+
+    expect(tfVars).toContain('!endswith(trimspace(arn), ":root")');
+    expect(tfMain).toContain('attribute_name = "ttl_epoch_s"');
+    expect(tfMain).not.toContain('arn:aws:iam::${local.account_id}:root');
+    expect(tfMain).toContain('/sources/deploy-intents/*');
+    expect(tfMain).not.toMatch(/Action\s*=\s*\[[^\]]*s3:DeleteObject[^\]]*\][^}]*\/sources\/\*/);
+
+    expect(provSh).toContain("ttl_epoch_s");
+    expect(provSh).toContain("sources/deploy-intents/*");
+    expect(stackYml).toContain("readonly: false");
+
+    for (const iamFile of [
+      "iam/fortscan-solid-runtime-policy.json",
+      "iam/fortscan-index-worker-policy.json",
+      "iam/fortscan-verifier-policy.json",
+    ]) {
+      const raw = await fs.readFile(path.join(deployDir, iamFile), "utf8");
+      expect(raw).not.toContain("013969385921");
+      const parsed = JSON.parse(raw) as {
+        Statement: Array<{ Action: string[]; Resource: string | string[] }>;
+      };
+      for (const st of parsed.Statement) {
+        if (st.Action.includes("s3:DeleteObject")) {
+          const resList = Array.isArray(st.Resource) ? st.Resource : [st.Resource];
+          expect(resList.every((r) => r.endsWith("/sources/deploy-intents/*"))).toBe(true);
+        }
+      }
+    }
   });
 });

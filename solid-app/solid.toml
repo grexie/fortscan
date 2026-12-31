@@ -14,3 +14,9 @@ modules = []
 # Built SPA dist assets are embedded via build.rs + include_bytes! (gzipped + plain)
 # and verified contract source bundles are mounted via Solid Hosted solid-storage at /sources.
 mounts = []
+
+[egress]
+allow = [
+  "https://us.i.posthog.com",
+  "us.i.posthog.com:443",
+]

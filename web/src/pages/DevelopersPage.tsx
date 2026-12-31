@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { CopyButton } from "../components/CopyButton";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import {
   createApiKey,
   fetchDevMe,
@@ -143,6 +144,7 @@ export const DevelopersPage: React.FC = () => {
       const data = await fetchDevMe();
       setDevMe(data);
     } catch (err) {
+      console.error("[fortscan:passkey] fetchDevMe failed", formatErrorLogMeta(err));
       setAuthError(err instanceof Error ? err.message : "Failed to load Passkey session");
     } finally {
       setLoadingMe(false);
@@ -160,6 +162,7 @@ export const DevelopersPage: React.FC = () => {
       const me = await loginPasskey();
       setDevMe(me);
     } catch (err) {
+      console.error("[fortscan:passkey] loginPasskey failed", formatErrorLogMeta(err));
       setAuthError(err instanceof Error ? err.message : "Passkey sign-in failed");
     } finally {
       setAuthBusy(false);
@@ -175,6 +178,7 @@ export const DevelopersPage: React.FC = () => {
       setDevMe(me);
       setNewHandle("");
     } catch (err) {
+      console.error("[fortscan:passkey] registerPasskey failed", formatErrorLogMeta(err));
       setAuthError(err instanceof Error ? err.message : "Passkey registration failed");
     } finally {
       setAuthBusy(false);
@@ -187,6 +191,8 @@ export const DevelopersPage: React.FC = () => {
       await logoutPasskey();
       setDevMe(null);
       setCreatedKey(null);
+    } catch (err) {
+      console.error("[fortscan:passkey] logoutPasskey failed", formatErrorLogMeta(err));
     } finally {
       setAuthBusy(false);
     }
@@ -204,6 +210,7 @@ export const DevelopersPage: React.FC = () => {
       setKeyLabel("");
       await reloadMe();
     } catch (err) {
+      console.error("[fortscan:passkey] createApiKey failed", formatErrorLogMeta(err));
       setKeyError(err instanceof Error ? err.message : "Failed to create API key");
     } finally {
       setCreatingKey(false);
@@ -217,6 +224,7 @@ export const DevelopersPage: React.FC = () => {
       if (createdKey?.key_id === keyId) setCreatedKey(null);
       await reloadMe();
     } catch (err) {
+      console.error("[fortscan:passkey] revokeApiKey failed", formatErrorLogMeta(err));
       setKeyError(err instanceof Error ? err.message : "Failed to revoke API key");
     }
   };
@@ -227,6 +235,7 @@ export const DevelopersPage: React.FC = () => {
       await revokeMcpSession(tokenId);
       await reloadMe();
     } catch (err) {
+      console.error("[fortscan:passkey] revokeMcpSession failed", formatErrorLogMeta(err));
       setKeyError(err instanceof Error ? err.message : "Failed to revoke MCP session");
     }
   };
@@ -246,6 +255,8 @@ export const DevelopersPage: React.FC = () => {
         remaining: resp.headers.get("x-ratelimit-remaining"),
         body,
       });
+    } catch (err) {
+      console.error("[fortscan:api] authMeCheck failed", formatErrorLogMeta(err));
     } finally {
       setTesting(false);
     }
@@ -285,7 +296,7 @@ export const DevelopersPage: React.FC = () => {
       {/* Passkey Sign-In / Developer Account Panel */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <div className="flex items-center gap-2">
+          <div data-pii="true" className="ph-no-capture flex items-center gap-2">
             <Fingerprint className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
             <span className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
               {devMe ? `Developer Account — ${devMe.account.handle}` : "Passkey Developer Sign-In"}
@@ -369,7 +380,8 @@ export const DevelopersPage: React.FC = () => {
                     onChange={(e) => setNewHandle(e.target.value)}
                     placeholder="Display handle (optional, e.g. grexie-dev)"
                     maxLength={32}
-                    className="fs-input flex-1"
+                    data-pii="true"
+                    className="fs-input ph-no-capture flex-1"
                   />
                   <button type="submit" disabled={authBusy} className="fs-btn-secondary">
                     <Plus className="h-3.5 w-3.5" />
@@ -419,7 +431,10 @@ export const DevelopersPage: React.FC = () => {
 
               {/* One-time reveal banner for newly created key */}
               {createdKey && (
-                <div className="rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] p-3.5 text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+                <div
+                  data-pii="true"
+                  className="ph-no-capture rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] p-3.5 text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[13px] font-semibold">
                       <ShieldCheck className="h-4 w-4" />
@@ -434,7 +449,11 @@ export const DevelopersPage: React.FC = () => {
               )}
 
               {/* Create Persistent API Key Form */}
-              <form onSubmit={onCreateKey} className="flex flex-wrap items-center gap-2">
+              <form
+                onSubmit={onCreateKey}
+                data-pii="true"
+                className="ph-no-capture flex flex-wrap items-center gap-2"
+              >
                 <input
                   type="text"
                   value={keyLabel}
@@ -468,7 +487,7 @@ export const DevelopersPage: React.FC = () => {
               </form>
 
               {/* Persistent API Keys Table */}
-              <div>
+              <div data-pii="true" className="ph-no-capture">
                 <div className="mb-2 text-[12.5px] font-semibold text-[#111113] dark:text-white">
                   Persistent API Keys ({persistentCount} / {maxPersistent})
                 </div>
@@ -532,7 +551,7 @@ export const DevelopersPage: React.FC = () => {
               </div>
 
               {/* Temporary MCP CLI Keys (<= 2 active, <= 30 min) */}
-              <div>
+              <div data-pii="true" className="ph-no-capture">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[#111113] dark:text-white">
                     <Clock className="h-3.5 w-3.5 text-[#71717A]" />
@@ -595,7 +614,7 @@ export const DevelopersPage: React.FC = () => {
               </div>
 
               {/* Connected MCP Passkey Sessions */}
-              <div>
+              <div data-pii="true" className="ph-no-capture">
                 <div className="mb-2 text-[12.5px] font-semibold text-[#111113] dark:text-white">
                   Authorized MCP Clients ({devMe.mcp_sessions.length})
                 </div>
@@ -757,7 +776,7 @@ export const DevelopersPage: React.FC = () => {
       </div>
 
       {/* Interactive API Key & Rate-Limit Tester */}
-      <div className="fs-card space-y-3 p-4">
+      <div data-pii="true" className="fs-card ph-no-capture space-y-3 p-4">
         <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#111113] dark:text-white">
           <KeyRound className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
           Test API Key &amp; Per-Account Rate-Limit Headers (<code>GET /api/v1/auth/me</code>)

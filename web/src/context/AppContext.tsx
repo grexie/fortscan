@@ -21,6 +21,7 @@ import {
 } from "../wallet/client";
 import { normalizeHex } from "../codec/fip4";
 import { FIP101_CONFIG_STORAGE_KEY_HEX, parseFip101ConfigGenesisMs } from "../crypto/verify";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 
 export interface RecentTxSummary {
   tx_hash: string;
@@ -432,11 +433,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
               return merged;
             });
-          } catch {
-            // Keep prior blocks if batch temporarily throttled
+          } catch (err) {
+            console.error("[fortscan:rpc] getBlocksBatch failed", formatErrorLogMeta(err));
           }
         }
       } else {
+        console.error("[fortscan:rpc] getStatus failed", formatErrorLogMeta(stRes.reason));
         const msg =
           stRes.reason instanceof Error
             ? stRes.reason.message
@@ -705,6 +707,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setViewSession(grant);
       return grant;
     } catch (err) {
+      console.error("[fortscan:wallet] connectViewSession failed", formatErrorLogMeta(err));
       setWalletError(err instanceof Error ? err.message : "Failed to connect Honeypot view session");
       return null;
     } finally {
@@ -732,6 +735,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setWriteSession(grant);
         return grant;
       } catch (err) {
+        console.error("[fortscan:wallet] connectWriteSession failed", formatErrorLogMeta(err));
         setWalletError(
           err instanceof Error ? err.message : "Failed to connect Honeypot write session"
         );
@@ -772,7 +776,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const requestWriteCall = useCallback(
     async (req: Omit<WriteCallRequest, "writeSessionId">) => {
       let session = writeSession;
-      if (!session || session.chainId !== chainId) {
+      if (
+        !session ||
+        session.chainId !== chainId ||
+        (session.expiresAtMs !== undefined && Date.now() >= session.expiresAtMs)
+      ) {
         session = await connectWriteSession([req.contractAddress]);
         if (!session) throw new Error("Honeypot write session required");
       }

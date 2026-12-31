@@ -15,6 +15,7 @@ import {
   deriveFortAddressFromPubkey,
   FORT_BASE,
   GENESIS_VESTING_CAP,
+  isSupplyBadgeFullyVerified,
   foldChainMetaIntoStateRoot,
   foldCustodyIntoStateRoot,
   foldCustodyNotesIntoStateRoot,
@@ -424,6 +425,50 @@ describe("client-side ML-DSA-65 FinalityCertificate verification (real consensus
     });
     expect(badSupply.valid).toBe(false);
     expect(badSupply.supplyRootMatches).toBe(false);
+
+    // PQ-002: Forged /supply + real FinalityCertificate while getBlock(H) rejects (matchingHeader=null)
+    // MUST fail closed (`valid === false`) and MUST NOT render the green verified badge!
+    const forgedSnapshot = {
+      genesis_initial_minted: "0",
+      validator_rewards_emitted: "0",
+      validator_pending_liabilities: "0",
+      ecosystem_grants_emitted: "0",
+      community_adoption_emitted: "0",
+      grexie_treasury_emitted: (99_000_000n * FORT_BASE).toString(),
+      security_research_emitted: "0",
+      sponsored_transactions_emitted: "0",
+      total_base_fee_burned: "0",
+      total_contract_burned: "0",
+      total_contract_custody: "0",
+      total_priority_tips_paid: "0",
+      legacy_v5_frozen_public_tips: "0",
+      total_emitted: (99_000_000n * FORT_BASE).toString(),
+      issued_net_of_burns: (99_000_000n * FORT_BASE).toString(),
+    };
+    const forgedSv = verifySupplySnapshotClientSide(forgedSnapshot, 4314, "", "");
+    const forgedSvSelfConsistent = verifySupplySnapshotClientSide(
+      forgedSnapshot,
+      4314,
+      forgedSv.computedSupplyRoot,
+      forgedSv.computedSupplyRoot
+    );
+    const certWhenGetBlockRejects = verifyFinalityCertificateClientSide(cert, 4314, roster, {
+      height: 601,
+      genesisHash: MARANAIA_BLOCK_601_HEADER.genesis_hash,
+      blockHeader: null,
+      supplyRoot: forgedSvSelfConsistent.computedSupplyRoot,
+    });
+    expect(certWhenGetBlockRejects.valid).toBe(false);
+    expect(certWhenGetBlockRejects.headerBound).toBe(false);
+    expect(certWhenGetBlockRejects.supplyRootMatches).toBe(false);
+    expect(isSupplyBadgeFullyVerified(forgedSvSelfConsistent, certWhenGetBlockRejects)).toBe(false);
+    expect(
+      isSupplyBadgeFullyVerified(forgedSvSelfConsistent, {
+        valid: true,
+        headerBound: false,
+        supplyRootMatches: false,
+      })
+    ).toBe(false);
   });
 
   it("verifies V15 full state-root folding order and rejects pre-V15 deferred_root", () => {

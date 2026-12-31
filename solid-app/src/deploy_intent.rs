@@ -13,7 +13,7 @@
 
 use crate::auth::{self, AuthContext};
 use crate::db::{self, TABLE_AUTH};
-use crate::{dynamodb, passkey, rpc_fetch_bytes, s3, verify, vfs};
+use crate::{cache, dynamodb, passkey, rpc_fetch_bytes, s3, verify, vfs};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -810,6 +810,8 @@ pub(crate) struct CreateDeployIntentReq<'a> {
     creator_only_init: Option<bool>,
     #[serde(alias = "ttlSeconds")]
     ttl_seconds: Option<u64>,
+    #[serde(default, borrow)]
+    pub(crate) context: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -1405,17 +1407,38 @@ pub fn load_staged_intent_wasm(
     Some((meta.code_hash, meta.code_size, raw_wasm))
 }
 
+fn cache_staged_wasm(intent_id: &str, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > MAX_DEPLOY_WASM_BYTES {
+        return;
+    }
+    let t_now = crate::now_ms();
+    cache::put(cache::CachedEntry {
+        key: format!("staged_wasm:{intent_id}"),
+        status: 200,
+        content_type: "application/wasm".to_string(),
+        cache_control: "no-store".to_string(),
+        body: bytes.to_vec(),
+        expires_at_ms: t_now.saturating_add(60_000),
+    });
+}
+
 fn load_staged_wasm_bytes(intent_id: &str, wasm_rel_path: &str) -> Option<Vec<u8>> {
+    let cache_key = format!("staged_wasm:{intent_id}");
+    if let Some(hit) = cache::get(&cache_key, crate::now_ms()) {
+        return Some(hit.body);
+    }
     if let (Some(ddb), Some(bucket)) =
         (dynamodb::DynamoConfig::from_env(), s3::sources_bucket_from_env())
     {
         if let Ok(Some(bytes)) =
             s3::get_object(&ddb, &bucket, &format!("sources/{wasm_rel_path}"))
         {
+            cache_staged_wasm(intent_id, &bytes);
             return Some(bytes);
         }
     }
     if let Some(bytes) = vfs::read_vfs_file("sources", wasm_rel_path) {
+        cache_staged_wasm(intent_id, &bytes);
         return Some(bytes);
     }
     if let Ok(Some(raw_entry)) =
@@ -1439,6 +1462,7 @@ fn load_staged_wasm_bytes(intent_id: &str, wasm_rel_path: &str) -> Option<Vec<u8
         };
         if let Ok(decoded) = fast_base64_decode(b64_slice) {
             if !decoded.is_empty() {
+                cache_staged_wasm(intent_id, &decoded);
                 return Some(decoded);
             }
         }
@@ -2127,6 +2151,7 @@ pub fn create_deploy_bundle(
                 init_calldata_hex: sreq.init_calldata_hex.clone(),
                 creator_only_init: sreq.creator_only_init,
                 ttl_seconds: Some(ttl_secs),
+                context: None,
             };
             let (st, val) =
                 create_deploy_intent_internal(sub_req, None, auth, public_origin, false);
@@ -3211,5 +3236,46 @@ mod tests {
         assert_eq!(get_st, 200);
         assert!(!fetched["authorize_url"].as_str().unwrap().contains("#cb="));
         assert_eq!(fetched["steps"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn staged_wasm_bytes_use_short_ttl_in_memory_cache() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache::clear();
+        vfs::mock_vfs::clear();
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST");
+        std::env::set_var("SOURCES_S3_BUCKET", "test-intent-bucket");
+
+        let wasm = [0x00u8, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00, 0xca, 0xfe, 0xba, 0xbe];
+        let wasm_c = wasm.to_vec();
+        thread_local! {
+            static S3_GETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        S3_GETS.with(|c| c.set(0));
+        crate::http_client::mock_http::set_handler(move |_, url, _, _| {
+            if url.contains("test-intent-bucket.s3.") {
+                S3_GETS.with(|c| c.set(c.get() + 1));
+                return Ok((200, wasm_c.clone()));
+            }
+            Ok((404, Vec::new()))
+        });
+
+        let iid = "dep_cache_test_01";
+        let rel = format!("deploy-intents/{iid}.wasm");
+        assert_eq!(load_staged_wasm_bytes(iid, &rel).as_deref(), Some(&wasm[..]));
+        assert_eq!(S3_GETS.with(|c| c.get()), 1);
+
+        // Second read hits in-memory short-TTL cache with ZERO S3 calls (`FORTSCAN-004`)
+        assert_eq!(load_staged_wasm_bytes(iid, &rel).as_deref(), Some(&wasm[..]));
+        assert_eq!(S3_GETS.with(|c| c.get()), 1);
+
+        std::env::remove_var("SOURCES_S3_BUCKET");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        crate::http_client::mock_http::clear_handler();
+        cache::clear();
     }
 }

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_arch = "wasm32")]
 use wasi::http::outgoing_handler;
 #[cfg(target_arch = "wasm32")]
-use wasi::http::types::{Fields, Method, OutgoingBody, OutgoingRequest, Scheme};
+use wasi::http::types::{Fields, Method, OutgoingBody, OutgoingRequest, RequestOptions, Scheme};
 #[cfg(target_arch = "wasm32")]
 use wasi::io::streams::StreamError;
 
@@ -17,6 +17,38 @@ pub const MAX_HTTP_RESP_BYTES: usize = 4 * 1024 * 1024;
 /// 4,096-byte upper bound per call (`wasmtime-wasi-io` traps the guest immediately with
 /// `Buffer too large for blocking-write-and-flush (expected at most 4096)` if exceeded).
 pub const MAX_WASI_BLOCKING_WRITE_BYTES: usize = 4096;
+
+pub const DEFAULT_CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
+pub const DEFAULT_FIRST_BYTE_TIMEOUT_NS: u64 = 15_000_000_000;
+pub const DEFAULT_BETWEEN_BYTES_TIMEOUT_NS: u64 = 15_000_000_000;
+
+/// Returns `(connect_ns, first_byte_ns, between_bytes_ns)` applied to WASI `RequestOptions` (`FORTSCAN-005`).
+pub const fn default_wasi_timeouts_ns() -> (u64, u64, u64) {
+    (
+        DEFAULT_CONNECT_TIMEOUT_NS,
+        DEFAULT_FIRST_BYTE_TIMEOUT_NS,
+        DEFAULT_BETWEEN_BYTES_TIMEOUT_NS,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_wasi_request_options_ms(timeout_ms: Option<u64>) -> Result<RequestOptions, String> {
+    let (connect_ns, first_byte_ns, between_bytes_ns) = match timeout_ms {
+        Some(ms) => {
+            let ns = ms.saturating_mul(1_000_000).max(1_000_000);
+            (ns, ns, ns)
+        }
+        None => default_wasi_timeouts_ns(),
+    };
+    let opts = RequestOptions::new();
+    opts.set_connect_timeout(Some(connect_ns))
+        .map_err(|_| "failed to set WASI connect timeout".to_string())?;
+    opts.set_first_byte_timeout(Some(first_byte_ns))
+        .map_err(|_| "failed to set WASI first-byte timeout".to_string())?;
+    opts.set_between_bytes_timeout(Some(between_bytes_ns))
+        .map_err(|_| "failed to set WASI between-bytes timeout".to_string())?;
+    Ok(opts)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedHttpsUrl<'a> {
@@ -268,11 +300,33 @@ pub fn send_request(
     body: Option<&[u8]>,
     max_resp: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    send_request_inner(method_str, url, headers_kv, body, max_resp, None)
+}
+
+pub fn send_request_with_timeout(
+    method_str: &str,
+    url: &str,
+    headers_kv: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_resp: usize,
+    timeout_ms: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    send_request_inner(method_str, url, headers_kv, body, max_resp, Some(timeout_ms))
+}
+
+fn send_request_inner(
+    method_str: &str,
+    url: &str,
+    headers_kv: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_resp: usize,
+    timeout_ms: Option<u64>,
+) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url)?;
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (parsed, max_resp);
+        let _ = (parsed, max_resp, timeout_ms);
         return mock_http::dispatch(method_str, url, headers_kv, body);
     }
 
@@ -281,7 +335,7 @@ pub fn send_request(
         let fields = Fields::new();
         let _ = fields.set(
             &"user-agent".to_string(),
-            &[b"Fortscan/0.8.11 (SolidHosted)".to_vec()],
+            &[concat!("Fortscan/", env!("CARGO_PKG_VERSION"), " (SolidHosted)").as_bytes().to_vec()],
         );
         for (k, v) in headers_kv {
             let _ = fields.set(&k.to_ascii_lowercase(), &[v.as_bytes().to_vec()]);
@@ -319,7 +373,8 @@ pub fn send_request(
             None
         };
 
-        let fut = outgoing_handler::handle(req, None)
+        let opts = build_wasi_request_options_ms(timeout_ms)?;
+        let fut = outgoing_handler::handle(req, Some(opts))
             .map_err(|e| format!("egress tunnel error: {e:?}"))?;
 
         if let (Some(b), Some(ob)) = (body, ob) {
@@ -443,5 +498,13 @@ mod tests {
             assert!(chunks.iter().all(|c| c.len() <= 4096));
             assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), size);
         }
+    }
+
+    #[test]
+    fn configures_non_zero_wasi_request_options_timeouts() {
+        let (connect_ns, first_byte_ns, between_bytes_ns) = default_wasi_timeouts_ns();
+        assert!(connect_ns >= 1_000_000_000);
+        assert!(first_byte_ns >= 1_000_000_000);
+        assert!(between_bytes_ns >= 1_000_000_000);
     }
 }

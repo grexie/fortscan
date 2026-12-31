@@ -13,6 +13,7 @@ import type {
   VerifiedSourceBundle,
 } from "../api/types";
 import { useApp } from "../context/AppContext";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import { CopyButton, HashText } from "../components/CopyButton";
 import { RelativeTime } from "../components/RelativeTime";
 import { PrivacyBadge, StandardPill } from "../components/PrivacyBadge";
@@ -290,6 +291,7 @@ export const ContractDetailPage: React.FC = () => {
       });
       setShieldedHoldings(res);
     } catch (err) {
+      console.error("[fortscan:contract] decryptShieldedHoldings failed", formatErrorLogMeta(err));
       setHoldingsErr(err instanceof Error ? err.message : "Failed to decrypt shielded holdings");
     } finally {
       setDecryptingHoldings(false);
@@ -614,13 +616,19 @@ export const ContractDetailPage: React.FC = () => {
               </div>
 
               {holdingsErr && (
-                <div className="mt-3 rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
+                <div
+                  data-pii="true"
+                  className="ph-no-capture mt-3 rounded-md border border-[#F5C2C7] bg-[#F8D7DA] px-3 py-2 text-[12px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]"
+                >
                   {holdingsErr}
                 </div>
               )}
 
               {shieldedHoldings && (
-                <div className="mt-4 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-4 dark:border-[#1E3A2F] dark:bg-[#10241C]">
+                <div
+                  data-pii="true"
+                  className="ph-no-capture mt-4 rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] p-4 dark:border-[#1E3A2F] dark:bg-[#10241C]"
+                >
                   <div className="text-[12.5px] font-semibold text-[#0F5132] dark:text-[#56D39A]">
                     Isolated Wallet Summary ({shieldedHoldings.matchedNotesCount} matched shielded notes)
                   </div>

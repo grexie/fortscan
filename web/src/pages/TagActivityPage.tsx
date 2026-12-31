@@ -55,12 +55,12 @@ export const TagActivityPage: React.FC = () => {
             <span className="fs-pill-certified">Matched Spent Nullifier</span>
           )}
         </div>
-        <div className="mt-1.5 text-[13px]">
+        <div data-pii="true" className="ph-no-capture mt-1.5 text-[13px]">
           <HashText value={`0x${cleanHex}`} full />
         </div>
       </div>
 
-      <div className="fs-card overflow-hidden">
+      <div data-pii="true" className="fs-card ph-no-capture overflow-hidden">
         <div className="fs-card-header">
           <span className="text-[13px] font-medium text-[#4B5563] dark:text-[#9CA3AF]">
             Contract-Scoped Activity ({activity.length})

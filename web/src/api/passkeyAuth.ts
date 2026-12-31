@@ -298,6 +298,7 @@ export async function approveOAuth(params: {
   state: string;
   code_challenge: string;
   code_challenge_method: string;
+  scope?: string;
 }): Promise<{ redirect_to: string }> {
   const res = await fetch("/oauth/approve", {
     method: "POST",

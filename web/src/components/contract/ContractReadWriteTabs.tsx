@@ -24,6 +24,7 @@ import {
   type AbiMethod,
 } from "../../codec/fip4";
 import { useApp } from "../../context/AppContext";
+import { formatErrorLogMeta } from "../../analytics/consoleSanitizer";
 
 export function buildSafeCurlCommand(rpcUrl: string, address: string, dataHex: string): string {
   const cleanAddr = address.trim().toLowerCase();
@@ -123,6 +124,7 @@ const ReadMethodCard: React.FC<{
       setRawHex(res.output_hex);
       setDecoded(decodeMethodOutputs(method, res.output_hex));
     } catch (err) {
+      console.error("[fortscan:contract] readCall failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Read call reverted");
     } finally {
       setLoading(false);
@@ -151,6 +153,7 @@ const ReadMethodCard: React.FC<{
       setCopiedSnippet(kind);
       setTimeout(() => setCopiedSnippet(null), 1500);
     } catch (err) {
+      console.error("[fortscan:contract] buildSnippet failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Cannot build snippet for invalid arguments");
     }
   };
@@ -240,7 +243,8 @@ const ReadMethodCard: React.FC<{
               value={callerTag}
               onChange={(e) => setCallerTag(e.target.value)}
               placeholder="Optional caller_tag_hex"
-              className="fs-input font-mono text-[12px]"
+              data-pii="true"
+              className="fs-input ph-no-capture font-mono text-[12px]"
             />
             <input
               type="number"
@@ -388,18 +392,14 @@ const WriteMethodCard: React.FC<{
       const attachedBase = attachedFort.trim()
         ? parseUnits(attachedFort.trim(), 18).toString()
         : undefined;
-      const hint: Record<string, string> = {};
-      publicInputs.forEach((p, idx) => {
-        if (inputs[idx]) hint[p.name] = inputs[idx];
-      });
       const res = await requestWriteCall({
+        chainId,
         contractAddress: address,
         methodSignature: sig,
         selectorHex: selHex,
         calldataHex: argsOnlyHex,
         attachedFortBaseUnits: attachedBase,
         l2CircuitId: method.l2CircuitId,
-        privateWitnessHint: hint,
       });
       setReceipt({ txHash: res.txHash, status: res.status });
       void (async () => {
@@ -417,6 +417,7 @@ const WriteMethodCard: React.FC<{
         }
       })();
     } catch (err) {
+      console.error("[fortscan:contract] writeCall failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Write request cancelled or rejected");
     } finally {
       setSubmitting(false);

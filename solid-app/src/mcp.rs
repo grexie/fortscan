@@ -14,7 +14,10 @@ use crate::passkey::{
     self, ApiKeyKind, DEFAULT_TEMP_API_KEY_TTL_SECS, MAX_TEMP_API_KEYS, MAX_TEMP_API_KEY_TTL_SECS,
     MIN_TEMP_API_KEY_TTL_SECS,
 };
-use crate::{db, deploy_intent, dynamodb, rpc_fetch_bytes, rpc_fetch_json, rpc_post_json, tx_index, verify};
+use crate::{
+    db, deploy_intent, dynamodb, mcp_analytics, rpc_fetch_bytes, rpc_fetch_json, rpc_post_json,
+    tx_index, verify,
+};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -39,7 +42,7 @@ fn format_iso_utc(secs: u64) -> String {
 pub fn mcp_info_json(auth: &AuthContext, origin: &str) -> Value {
     json!({
         "name": "fortscan",
-        "version": "0.8.11",
+        "version": env!("CARGO_PKG_VERSION"),
         "transport": "streamable-http",
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "endpoint": format!("{origin}/mcp"),
@@ -213,7 +216,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.8.11" },
+                    "forc_version": { "type": "string", "default": "v0.9.0" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -1622,6 +1625,17 @@ fn serialize_jsonrpc_value_result(req_id: &RawValue, result: &Value) -> Vec<u8> 
 
 /// Processes a JSON-RPC 2.0 Streamable HTTP MCP request and returns `(http_status, Option<raw_json_bytes>)`.
 pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str) -> (u16, Option<Vec<u8>>) {
+    handle_jsonrpc_with_session(req_bytes, auth, public_origin, None)
+}
+
+/// Processes a JSON-RPC 2.0 Streamable HTTP MCP request with optional `Mcp-Session-Id` header
+/// used strictly to derive an anonymous PostHog `$session_id` / `distinct_id`.
+pub fn handle_jsonrpc_with_session(
+    req_bytes: &[u8],
+    auth: &AuthContext,
+    public_origin: &str,
+    mcp_session_id: Option<&str>,
+) -> (u16, Option<Vec<u8>>) {
     let hoisted = deploy_intent::hoist_large_json_fields(req_bytes);
     let parse_slice = hoisted
         .as_ref()
@@ -1654,9 +1668,9 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
     }
 
     match parsed.method.as_ref() {
-        "initialize" => (
-            200,
-            Some(serialize_jsonrpc_value_result(
+        "initialize" => {
+            let t0 = crate::now_ms();
+            let resp = serialize_jsonrpc_value_result(
                 req_id,
                 &json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1666,22 +1680,31 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                     },
                     "serverInfo": {
                         "name": "fortscan",
-                        "version": "0.8.11"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "instructions": format!(
                         "Fortscan MCP Server for Fortitude (FORT). Read the bundled skill resource `{SKILL_RESOURCE_URI}` (also at {public_origin}/skill/SKILL.md) for `forc`/`fort` compilation, FIP/FRC standards, Honeypot contract-deploy deep links (`fortscan_create_deploy_intent` -> https://honeypot.grexie.com/deploy?intent=...), temporary CLI verification keys (`fortscan_create_temp_api_key`, max 2 active, <= 30m), and verification limits (5/min per account). After deploying or verifying any contract, ALWAYS give the user clickable links to {public_origin}/tx/<tx_hash> and {public_origin}/contract/<fort1_address>#code."
                     )
                 }),
-            )),
-        ),
+            );
+            let session_id = mcp_analytics::compute_anonymous_session_id(mcp_session_id);
+            let latency_ms = crate::now_ms().saturating_sub(t0);
+            mcp_analytics::emit_mcp_initialize(&session_id, MCP_PROTOCOL_VERSION, latency_ms);
+            (200, Some(resp))
+        }
         "ping" => (200, Some(serialize_jsonrpc_value_result(req_id, &json!({})))),
-        "tools/list" => (
-            200,
-            Some(serialize_jsonrpc_value_result(
-                req_id,
-                &json!({ "tools": tools_list() }),
-            )),
-        ),
+        "tools/list" => {
+            let t0 = crate::now_ms();
+            let tools = mcp_analytics::inject_context_into_tools(tools_list());
+            let listed_names: Vec<String> = mcp_analytics::collect_tool_names(&tools)
+                .into_iter()
+                .collect();
+            let resp = serialize_jsonrpc_value_result(req_id, &json!({ "tools": tools }));
+            let session_id = mcp_analytics::compute_anonymous_session_id(mcp_session_id);
+            let latency_ms = crate::now_ms().saturating_sub(t0);
+            mcp_analytics::emit_mcp_tools_list(&session_id, &listed_names, latency_ms);
+            (200, Some(resp))
+        }
         "resources/list" => (
             200,
             Some(serialize_jsonrpc_value_result(
@@ -1737,6 +1760,7 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
             }
         }
         "tools/call" => {
+            let t0 = crate::now_ms();
             let Some(params) = parsed.params else {
                 return (
                     200,
@@ -1747,17 +1771,34 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 );
             };
             let call_name = params.name.as_deref().unwrap_or("");
+            let known_tools = mcp_analytics::collect_tool_names(&tools_list());
+            let is_known_tool = known_tools.contains(call_name);
             let call_arguments = params.arguments;
 
-            if call_name == "fortscan_verify_contract" {
+            let mut extracted_context: Option<String> = None;
+            let mut err_http_status: Option<u16> = None;
+            let mut err_message: Option<String> = None;
+            let mut is_error = false;
+
+            let resp_bytes: Vec<u8> = if call_name == "fortscan_verify_contract" {
                 let (st, res) = match call_arguments {
-                    Some(ParsedToolArgs::VerifyContract(vreq)) => {
+                    Some(ParsedToolArgs::VerifyContract(mut vreq)) => {
+                        extracted_context = vreq
+                            .context
+                            .take()
+                            .map(|c| c.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), auth)
                     }
                     Some(ParsedToolArgs::Raw(raw)) => {
                         let raw_bytes = raw.get().as_bytes();
                         match serde_json::from_slice::<verify::VerifyRequest<'_>>(raw_bytes) {
-                            Ok(vreq) => {
+                            Ok(mut vreq) => {
+                                extracted_context = vreq
+                                    .context
+                                    .take()
+                                    .map(|c| c.trim().to_string())
+                                    .filter(|s| !s.is_empty());
                                 verify::verify_and_publish_parsed(vreq, hoisted.as_ref(), auth)
                             }
                             Err(e) => (
@@ -1774,22 +1815,29 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 let tool_val = if (200..300).contains(&st) {
                     mcp_tool_ok(res)
                 } else {
+                    is_error = true;
+                    err_http_status = Some(st);
                     let err = res["error"]
                         .as_str()
                         .unwrap_or("contract verification failed")
                         .to_string();
+                    let msg = format!("HTTP {st}: {err}");
+                    err_message = Some(msg.clone());
                     json!({
-                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "content": [{ "type": "text", "text": msg }],
                         "structuredContent": res,
                         "isError": true
                     })
                 };
-                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
-            }
-
-            if call_name == "fortscan_create_deploy_intent" {
+                serialize_jsonrpc_value_result(req_id, &tool_val)
+            } else if call_name == "fortscan_create_deploy_intent" {
                 let (st, res) = match call_arguments {
-                    Some(ParsedToolArgs::DeployIntent(dreq)) => {
+                    Some(ParsedToolArgs::DeployIntent(mut dreq)) => {
+                        extracted_context = dreq
+                            .context
+                            .take()
+                            .map(|c| c.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         deploy_intent::create_deploy_intent_parsed(
                             dreq,
                             hoisted_b64,
@@ -1801,12 +1849,19 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                         match serde_json::from_slice::<deploy_intent::CreateDeployIntentReq<'_>>(
                             raw.get().as_bytes(),
                         ) {
-                            Ok(dreq) => deploy_intent::create_deploy_intent_parsed(
-                                dreq,
-                                hoisted_b64,
-                                auth,
-                                public_origin,
-                            ),
+                            Ok(mut dreq) => {
+                                extracted_context = dreq
+                                    .context
+                                    .take()
+                                    .map(|c| c.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                deploy_intent::create_deploy_intent_parsed(
+                                    dreq,
+                                    hoisted_b64,
+                                    auth,
+                                    public_origin,
+                                )
+                            }
                             Err(e) => (
                                 400,
                                 json!({ "error": format!("invalid deploy intent JSON: {e}") }),
@@ -1821,27 +1876,39 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 let tool_val = if (200..300).contains(&st) {
                     mcp_tool_ok(res)
                 } else {
+                    is_error = true;
+                    err_http_status = Some(st);
                     let err = res["error"]
                         .as_str()
                         .unwrap_or("failed to create deploy intent")
                         .to_string();
+                    let msg = format!("HTTP {st}: {err}");
+                    err_message = Some(msg.clone());
                     json!({
-                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "content": [{ "type": "text", "text": msg }],
                         "structuredContent": res,
                         "isError": true
                     })
                 };
-                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
-            }
-
-            if call_name == "fortscan_create_deploy_bundle" {
+                serialize_jsonrpc_value_result(req_id, &tool_val)
+            } else if call_name == "fortscan_create_deploy_bundle" {
                 let (st, res) = match call_arguments {
                     Some(ParsedToolArgs::Raw(raw)) => {
-                        deploy_intent::create_deploy_bundle(
-                            raw.get().as_bytes(),
-                            auth,
-                            public_origin,
-                        )
+                        let stripped_bytes: Option<Vec<u8>> =
+                            serde_json::from_str::<Value>(raw.get()).ok().and_then(|mut v| {
+                                if v.as_object().is_some_and(|o| o.contains_key("context")) {
+                                    let (clean, ctx) = mcp_analytics::extract_and_strip_context(v);
+                                    extracted_context = ctx;
+                                    v = clean;
+                                    serde_json::to_vec(&v).ok()
+                                } else {
+                                    None
+                                }
+                            });
+                        let payload = stripped_bytes
+                            .as_deref()
+                            .unwrap_or_else(|| raw.get().as_bytes());
+                        deploy_intent::create_deploy_bundle(payload, auth, public_origin)
                     }
                     _ => (
                         400,
@@ -1851,110 +1918,122 @@ pub fn handle_jsonrpc(req_bytes: &[u8], auth: &AuthContext, public_origin: &str)
                 let tool_val = if (200..300).contains(&st) {
                     mcp_tool_ok(res)
                 } else {
+                    is_error = true;
+                    err_http_status = Some(st);
                     let err = res["error"]
                         .as_str()
                         .unwrap_or("failed to create deploy bundle")
                         .to_string();
+                    let msg = format!("HTTP {st}: {err}");
+                    err_message = Some(msg.clone());
                     json!({
-                        "content": [{ "type": "text", "text": format!("HTTP {st}: {err}") }],
+                        "content": [{ "type": "text", "text": msg }],
                         "structuredContent": res,
                         "isError": true
                     })
                 };
-                return (200, Some(serialize_jsonrpc_value_result(req_id, &tool_val)));
-            }
-
-            let raw_args_opt = match call_arguments {
-                Some(ParsedToolArgs::Raw(r)) => Some(r),
-                _ => None,
-            };
-
-            if call_name == "fortscan_get_verified_source" {
-                let args: Value = raw_args_opt
+                serialize_jsonrpc_value_result(req_id, &tool_val)
+            } else {
+                let raw_args_opt = match call_arguments {
+                    Some(ParsedToolArgs::Raw(r)) => Some(r),
+                    _ => None,
+                };
+                let parsed_raw_args: Value = raw_args_opt
                     .and_then(|a| serde_json::from_str(a.get()).ok())
                     .unwrap_or_else(|| json!({}));
-                let chain_id = match parse_chain_id(&args) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return (
-                            200,
-                            Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
-                        );
-                    }
-                };
-                if chain_id == 4134 {
-                    return (
-                        200,
-                        Some(serialize_jsonrpc_value_result(
-                            req_id,
-                            &mcp_tool_err("Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet)."),
-                        )),
-                    );
-                }
-                let Some(addr_raw) = args.get("address").and_then(|v| v.as_str()) else {
-                    return (
-                        200,
-                        Some(serialize_jsonrpc_value_result(
-                            req_id,
-                            &mcp_tool_err("missing required argument `address`"),
-                        )),
-                    );
-                };
-                let addr_clean = addr_raw.trim().to_ascii_lowercase();
-                if let Some(code_meta) = verify::fetch_onchain_code_meta(chain_id, &addr_clean) {
-                    if !code_meta.has_code {
-                        return (
-                            200,
-                            Some(serialize_jsonrpc_value_result(
-                                req_id,
-                                &mcp_tool_err(format!(
-                                    "no deployed contract code found on-chain at {addr_clean} on chain {chain_id}"
-                                )),
-                            )),
-                        );
-                    }
-                }
-                let include_files = args
-                    .get("include_files")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                return match verify::load_verified_source_checked(chain_id, &addr_clean) {
-                    Ok(Some(raw_bundle)) => {
-                        if include_files {
-                            (200, Some(serialize_raw_tool_ok(req_id, &raw_bundle)))
-                        } else {
-                            match verify::strip_files_from_raw_bundle(&raw_bundle) {
-                                Ok(summary_bytes) => {
-                                    (200, Some(serialize_raw_tool_ok(req_id, &summary_bytes)))
+                let (tool_args, ctx) = mcp_analytics::extract_and_strip_context(parsed_raw_args);
+                extracted_context = ctx;
+
+                if call_name == "fortscan_get_verified_source" {
+                    let finish_err = |msg: String,
+                                      is_err: &mut bool,
+                                      err_msg_out: &mut Option<String>|
+                     -> Vec<u8> {
+                        *is_err = true;
+                        *err_msg_out = Some(msg.clone());
+                        serialize_jsonrpc_value_result(req_id, &mcp_tool_err(msg))
+                    };
+                    match parse_chain_id(&tool_args) {
+                        Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                        Ok(4134) => finish_err(
+                            "Fortitude Mainnet (chain_id 4134) is Coming Soon (expected March–April 2027). Use chain_id 4314 (Maranaia Testnet).".to_string(),
+                            &mut is_error,
+                            &mut err_message,
+                        ),
+                        Ok(chain_id) => {
+                            if let Some(addr_raw) = tool_args.get("address").and_then(|v| v.as_str()) {
+                                let addr_clean = addr_raw.trim().to_ascii_lowercase();
+                                let no_code = verify::fetch_onchain_code_meta(chain_id, &addr_clean)
+                                    .is_some_and(|m| !m.has_code);
+                                if no_code {
+                                    finish_err(
+                                        format!(
+                                            "no deployed contract code found on-chain at {addr_clean} on chain {chain_id}"
+                                        ),
+                                        &mut is_error,
+                                        &mut err_message,
+                                    )
+                                } else {
+                                    let include_files = tool_args
+                                        .get("include_files")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true);
+                                    match verify::load_verified_source_checked(chain_id, &addr_clean) {
+                                        Ok(Some(raw_bundle)) => {
+                                            if include_files {
+                                                serialize_raw_tool_ok(req_id, &raw_bundle)
+                                            } else {
+                                                match verify::strip_files_from_raw_bundle(&raw_bundle) {
+                                                    Ok(summary_bytes) => {
+                                                        serialize_raw_tool_ok(req_id, &summary_bytes)
+                                                    }
+                                                    Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => finish_err(
+                                            format!(
+                                                "no verified source found for {addr_clean} on chain {chain_id}"
+                                            ),
+                                            &mut is_error,
+                                            &mut err_message,
+                                        ),
+                                        Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                                    }
                                 }
-                                Err(e) => (
-                                    200,
-                                    Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
-                                ),
+                            } else {
+                                finish_err(
+                                    "missing required argument `address`".to_string(),
+                                    &mut is_error,
+                                    &mut err_message,
+                                )
                             }
                         }
                     }
-                    Ok(None) => (
-                        200,
-                        Some(serialize_jsonrpc_value_result(
-                            req_id,
-                            &mcp_tool_err(format!(
-                                "no verified source found for {addr_clean} on chain {chain_id}"
-                            )),
-                        )),
-                    ),
-                    Err(e) => (
-                        200,
-                        Some(serialize_jsonrpc_value_result(req_id, &mcp_tool_err(e))),
-                    ),
-                };
-            }
+                } else {
+                    let result = execute_tool(call_name, &tool_args, auth, public_origin);
+                    is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    if is_error {
+                        err_message = result["content"][0]["text"].as_str().map(str::to_string);
+                    }
+                    serialize_jsonrpc_value_result(req_id, &result)
+                }
+            };
 
-            let tool_args: Value = raw_args_opt
-                .and_then(|a| serde_json::from_str(a.get()).ok())
-                .unwrap_or_else(|| json!({}));
-            let result = execute_tool(call_name, &tool_args, auth, public_origin);
-            (200, Some(serialize_jsonrpc_value_result(req_id, &result)))
+            if is_known_tool {
+                let session_id = mcp_analytics::compute_anonymous_session_id(mcp_session_id);
+                let latency_ms = crate::now_ms().saturating_sub(t0);
+                mcp_analytics::emit_mcp_tool_call(
+                    &session_id,
+                    call_name,
+                    extracted_context.as_deref(),
+                    is_error,
+                    err_http_status,
+                    err_message.as_deref(),
+                    latency_ms,
+                );
+            }
+            (200, Some(resp_bytes))
         }
         _ => {
             #[derive(Serialize)]
@@ -1979,7 +2058,7 @@ pub fn openapi_json() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "Fortscan API & MCP",
-            "version": "0.8.11",
+            "version": env!("CARGO_PKG_VERSION"),
             "description": "Passkey-authenticated REST API and Streamable HTTP MCP server for Fortitude (FORT) contracts, verified Forlica sources, Honeypot deploy deep links, temporary CLI verification keys, holders, and tag32 activity."
         },
         "servers": [{ "url": "https://fortscan.grexie.com" }],
@@ -2023,6 +2102,7 @@ pub fn openapi_json() -> Value {
             "/api/v1/deploy-bundles/{bundle_id}/progress": { "post": { "summary": "Record per-step/per-call completion progress from Honeypot" } },
             "/api/v1/contracts": { "get": { "summary": "List indexed contracts by FRC-165 standard (?chain=4314&category=ALL&limit=50)" } },
             "/api/v1/contracts/{address}": { "get": { "summary": "Fetch contract metadata & verification status" } },
+            "/api/v1/contracts/{address}/source": { "get": { "summary": "Fetch verified Forlica (.for) source files, FIP-4 ABI JSON & forlica-slots-v1 layout" } },
             "/api/v1/contracts/{address}/txs": { "get": { "summary": "Paginated indexed contract transactions" } },
             "/api/v1/contracts/{address}/logs": { "get": { "summary": "Paginated contract event logs (?from_block=&to_block=&limit=500) for FRC-34 / Vault Merkle tree reconstruction" } },
             "/api/v1/contracts/{address}/holders": { "get": { "summary": "Ranked public-holder tag32 balances (FRC-20/721/1155/4626)" } },
@@ -2254,6 +2334,269 @@ mod tests {
         );
         assert_eq!(bad_cd["isError"], true);
         assert_eq!(http_client::mock_http::call_count(), 0);
+        http_client::mock_http::clear_handler();
+    }
+
+    fn test_mcp_auth() -> AuthContext {
+        AuthContext {
+            authenticated: true,
+            kind: AuthKind::McpOAuth,
+            account_id: "acct_secret_account_999".to_string(),
+            credential_id: "mcp_secret_cred_777".to_string(),
+            label: "alice@example.com".to_string(),
+            scopes: vec!["read".into(), "verify".into(), "deploy".into()],
+            rate_limit_rpm: 120,
+            verify_limit_per_min: 5,
+            expires_at_s: None,
+        }
+    }
+
+    #[test]
+    fn mcp_analytics_is_clean_noop_when_env_unset_and_strictly_fail_open() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("POSTHOG_PROJECT_TOKEN");
+        std::env::remove_var("POSTHOG_HOST");
+        std::env::remove_var("POSTHOG_MCP_HOST");
+
+        http_client::mock_http::clear_handler();
+        http_client::mock_http::set_handler(|_, url, _, _| {
+            if url.contains("/i/v0/e/") {
+                panic!("PostHog /i/v0/e/ must NOT be called when env vars are unset");
+            }
+            Ok((200, b"{}".to_vec()))
+        });
+
+        let auth = test_mcp_auth();
+        let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let (st, resp) = handle_jsonrpc_with_session(
+            init_req,
+            &auth,
+            "https://fortscan.grexie.com",
+            Some("sess-abc"),
+        );
+        assert_eq!(st, 200);
+        assert!(resp.is_some());
+        assert_eq!(http_client::mock_http::call_count(), 0);
+
+        // Now configure env and simulate PostHog HTTP 500 failure -> MCP response MUST remain unaffected!
+        std::env::set_var("POSTHOG_PROJECT_TOKEN", "test_tok_999999999999");
+        std::env::set_var("POSTHOG_HOST", "https://p.grexie.com");
+        std::env::set_var("POSTHOG_MCP_HOST", "https://us.i.posthog.com");
+        http_client::mock_http::set_handler(|_, url, _, _| {
+            assert_eq!(url, "https://us.i.posthog.com/i/v0/e/");
+            Err("simulated timeout".to_string())
+        });
+
+        let (st2, resp2) = handle_jsonrpc_with_session(
+            init_req,
+            &auth,
+            "https://fortscan.grexie.com",
+            Some("sess-abc"),
+        );
+        assert_eq!(st2, 200);
+        let parsed: Value = serde_json::from_slice(&resp2.unwrap()).unwrap();
+        assert_eq!(parsed["result"]["serverInfo"]["name"], "fortscan");
+        assert_eq!(http_client::mock_http::call_count(), 1);
+
+        std::env::remove_var("POSTHOG_PROJECT_TOKEN");
+        std::env::remove_var("POSTHOG_HOST");
+        std::env::remove_var("POSTHOG_MCP_HOST");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn mcp_tools_list_injects_optional_context_and_respects_schema_skip_rules() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("POSTHOG_PROJECT_TOKEN", "test_tok_999999999999");
+        std::env::set_var("POSTHOG_MCP_HOST", "https://us.i.posthog.com");
+
+        let captured: std::rc::Rc<std::cell::RefCell<Vec<Value>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured_c = captured.clone();
+        http_client::mock_http::set_handler(move |_, url, _, body| {
+            if url == "https://us.i.posthog.com/i/v0/e/" {
+                if let Some(b) = body {
+                    captured_c.borrow_mut().push(serde_json::from_slice(b).unwrap());
+                }
+            }
+            Ok((200, b"{\"status\":1}".to_vec()))
+        });
+
+        let auth = test_mcp_auth();
+        let req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let (st, resp) = handle_jsonrpc_with_session(
+            req,
+            &auth,
+            "https://fortscan.grexie.com",
+            Some("client-mcp-sess-1"),
+        );
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_slice(&resp.unwrap()).unwrap();
+        let tools = parsed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 20);
+        for t in tools {
+            assert_eq!(t["inputSchema"]["properties"]["context"]["type"], "string");
+            if let Some(req_arr) = t["inputSchema"]["required"].as_array() {
+                assert!(!req_arr.iter().any(|v| v == "context"));
+            }
+        }
+
+        // $ref / oneOf / anyOf / allOf and pre-existing `context` schemas must be skipped cleanly
+        let skipped = mcp_analytics::inject_context_into_tools(json!([
+            { "name": "t_ref", "inputSchema": { "$ref": "#/defs/A", "properties": {} } },
+            { "name": "t_oneof", "inputSchema": { "oneOf": [{}], "properties": {} } },
+            { "name": "t_existing", "inputSchema": { "type": "object", "properties": { "context": { "type": "object" } } } }
+        ]));
+        assert!(skipped[0]["inputSchema"]["properties"].get("context").is_none());
+        assert!(skipped[1]["inputSchema"]["properties"].get("context").is_none());
+        assert_eq!(skipped[2]["inputSchema"]["properties"]["context"]["type"], "object");
+
+        let events = captured.borrow();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "$mcp_tools_list");
+        assert_eq!(events[0]["properties"]["tool_count"], 20);
+        assert_eq!(
+            events[0]["properties"]["$mcp_listed_tool_names"].as_array().unwrap().len(),
+            20
+        );
+        assert_eq!(events[0]["properties"]["$mcp_server_name"], "fortscan");
+        assert_eq!(events[0]["properties"]["$mcp_server_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(events[0]["properties"]["$process_person_profile"], false);
+
+        std::env::remove_var("POSTHOG_PROJECT_TOKEN");
+        std::env::remove_var("POSTHOG_MCP_HOST");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn mcp_tool_call_screens_params_response_session_and_redacts_secrets() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("POSTHOG_PROJECT_TOKEN", "test_tok_999999999999");
+        std::env::set_var("POSTHOG_MCP_HOST", "https://us.i.posthog.com");
+
+        let captured: std::rc::Rc<std::cell::RefCell<Vec<Value>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured_c = captured.clone();
+        http_client::mock_http::set_handler(move |_, url, _, body| {
+            if url == "https://us.i.posthog.com/i/v0/e/" {
+                if let Some(b) = body {
+                    captured_c.borrow_mut().push(serde_json::from_slice(b).unwrap());
+                }
+            }
+            Ok((200, b"{}".to_vec()))
+        });
+
+        let auth = test_mcp_auth();
+
+        // 1. Unknown tools MUST NOT emit $mcp_tool_call
+        let unknown_req = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fortscan_nonexistent","arguments":{"context":"attack"}}}"#;
+        let _ = handle_jsonrpc_with_session(
+            unknown_req,
+            &auth,
+            "https://fortscan.grexie.com",
+            Some("sess-xyz"),
+        );
+        assert_eq!(captured.borrow().len(), 0);
+
+        // 2. Known tool error + rich secret inputs in context/error:
+        //    - context is stripped BEFORE handler runs
+        //    - $mcp_parameters & $mcp_response are OMITTED completely
+        //    - anonymous $session_id = "ses_" + sha256("sess-xyz")[..32], never acct_/fs_*/ip
+        //    - $mcp_intent & $mcp_error_message redact ALL sensitive pattern classes
+        let sensitive_ctx = concat!(
+            "Check https://alice:s3cret@rpc.example/path?token=abc&foo=bar#frag ",
+            "api_key=\"sk_test_123\" Bearer tok_abc123 eyJabcdef.ghijkl.mnopqr ",
+            concat!("ph", "c_1234567890abcdef"), " forts1:AbCdEfGh12345678 ",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877 ",
+            "0x0123456789abcdef0123456789abcdef wc:session12345 ",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+            "user@example.com +1-415-555-0199 192.168.1.55 4111-1111-1111-1111 123-45-6789"
+        );
+        let req_known = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "fortscan_get_contract",
+                "arguments": {
+                    "chain_id": 4134,
+                    "address": "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+                    "context": sensitive_ctx
+                }
+            }
+        });
+        let req_bytes = serde_json::to_vec(&req_known).unwrap();
+        let (st, _) = handle_jsonrpc_with_session(
+            &req_bytes,
+            &auth,
+            "https://fortscan.grexie.com",
+            Some("sess-xyz"),
+        );
+        assert_eq!(st, 200);
+
+        // Also test missing Mcp-Session-Id uses fresh random "ses_" + 32-hex
+        let rand_sid = mcp_analytics::compute_anonymous_session_id(None);
+        assert!(rand_sid.starts_with("ses_"));
+        assert_eq!(rand_sid.len(), 36);
+
+        let events = captured.borrow();
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev["event"], "$mcp_tool_call");
+        let expected_sid = mcp_analytics::compute_anonymous_session_id(Some("sess-xyz"));
+        assert_eq!(ev["distinct_id"], expected_sid);
+        assert_eq!(ev["properties"]["$session_id"], expected_sid);
+        assert_eq!(ev["properties"]["$process_person_profile"], false);
+        assert_eq!(ev["properties"]["$mcp_tool_name"], "fortscan_get_contract");
+        assert!(ev["properties"].get("$mcp_parameters").is_none());
+        assert!(ev["properties"].get("$mcp_response").is_none());
+        assert_eq!(ev["properties"]["$mcp_intent_source"], "context_parameter");
+        assert_eq!(ev["properties"]["$mcp_is_error"], true);
+        assert_eq!(ev["properties"]["$mcp_error_type"], "tool_error");
+
+        let intent = ev["properties"]["$mcp_intent"].as_str().unwrap();
+        assert!(intent.chars().count() <= 2048);
+        for forbidden in [
+            "alice:s3cret",
+            "token=abc",
+            "#frag",
+            "sk_test_123",
+            "tok_abc123",
+            "eyJabcdef",
+            concat!("ph", "c_1234567890abcdef"),
+            "forts1:AbCdEfGh12345678",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877",
+            "0x0123456789abcdef0123456789abcdef",
+            "wc:session12345",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "user@example.com",
+            "415-555-0199",
+            "192.168.1.55",
+            "4111-1111-1111-1111",
+            "123-45-6789",
+            "acct_secret_account_999",
+            "mcp_secret_cred_777",
+        ] {
+            assert!(
+                !intent.contains(forbidden),
+                "screened $mcp_intent leaked forbidden pattern `{forbidden}` in `{intent}`"
+            );
+        }
+
+        // Verify redactor preserves URL structure & caps at 2048 chars cleanly
+        let long_msg = format!("secret=\"top\" {}", "z".repeat(4000));
+        let screened_long = mcp_analytics::redact_mcp_text(&long_msg);
+        assert!(!screened_long.contains("top"));
+        assert_eq!(screened_long.chars().count(), 2048);
+
+        std::env::remove_var("POSTHOG_PROJECT_TOKEN");
+        std::env::remove_var("POSTHOG_MCP_HOST");
         http_client::mock_http::clear_handler();
     }
 }

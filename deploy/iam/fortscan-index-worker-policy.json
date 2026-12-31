@@ -14,10 +14,10 @@
         "dynamodb:UpdateItem"
       ],
       "Resource": [
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_*",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_*/index/*",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_*",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_*/index/*"
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4314_*",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4314_*/index/*",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4134_*",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4134_*/index/*"
       ]
     }
   ]

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ALLOWED_WALLET_ORIGINS,
@@ -6,11 +8,13 @@ import {
   DecryptNotesParamsSchema,
   DecryptedContractActivityViewSchema,
   DecryptedNoteViewSchema,
+  DEFAULT_WRITE_TTL_SECONDS,
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   WriteCallRequestSchema,
   WriteSessionGrantSchema,
   computeFip4SelectorHex,
+  decodeFip4CalldataArgs,
   redactContractActivityForExplorer,
   redactNoteViewForExplorer,
 } from "./index.js";
@@ -238,7 +242,19 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     ).toBe(false);
   });
 
-  it("validates WriteCallRequest contract address and 4-byte FIP-4 selector parity (FORTSCAN-002)", () => {
+  it("validates WriteCallRequest contract address, chainId, calldataHex decoding, and 4-byte FIP-4 selector parity (FORTSCAN-002, INTERCHAIN-002)", () => {
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "transfer(tag32,uint256)",
+        selectorHex: "0x3b1f033a",
+        calldataHex: "0x" + makeHex(64),
+      }).success
+    ).toBe(true);
+
+    // Rejects missing or unsupported chainId (INTERCHAIN-002)
     expect(
       WriteCallRequestSchema.safeParse({
         writeSessionId: "ws_12345678",
@@ -247,12 +263,64 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
         selectorHex: "0x3b1f033a",
         calldataHex: "0x" + makeHex(64),
       }).success
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 1,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "transfer(tag32,uint256)",
+        selectorHex: "0x3b1f033a",
+        calldataHex: "0x" + makeHex(64),
+      }).success
+    ).toBe(false);
+
+    // Rejects truncated or extra-byte calldataHex (INTERCHAIN-002)
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "transfer(tag32,uint256)",
+        selectorHex: "0x3b1f033a",
+        calldataHex: "0x" + makeHex(63),
+      }).success
+    ).toBe(false);
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "transfer(tag32,uint256)",
+        selectorHex: "0x3b1f033a",
+        calldataHex: "0x" + makeHex(65),
+      }).success
+    ).toBe(false);
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "pause(bool)",
+        selectorHex: computeFip4SelectorHex("pause(bool)"),
+        calldataHex: "0x02", // invalid bool byte
+      }).success
+    ).toBe(false);
+
+    // Locally decodes canonical FIP-4 calldata args
+    const decoded = decodeFip4CalldataArgs(
+      "transfer(tag32,uint256)",
+      "0x" + "11".repeat(32) + "01" + "00".repeat(31)
+    );
+    expect(decoded).toHaveLength(2);
+    expect(decoded[0].formatted).toBe("0x" + "11".repeat(32));
+    expect(decoded[1].formatted).toBe("1");
 
     // Rejects spoofed selector claiming to be claimAirdrop(tag32,uint256) with transfer's selector
     expect(
       WriteCallRequestSchema.safeParse({
         writeSessionId: "ws_12345678",
+        chainId: 4314,
         contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
         methodSignature: "claimAirdrop(tag32,uint256)",
         selectorHex: "0x3b1f033a",
@@ -276,6 +344,7 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
       expect(
         WriteCallRequestSchema.safeParse({
           writeSessionId: "ws_12345678",
+          chainId: 4314,
           contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
           methodSignature: badSig,
           selectorHex: "0x3b1f033a",
@@ -295,15 +364,19 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     expect(computeFip4SelectorHex("batch((uint256,u8)[][])")).not.toBe(
       computeFip4SelectorHex("batch((uint256,u8)[])")
     );
+    // 1 outer element, 1 inner element: u16le(1) || u16le(1) || u256(1) || u8(7)
+    const valid2dBatchCalldata = "0x01000100" + "01" + "00".repeat(31) + "07";
     expect(
       WriteCallRequestSchema.safeParse({
         writeSessionId: "ws_12345678",
+        chainId: 4314,
         contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
         methodSignature: "batch((uint256,u8)[][])",
         selectorHex: computeFip4SelectorHex("batch((uint256,u8)[][])"),
-        calldataHex: "0x" + makeHex(64),
+        calldataHex: valid2dBatchCalldata,
       }).success
     ).toBe(true);
+    expect(DEFAULT_WRITE_TTL_SECONDS).toBe(900);
   });
 
   it("rejects cross-contract callerTagByContract on WriteSessionGrant and pins single Honeypot origin (EXPLORER-006)", () => {
@@ -327,5 +400,20 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
         },
       }).success
     ).toBe(false);
+  });
+
+  it("OracleBridge never renders privateWitnessHint as verified decoded arguments and enforces ev.source, single bridge_init, chainId, and TTL (INTERCHAIN-002)", () => {
+    const bridgePath = path.resolve(
+      import.meta.dirname,
+      "../../../deploy/honeypot-oracle-bridge/OracleBridge.tsx"
+    );
+    const src = readFileSync(bridgePath, "utf8");
+    expect(src).not.toContain("pendingWrite.req.privateWitnessHint");
+    expect(src).not.toContain("Decoded Arguments Preview:");
+    expect(src).toContain("decodeFip4CalldataArgs");
+    expect(src).toContain("ev.source !== window.opener");
+    expect(src).toContain("if (initialized) return");
+    expect(src).toContain("p.chainId !== active.grant.chainId");
+    expect(src).toContain("DEFAULT_WRITE_TTL_SECONDS");
   });
 });

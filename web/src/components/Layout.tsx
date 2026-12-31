@@ -183,7 +183,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             <button
               type="button"
               onClick={() => setWalletModalOpen(true)}
-              className="inline-flex h-[34px] items-center gap-2 rounded-lg bg-[#111113] px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7]"
+              data-pii="true"
+              className="ph-no-capture inline-flex h-[34px] items-center gap-2 rounded-lg bg-[#111113] px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:text-[#111113] dark:hover:bg-[#E4E4E7]"
             >
               {viewSession
                 ? writeSession
@@ -360,7 +361,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           onClick={() => setWalletModalOpen(false)}
         >
           <div
-            className="fs-card w-full max-w-lg overflow-hidden"
+            data-pii="true"
+            className="fs-card ph-no-capture w-full max-w-lg overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="fs-card-header">

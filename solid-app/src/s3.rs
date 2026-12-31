@@ -102,6 +102,23 @@ pub fn put_json_object(
     put_bytes_object(cfg, bucket, key, body, "application/json; charset=utf-8")
 }
 
+pub fn sanitize_s3_error_code(resp: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(resp).ok()?;
+    let start = raw.find("<Code>")? + "<Code>".len();
+    let end = raw[start..].find("</Code>")? + start;
+    let code = raw[start..end].trim();
+    if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn put_bytes_object(
     cfg: &DynamoConfig,
     bucket: &str,
@@ -119,11 +136,10 @@ pub fn put_bytes_object(
     )?;
     if (200..300).contains(&status) {
         Ok(())
+    } else if let Some(code) = sanitize_s3_error_code(&resp) {
+        Err(format!("S3 PutObject HTTP {status} ({code})"))
     } else {
-        Err(format!(
-            "S3 PutObject HTTP {status}: {}",
-            String::from_utf8_lossy(&resp).chars().take(240).collect::<String>()
-        ))
+        Err(format!("S3 PutObject HTTP {status}"))
     }
 }
 
@@ -144,5 +160,35 @@ pub fn delete_object(cfg: &DynamoConfig, bucket: &str, key: &str) -> Result<(), 
         Ok(())
     } else {
         Err(format!("S3 DeleteObject HTTP {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_bytes_object_sanitizes_s3_xml_error_bodies() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        http_client::mock_http::set_handler(|_, _, _, _| {
+            Ok((
+                403,
+                br#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied to internal-bucket</Message><RequestId>SECRETREQ123</RequestId></Error>"#.to_vec(),
+            ))
+        });
+        let cfg = DynamoConfig {
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET".into(),
+            session_token: None,
+            region: "eu-west-1".into(),
+            table_prefix: "fortscan".into(),
+        };
+        let err = put_bytes_object(&cfg, "bkt", "sources/k", b"{}", "application/json").unwrap_err();
+        assert_eq!(err, "S3 PutObject HTTP 403 (AccessDenied)");
+        assert!(!err.contains("<Error>"));
+        assert!(!err.contains("SECRETREQ123"));
+        http_client::mock_http::clear_handler();
     }
 }

@@ -19,7 +19,11 @@ use std::net::IpAddr;
 
 const AUTH_CODE_TTL_SECS: u64 = 300;
 const MCP_TOKEN_TTL_SECS: u64 = 30 * 86_400; // 30 days
+const DCR_CLIENT_TTL_SECS: u64 = 30 * 86_400; // 30 days
+const MAX_DCR_REDIRECT_URIS: usize = 8;
+const MAX_DCR_URI_LEN: usize = 512;
 const MAX_CONSUMED_CODES: usize = 4096;
+pub const ALLOWED_OAUTH_SCOPES: &[&str] = &["read", "verify", "deploy", "temp_keys"];
 
 thread_local! {
     // Store `code_sha256 -> expires_at_s` and NEVER insert bogus codes or `.clear()` active ones!
@@ -32,6 +36,10 @@ pub struct OAuthClient {
     pub client_name: String,
     pub redirect_uris: Vec<String>,
     pub created_at_s: u64,
+    #[serde(default)]
+    pub expires_at_s: u64,
+    #[serde(default)]
+    pub ttl_epoch_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,28 +244,29 @@ pub fn register_client(raw_body: &[u8]) -> (u16, Value) {
             );
         }
     };
-    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 16 {
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > MAX_DCR_REDIRECT_URIS {
         return (
             400,
             json!({
                 "error": "invalid_redirect_uri",
-                "error_description": "redirect_uris must be a non-empty array of 1..=16 valid URI strings"
+                "error_description": format!("redirect_uris must be a non-empty array of 1..={MAX_DCR_REDIRECT_URIS} valid URI strings")
             }),
         );
     }
     for uri in &req.redirect_uris {
-        if !is_allowed_redirect_uri(uri) {
+        if uri.len() > MAX_DCR_URI_LEN || !is_allowed_redirect_uri(uri) {
             return (
                 400,
                 json!({
                     "error": "invalid_redirect_uri",
-                    "error_description": format!("disallowed redirect_uri: {uri}")
+                    "error_description": format!("disallowed or oversized redirect_uri: {uri}")
                 }),
             );
         }
     }
 
     let now_s = db::now_epoch_s();
+    let expires_at_s = now_s.saturating_add(DCR_CLIENT_TTL_SECS);
     let client_id = format!("fcid_{}", db::random_hex(12));
     let client_name = passkey::sanitize_label(req.client_name.as_deref(), "MCP Client");
     let client = OAuthClient {
@@ -265,6 +274,8 @@ pub fn register_client(raw_body: &[u8]) -> (u16, Value) {
         client_name: client_name.clone(),
         redirect_uris: req.redirect_uris.clone(),
         created_at_s: now_s,
+        expires_at_s,
+        ttl_epoch_s: expires_at_s,
     };
 
     if let Err(e) = db::put_json(TABLE_AUTH, &format!("OAUTH_CLIENT#{client_id}"), None, &client) {
@@ -283,18 +294,61 @@ pub fn register_client(raw_body: &[u8]) -> (u16, Value) {
             "grant_types": ["authorization_code"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
-            "client_id_issued_at": client.created_at_s
+            "client_id_issued_at": client.created_at_s,
+            "client_id_expires_at": client.expires_at_s
         }),
     )
 }
 
 pub fn get_client(client_id: &str) -> Option<OAuthClient> {
-    if client_id.trim().is_empty() {
+    let cid = client_id.trim();
+    if cid.is_empty() {
         return None;
     }
-    db::get_json(TABLE_AUTH, &format!("OAUTH_CLIENT#{client_id}"), None, true)
-        .ok()
-        .flatten()
+    let pk = format!("OAUTH_CLIENT#{cid}");
+    let client: OAuthClient = db::get_json(TABLE_AUTH, &pk, None, true).ok().flatten()?;
+    if client.expires_at_s > 0 && db::now_epoch_s() > client.expires_at_s {
+        let _ = db::delete_item(TABLE_AUTH, &pk, None);
+        return None;
+    }
+    Some(client)
+}
+
+/// Strictly parses & validates requested OAuth scopes against `ALLOWED_OAUTH_SCOPES`.
+/// Omitted/empty scope defaults strictly to least-privilege `["read"]` (`FORTSCAN-005`).
+pub fn resolve_requested_oauth_scopes(
+    scope_str: Option<&str>,
+    scopes_arr: Option<&[String]>,
+) -> Result<Vec<String>, (u16, Value)> {
+    let mut tokens: Vec<&str> = Vec::new();
+    if let Some(s) = scope_str {
+        tokens.extend(s.split_whitespace().filter(|t| !t.is_empty()));
+    }
+    if let Some(arr) = scopes_arr {
+        for item in arr {
+            tokens.extend(item.split_whitespace().filter(|t| !t.is_empty()));
+        }
+    }
+    if tokens.is_empty() {
+        return Ok(vec!["read".to_string()]);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in tokens {
+        let norm = raw.trim().to_ascii_lowercase();
+        let Some(&canon) = ALLOWED_OAUTH_SCOPES.iter().find(|&&a| a == norm) else {
+            return Err((
+                400,
+                json!({
+                    "error": "invalid_scope",
+                    "error_description": format!("unsupported OAuth scope `{raw}` (supported: read, verify, deploy, temp_keys)")
+                }),
+            ));
+        };
+        if !out.iter().any(|s| s == canon) {
+            out.push(canon.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Validates that `client_id` is registered and `redirect_uri` is an exact registered match.
@@ -350,6 +404,10 @@ pub fn approve_authorization(sess: &SessionRecord, raw_body: &[u8]) -> (u16, Val
         code_challenge: String,
         #[serde(default)]
         code_challenge_method: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        scopes: Option<Vec<String>>,
     }
 
     let req: ApproveReq = match serde_json::from_slice(raw_body) {
@@ -360,6 +418,14 @@ pub fn approve_authorization(sess: &SessionRecord, raw_body: &[u8]) -> (u16, Val
                 json!({ "error": "invalid_request", "error_description": format!("malformed approve body: {e}") }),
             );
         }
+    };
+
+    let granted_scopes = match resolve_requested_oauth_scopes(
+        req.scope.as_deref(),
+        req.scopes.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err((st, body)) => return (st, body),
     };
 
     let client = match validate_registered_client_redirect(&req.client_id, &req.redirect_uri) {
@@ -402,12 +468,7 @@ pub fn approve_authorization(sess: &SessionRecord, raw_body: &[u8]) -> (u16, Val
         code_challenge: req.code_challenge.trim().to_string(),
         code_challenge_method: "S256".to_string(),
         account_id: sess.account_id.clone(),
-        scopes: vec![
-            "read".to_string(),
-            "verify".to_string(),
-            "deploy".to_string(),
-            "temp_keys".to_string(),
-        ],
+        scopes: granted_scopes,
         expires_at_s: now_s.saturating_add(AUTH_CODE_TTL_SECS),
         consumed: false,
     };
@@ -899,5 +960,111 @@ mod tests {
             .as_slice(),
         );
         assert_eq!(st_still_used, 400);
+    }
+
+    #[test]
+    fn oauth_enforces_requested_scopes_and_dcr_client_ttl() {
+        let _env_guard = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_s = db::now_epoch_s();
+
+        // 1. Unsupported scope (e.g. "admin") MUST fail 400
+        assert!(resolve_requested_oauth_scopes(Some("read admin"), None).is_err());
+        assert_eq!(
+            resolve_requested_oauth_scopes(None, None).unwrap(),
+            vec!["read".to_string()]
+        );
+
+        // 2. Register DCR client and verify issued TTL
+        let (st_reg, reg_val) = register_client(
+            serde_json::to_vec(&json!({
+                "client_name": "Scoped MCP",
+                "redirect_uris": ["https://client.example.com/cb"]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_reg, 201);
+        let cid = reg_val["client_id"].as_str().unwrap().to_string();
+        assert!(reg_val["client_id_expires_at"].as_u64().unwrap() > now_s);
+
+        // 3. Approve ONLY `scope="read"`
+        let verifier = "b".repeat(64);
+        let challenge = B64U.encode(Sha256::digest(verifier.as_bytes()));
+        let (_, sess) = passkey::create_session("acct_scoped_oauth", now_s, true, true).unwrap();
+        let (st_app, app_val) = approve_authorization(
+            &sess,
+            serde_json::to_vec(&json!({
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "read"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_app, 200);
+        let code = app_val["redirect_to"].as_str().unwrap().split("code=").nth(1).unwrap().to_string();
+        let (st_tok, tok_val) = exchange_token(
+            serde_json::to_vec(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cid,
+                "redirect_uri": "https://client.example.com/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(st_tok, 200);
+        assert_eq!(tok_val["scope"], "read");
+
+        let raw_tok = tok_val["access_token"].as_str().unwrap();
+        let tok_rec = passkey::lookup_mcp_token_by_hash(&passkey::sha256_hex(raw_tok.as_bytes()), now_s)
+            .expect("token persisted");
+        assert_eq!(tok_rec.scopes, vec!["read".to_string()]);
+
+        let read_only_auth = crate::auth::AuthContext {
+            authenticated: true,
+            kind: crate::auth::AuthKind::McpOAuth,
+            account_id: tok_rec.account_id,
+            credential_id: tok_rec.token_id,
+            label: tok_rec.client_name,
+            scopes: tok_rec.scopes,
+            rate_limit_rpm: 60,
+            verify_limit_per_min: 0,
+            expires_at_s: Some(tok_rec.expires_at_s),
+        };
+        assert!(read_only_auth.has_scope("read"));
+        assert!(!read_only_auth.has_scope("verify"));
+        assert!(!read_only_auth.has_scope("deploy"));
+        assert!(!read_only_auth.can_mint_temp_keys());
+
+        // Verify `verify` endpoint rejects read-only MCP token with 403
+        let (st_ver, _) = crate::verify::verify_and_publish_bytes(
+            br#"{"chainId":4314,"address":"fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877","files":{"Main.for":"contract Main {}"}}"#,
+            &read_only_auth,
+        );
+        assert_eq!(st_ver, 403);
+
+        // 4. Expired DCR client is rejected and evicted
+        let expired_cid = "fcid_expired_01";
+        db::put_json(
+            TABLE_AUTH,
+            &format!("OAUTH_CLIENT#{expired_cid}"),
+            None,
+            &OAuthClient {
+                client_id: expired_cid.to_string(),
+                client_name: "Expired".to_string(),
+                redirect_uris: vec!["https://client.example.com/cb".to_string()],
+                created_at_s: now_s.saturating_sub(100),
+                expires_at_s: now_s.saturating_sub(10),
+                ttl_epoch_s: now_s.saturating_sub(10),
+            },
+        )
+        .unwrap();
+        assert!(get_client(expired_cid).is_none());
     }
 }

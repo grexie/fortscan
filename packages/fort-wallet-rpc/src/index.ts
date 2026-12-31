@@ -20,6 +20,8 @@ import { z } from "zod";
 export const FORTSCAN_BRIDGE_PROTOCOL = "fortitude-wallet-bridge-v1" as const;
 export const DEFAULT_VIEW_TTL_SECONDS = 1800; // 30 minutes
 export const MAX_VIEW_TTL_SECONDS = 14400; // 4 hours hard ceiling
+export const DEFAULT_WRITE_TTL_SECONDS = 900; // 15 minutes (`INTERCHAIN-002`)
+export const MAX_WRITE_TTL_SECONDS = 3600; // 1 hour hard ceiling
 export const MAX_NOTES_PER_DECRYPT_REQUEST = 64;
 
 // Single canonical Honeypot wallet origin (EXPLORER-006)
@@ -212,6 +214,233 @@ export function computeFip4SelectorHex(signature: string): string {
   let out = "0x";
   for (let i = 0; i < 4; i++) {
     out += digest[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export interface DecodedFip4Arg {
+  index: number;
+  type: string;
+  value: string | boolean | unknown[];
+  formatted: string;
+}
+
+const tdStrict = new TextDecoder("utf-8", { fatal: true });
+
+function hexToBytesStrict(hex: string): Uint8Array {
+  const clean = hex.trim().replace(/^0x/i, "");
+  if (clean.length === 0) return new Uint8Array(0);
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error("Invalid hex calldata");
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHexPrefixed(bytes: Uint8Array): string {
+  let out = "0x";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function readUnsignedLe(bytes: Uint8Array, offset: number, byteLen: number): bigint {
+  if (offset + byteLen > bytes.length) {
+    throw new Error(`Truncated ${byteLen}-byte unsigned integer at offset ${offset}`);
+  }
+  let v = 0n;
+  for (let i = byteLen - 1; i >= 0; i--) {
+    v = (v << 8n) | BigInt(bytes[offset + i]);
+  }
+  return v;
+}
+
+function readSignedLe(bytes: Uint8Array, offset: number, byteLen: number): bigint {
+  const bits = BigInt(byteLen * 8);
+  const u = readUnsignedLe(bytes, offset, byteLen);
+  return u >= 1n << (bits - 1n) ? u - (1n << bits) : u;
+}
+
+function decodeFip4ArgAt(
+  canonType: string,
+  bytes: Uint8Array,
+  offset: number
+): { value: string | boolean | unknown[]; formatted: string; nextOffset: number } {
+  if (canonType.endsWith("]")) {
+    const open = canonType.lastIndexOf("[");
+    if (open < 0) throw new Error(`Invalid array type ${canonType}`);
+    const elemType = canonType.slice(0, open);
+    const dimStr = canonType.slice(open + 1, -1);
+    let count: number;
+    let cur: number;
+    if (dimStr === "") {
+      count = Number(readUnsignedLe(bytes, offset, 2));
+      cur = offset + 2;
+      if (count > bytes.length - cur) {
+        throw new Error(`Dynamic array length ${count} exceeds remaining calldata`);
+      }
+    } else {
+      count = Number(dimStr);
+      cur = offset;
+    }
+    const vals: unknown[] = [];
+    const fmts: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const dec = decodeFip4ArgAt(elemType, bytes, cur);
+      vals.push(dec.value);
+      fmts.push(dec.formatted);
+      cur = dec.nextOffset;
+    }
+    return { value: vals, formatted: `[${fmts.join(", ")}]`, nextOffset: cur };
+  }
+
+  if (canonType.startsWith("(") && canonType.endsWith(")")) {
+    const parts = splitTopLevelCommasStrict(canonType.slice(1, -1));
+    if (!parts) throw new Error(`Invalid tuple type ${canonType}`);
+    let cur = offset;
+    const vals: unknown[] = [];
+    const fmts: string[] = [];
+    for (const part of parts) {
+      const dec = decodeFip4ArgAt(part, bytes, cur);
+      vals.push(dec.value);
+      fmts.push(dec.formatted);
+      cur = dec.nextOffset;
+    }
+    return { value: vals, formatted: `(${fmts.join(", ")})`, nextOffset: cur };
+  }
+
+  switch (canonType) {
+    case "bool": {
+      if (offset + 1 > bytes.length) throw new Error("Truncated bool");
+      const raw = bytes[offset];
+      if (raw !== 0 && raw !== 1) {
+        throw new Error(`Invalid bool byte 0x${raw.toString(16)}`);
+      }
+      const v = raw === 1;
+      return { value: v, formatted: v ? "true" : "false", nextOffset: offset + 1 };
+    }
+    case "u8":
+    case "u16":
+    case "u32":
+    case "u64":
+    case "uint128":
+    case "uint256": {
+      const sz =
+        canonType === "u8"
+          ? 1
+          : canonType === "u16"
+            ? 2
+            : canonType === "u32"
+              ? 4
+              : canonType === "u64"
+                ? 8
+                : canonType === "uint128"
+                  ? 16
+                  : 32;
+      const v = readUnsignedLe(bytes, offset, sz).toString();
+      return { value: v, formatted: v, nextOffset: offset + sz };
+    }
+    case "i8":
+    case "i16":
+    case "i32":
+    case "i64":
+    case "int128":
+    case "int256": {
+      const sz =
+        canonType === "i8"
+          ? 1
+          : canonType === "i16"
+            ? 2
+            : canonType === "i32"
+              ? 4
+              : canonType === "i64"
+                ? 8
+                : canonType === "int128"
+                  ? 16
+                  : 32;
+      const v = readSignedLe(bytes, offset, sz).toString();
+      return { value: v, formatted: v, nextOffset: offset + sz };
+    }
+    case "bytes32":
+    case "tag32":
+    case "address": {
+      if (offset + 32 > bytes.length) throw new Error(`Truncated ${canonType}`);
+      const h = bytesToHexPrefixed(bytes.subarray(offset, offset + 32));
+      return { value: h, formatted: h, nextOffset: offset + 32 };
+    }
+    case "string": {
+      const len = Number(readUnsignedLe(bytes, offset, 2));
+      const start = offset + 2;
+      if (start + len > bytes.length) throw new Error("Truncated string");
+      const str = tdStrict.decode(bytes.subarray(start, start + len));
+      return { value: str, formatted: str, nextOffset: start + len };
+    }
+    case "bytes": {
+      const len = Number(readUnsignedLe(bytes, offset, 2));
+      const start = offset + 2;
+      if (start + len > bytes.length) throw new Error("Truncated bytes");
+      const h = bytesToHexPrefixed(bytes.subarray(start, start + len));
+      return { value: h, formatted: h, nextOffset: start + len };
+    }
+    default: {
+      const m = /^bytes([1-9]|[12][0-9]|3[0-2])$/.exec(canonType);
+      if (m) {
+        const sz = Number(m[1]);
+        if (offset + sz > bytes.length) throw new Error(`Truncated ${canonType}`);
+        const h = bytesToHexPrefixed(bytes.subarray(offset, offset + sz));
+        return { value: h, formatted: h, nextOffset: offset + sz };
+      }
+      throw new Error(`Unsupported FIP-4 argument type: ${canonType}`);
+    }
+  }
+}
+
+/**
+ * Locally decodes FIP-4 `calldataHex` strictly against `methodSignature`, rejecting any
+ * truncated, extra-byte, or malformed argument encoding (`INTERCHAIN-002`).
+ */
+export function decodeFip4CalldataArgs(
+  methodSignature: string,
+  calldataHex: string
+): DecodedFip4Arg[] {
+  const canon = parseCanonicalFip4Signature(methodSignature);
+  if (!canon || methodSignature !== canon) {
+    throw new Error(`Invalid canonical methodSignature: "${methodSignature}"`);
+  }
+  const bytes = hexToBytesStrict(calldataHex);
+  const open = canon.indexOf("(");
+  const inner = canon.slice(open + 1, -1);
+  if (inner === "") {
+    if (bytes.length !== 0) {
+      throw new Error(`Zero-argument method "${canon}" received ${bytes.length} non-empty calldata bytes`);
+    }
+    return [];
+  }
+  const argTypes = splitTopLevelCommasStrict(inner);
+  if (!argTypes) {
+    throw new Error(`Failed to parse argument types from "${canon}"`);
+  }
+  const out: DecodedFip4Arg[] = [];
+  let offset = 0;
+  for (let idx = 0; idx < argTypes.length; idx++) {
+    const ty = argTypes[idx];
+    const dec = decodeFip4ArgAt(ty, bytes, offset);
+    out.push({
+      index: idx,
+      type: ty,
+      value: dec.value,
+      formatted: dec.formatted,
+    });
+    offset = dec.nextOffset;
+  }
+  if (offset !== bytes.length) {
+    throw new Error(
+      `calldataHex byte length mismatch for "${canon}": consumed ${offset} bytes, got ${bytes.length} bytes`
+    );
   }
   return out;
 }
@@ -592,6 +821,7 @@ export const WriteSessionGrantSchema = z
     writeSessionId: z.string().min(8).max(128),
     chainId: z.number().int(),
     walletLabel: z.string().min(1).max(64),
+    expiresAtMs: z.number().int().positive().optional(),
   })
   .strict(); // Strictly rejects cross-contract `callerTagByContract` or secret fields (EXPLORER-006)
 
@@ -599,6 +829,7 @@ export interface WriteSessionGrant {
   writeSessionId: string;
   chainId: number;
   walletLabel: string;
+  expiresAtMs?: number;
 }
 
 export const MethodSignatureSchema = z
@@ -616,6 +847,9 @@ export const MethodSignatureSchema = z
 export const WriteCallRequestSchema = z
   .object({
     writeSessionId: z.string().min(8).max(128),
+    chainId: z.number().int().refine((id) => id === 4314 || id === 4134, {
+      message: "supported Fortitude chainId: 4314 (Maranaia Testnet) or 4134 (Mainnet)",
+    }),
     contractAddress: FortAddressSchema,
     methodSignature: MethodSignatureSchema,
     selectorHex: Hex4Schema,
@@ -643,17 +877,27 @@ export const WriteCallRequestSchema = z
         message: `selectorHex ${normSel} does not match SHA3-256 FIP-4 selector ${expectedSel} for methodSignature "${val.methodSignature}"`,
       });
     }
+    try {
+      decodeFip4CalldataArgs(canon, val.calldataHex);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["calldataHex"],
+        message: err instanceof Error ? err.message : "invalid FIP-4 calldataHex",
+      });
+    }
   });
 
 export interface WriteCallRequest {
   writeSessionId: string;
+  chainId: number;
   contractAddress: string; // Target fort1... contract
   methodSignature: string; // Canonical FIP-4 sig e.g. "transfer(tag32,uint256)"
   selectorHex: string; // 4-byte SHA3-256 selector
   calldataHex: string; // Encoded FIP-4 public args (excluding L2 zkProof)
   attachedFortBaseUnits?: string; // Optional FIP-115 shielded custody attachment
   l2CircuitId?: string; // Optional FTL2DS01 verifier ID for external shielded calls
-  privateWitnessHint?: Record<string, string>; // Non-secret UI labels for wallet prompt
+  privateWitnessHint?: Record<string, string>; // Untrusted hint — NEVER rendered as verified args
 }
 
 export const WriteCallReceiptSchema = z.object({

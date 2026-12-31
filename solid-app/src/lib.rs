@@ -20,6 +20,7 @@ mod deploy_intent;
 mod dynamodb;
 mod http_client;
 mod mcp;
+mod mcp_analytics;
 mod oauth;
 mod p256_fast;
 mod passkey;
@@ -50,8 +51,80 @@ const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 #[cfg(target_arch = "wasm32")]
 const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-#[cfg(target_arch = "wasm32")]
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn render_index_html_with_posthog(
+    template: &[u8],
+    token: Option<&str>,
+    host: Option<&str>,
+    ui_host: Option<&str>,
+) -> Vec<u8> {
+    let clean_token = token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_host = host.map(str::trim).filter(|s| !s.is_empty());
+    let clean_ui_host = ui_host.map(str::trim).filter(|s| !s.is_empty());
+    if clean_token.is_none() && clean_host.is_none() && clean_ui_host.is_none() {
+        return template.to_vec();
+    }
+
+    let Ok(html) = std::str::from_utf8(template) else {
+        return template.to_vec();
+    };
+    let lower = html.to_ascii_lowercase();
+    let Some(head_end) = lower.find("</head>") else {
+        return template.to_vec();
+    };
+
+    let mut meta = String::new();
+    if let Some(t) = clean_token {
+        meta.push_str("<meta name=\"posthog-token\" content=\"");
+        meta.push_str(&escape_html_attr(t));
+        meta.push_str("\" />\n    ");
+    }
+    if let Some(h) = clean_host {
+        meta.push_str("<meta name=\"posthog-host\" content=\"");
+        meta.push_str(&escape_html_attr(h));
+        meta.push_str("\" />\n    ");
+    }
+    if let Some(u) = clean_ui_host {
+        meta.push_str("<meta name=\"posthog-ui-host\" content=\"");
+        meta.push_str(&escape_html_attr(u));
+        meta.push_str("\" />\n    ");
+    }
+
+    let mut rendered = String::with_capacity(html.len() + meta.len());
+    rendered.push_str(&html[..head_end]);
+    rendered.push_str(&meta);
+    rendered.push_str(&html[head_end..]);
+    rendered.into_bytes()
+}
+
+pub fn render_index_html() -> Vec<u8> {
+    let token = std::env::var("POSTHOG_PROJECT_TOKEN").ok();
+    let host = std::env::var("POSTHOG_HOST").ok();
+    let ui_host = std::env::var("POSTHOG_UI_HOST").ok();
+    render_index_html_with_posthog(
+        vfs::INDEX_HTML,
+        token.as_deref(),
+        host.as_deref(),
+        ui_host.as_deref(),
+    )
+}
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
@@ -182,6 +255,73 @@ fn resolve_request_host(request: &IncomingRequest) -> Option<String> {
     None
 }
 
+/// Rate-limited public handler for `GET /api/v1/deploy-bundles/:id` (`FORTSCAN-004`).
+pub fn handle_public_deploy_bundle_get(
+    bundle_id: &str,
+    client_ip: &str,
+    public_origin: &str,
+) -> (u16, Value) {
+    let rl = auth::check_auth_ip_rate_limit(client_ip);
+    if !rl.allowed {
+        return (
+            429,
+            json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
+        );
+    }
+    deploy_intent::get_deploy_bundle(bundle_id, public_origin, None)
+}
+
+/// Rate-limited public handler for `GET /api/v1/deploy-intents/:id` (`FORTSCAN-004`).
+pub fn handle_public_deploy_intent_get(
+    intent_id: &str,
+    include_payload: bool,
+    client_ip: &str,
+    public_origin: &str,
+) -> (u16, Vec<u8>) {
+    let rl = auth::check_auth_ip_rate_limit(client_ip);
+    if !rl.allowed {
+        return (
+            429,
+            serde_json::to_vec(
+                &json!({ "error": "rate limit exceeded", "retry_after_seconds": rl.retry_after_s }),
+            )
+            .unwrap_or_else(|_| b"{}".to_vec()),
+        );
+    }
+    deploy_intent::get_deploy_intent_bytes(intent_id, include_payload, public_origin)
+}
+
+/// Rate-limited public handler for `GET /api/v1/oauth/client/:id` (`FORTSCAN-004`).
+pub fn handle_public_oauth_client_get(client_id: &str, client_ip: &str) -> (u16, Value) {
+    let rl = auth::check_auth_ip_rate_limit(client_ip);
+    if !rl.allowed {
+        return (
+            429,
+            json!({ "error": "too_many_requests", "retry_after_seconds": rl.retry_after_s }),
+        );
+    }
+    let cid = client_id.trim();
+    let client = oauth::get_client(cid);
+    (
+        200,
+        json!({
+            "found": client.is_some(),
+            "client_id": cid,
+            "client_name": client.as_ref().map(|c| c.client_name.as_str()).unwrap_or("MCP Client"),
+            "redirect_uris": client.map(|c| c.redirect_uris).unwrap_or_default()
+        }),
+    )
+}
+
+/// Shared verified-source lookup backing BOTH `/api/v1/sources/:addr` and `/api/v1/contracts/:addr/source` (`FORTSCAN-005`).
+pub fn handle_verified_source_get(chain_id: u64, addr: &str) -> Result<Vec<u8>, (u16, String)> {
+    match verify::load_verified_source_checked(chain_id, addr) {
+        Ok(Some(raw_bytes)) => Ok(raw_bytes),
+        Ok(None) => Err((404, "verified source not found".to_string())),
+        Err(e) => Err((400, e)),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 struct FortscanServer;
 
@@ -220,7 +360,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 &json!({
                     "ok": true,
                     "service": "fortscan",
-                    "version": "0.8.11",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "runtime": "solid-hosted-wasip2",
                     "dynamodb_configured": ddb_ok,
                     "sources_vfs_mounted": sources_ok,
@@ -311,7 +451,8 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 cors_hdrs.push(("access-control-allow-origin", o.as_str()));
             }
             if matches!(method, Method::Get) && !rest.contains('/') {
-                let (st, res) = deploy_intent::get_deploy_bundle(rest, &public_origin, None);
+                let ip = auth::extract_client_ip(&request);
+                let (st, res) = handle_public_deploy_bundle_get(rest, &ip, &public_origin);
                 send_json_with_headers(response_out, st, "no-store", &res, false, &cors_hdrs);
                 return;
             }
@@ -369,9 +510,10 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
                 cors_hdrs.push(("access-control-allow-origin", o.as_str()));
             }
             if matches!(method, Method::Get) && !rest.contains('/') {
+                let ip = auth::extract_client_ip(&request);
                 let include_payload = parse_query_param(query, "meta") != Some("1");
                 let (st, raw_bytes) =
-                    deploy_intent::get_deploy_intent_bytes(rest, include_payload, &public_origin);
+                    handle_public_deploy_intent_get(rest, include_payload, &ip, &public_origin);
                 send_bytes_with_headers(
                     response_out,
                     st,
@@ -585,12 +727,13 @@ fn handle_oauth_route(
                 return;
             }
         }
+        let html = render_index_html();
         send_bytes(
             out,
             200,
             "text/html; charset=utf-8",
             "no-store",
-            vfs::INDEX_HTML,
+            &html,
             matches!(method, Method::Head),
             None,
         );
@@ -602,19 +745,9 @@ fn handle_oauth_route(
             send_json(out, 405, "no-store", &json!({ "error": "method not allowed" }), false);
             return;
         }
-        let client = oauth::get_client(client_id.trim());
-        send_json(
-            out,
-            200,
-            "no-store",
-            &json!({
-                "found": client.is_some(),
-                "client_id": client_id.trim(),
-                "client_name": client.as_ref().map(|c| c.client_name.as_str()).unwrap_or("MCP Client"),
-                "redirect_uris": client.map(|c| c.redirect_uris).unwrap_or_default()
-            }),
-            false,
-        );
+        let ip = auth::extract_client_ip(request);
+        let (st, res) = handle_public_oauth_client_get(client_id, &ip);
+        send_json(out, st, "no-store", &res, false);
         return;
     }
 
@@ -633,6 +766,18 @@ fn handle_oauth_route(
     }
 
     if path == "/oauth/register" && matches!(method, Method::Post) {
+        let dcr_rl = auth::check_dcr_ip_rate_limit(&ip);
+        if !dcr_rl.allowed {
+            send_json_with_headers(
+                out,
+                429,
+                "no-store",
+                &json!({ "error": "too_many_registrations", "retry_after_seconds": dcr_rl.retry_after_s }),
+                false,
+                &[("access-control-allow-origin", "*")],
+            );
+            return;
+        }
         let body = match read_incoming_body(request, 64 * 1024) {
             Ok(b) => b,
             Err(e) => {
@@ -1240,7 +1385,9 @@ fn handle_mcp(
         }
     };
 
-    let (status, resp_opt) = mcp::handle_jsonrpc(&body, auth, public_origin);
+    let mcp_session_id = auth::first_header(request, "mcp-session-id");
+    let (status, resp_opt) =
+        mcp::handle_jsonrpc_with_session(&body, auth, public_origin, mcp_session_id.as_deref());
     match resp_opt {
         Some(bytes) => send_bytes(
             out,
@@ -2203,9 +2350,12 @@ fn handle_api_v1(
         return;
     }
 
-    if let Some(addr) = path.strip_prefix("/api/v1/sources/") {
-        match verify::load_verified_source_checked(chain_id, addr) {
-            Ok(Some(raw_bytes)) => send_bytes(
+    if let Some(addr) = path.strip_prefix("/api/v1/sources/").or_else(|| {
+        path.strip_prefix("/api/v1/contracts/")
+            .and_then(|r| r.strip_suffix("/source"))
+    }) {
+        match handle_verified_source_get(chain_id, addr) {
+            Ok(raw_bytes) => send_bytes(
                 out,
                 200,
                 "application/json; charset=utf-8",
@@ -2214,8 +2364,7 @@ fn handle_api_v1(
                 false,
                 None,
             ),
-            Ok(None) => send_json(out, 404, "no-store", &json!({ "error": "verified source not found" }), false),
-            Err(e) => send_json(out, 400, "no-store", &json!({ "error": e }), false),
+            Err((st, msg)) => send_json(out, st, "no-store", &json!({ "error": msg }), false),
         }
         return;
     }
@@ -2465,12 +2614,13 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
 
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
+        let html = render_index_html();
         send_bytes(
             out,
             200,
             "text/html; charset=utf-8",
             "public, max-age=60, stale-while-revalidate=300",
-            vfs::INDEX_HTML,
+            &html,
             is_head,
             None,
         );
@@ -2964,5 +3114,151 @@ mod tests {
         // Enabled via opt-in -> STILL 401 for unauthenticated public callers; 200 Ok for authenticated callers
         assert_eq!(check_tag_activity_access(&anon, true).unwrap_err().0, 401);
         assert!(check_tag_activity_access(&authed, true).is_ok());
+    }
+
+    #[test]
+    fn public_deploy_intent_bundle_and_oauth_client_gets_rate_limit_before_s3_or_db() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST");
+        std::env::set_var("SOURCES_S3_BUCKET", "test-rl-bucket");
+        http_client::mock_http::clear_handler();
+        http_client::mock_http::set_handler(|_, _, _, _| Ok((404, Vec::new())));
+
+        let ip = "198.51.100.200";
+        for _ in 0..auth::AUTH_ENDPOINT_RPM {
+            let (st_i, _) =
+                handle_public_deploy_intent_get("dep_missing_1234", true, ip, "https://fortscan.grexie.com");
+            assert_ne!(st_i, 429);
+        }
+
+        // Next request from same IP MUST return 429 BEFORE touching S3 or DynamoDB!
+        let calls_before = http_client::mock_http::call_count();
+        let (st_over_intent, body_over_intent) =
+            handle_public_deploy_intent_get("dep_missing_1234", true, ip, "https://fortscan.grexie.com");
+        assert_eq!(st_over_intent, 429);
+        assert!(String::from_utf8_lossy(&body_over_intent).contains("rate limit exceeded"));
+
+        let (st_over_bundle, _) =
+            handle_public_deploy_bundle_get("bun_missing_1234", ip, "https://fortscan.grexie.com");
+        assert_eq!(st_over_bundle, 429);
+
+        let (st_over_oauth, _) = handle_public_oauth_client_get("fcid_missing_1234", ip);
+        assert_eq!(st_over_oauth, 429);
+
+        assert_eq!(
+            http_client::mock_http::call_count(),
+            calls_before,
+            "429 responses must short-circuit before any outbound S3/DB call"
+        );
+
+        std::env::remove_var("SOURCES_S3_BUCKET");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn contracts_source_route_reconciles_verified_bundle_with_sources_route() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        vfs::mock_vfs::clear();
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST");
+        std::env::set_var("SOURCES_S3_BUCKET", "test-src-bucket");
+        let addr = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+        let code_hash = "ab".repeat(32);
+        let ch_c = code_hash.clone();
+        http_client::mock_http::set_handler(move |_, url, _, _| {
+            if url.contains("test-src-bucket.s3.") {
+                return Ok((
+                    200,
+                    serde_json::to_vec(&json!({
+                        "address": addr,
+                        "verified": true,
+                        "code_hash": ch_c,
+                        "abi": []
+                    }))
+                    .unwrap(),
+                ));
+            }
+            if url.contains("dynamodb.") {
+                return Ok((200, b"{}".to_vec()));
+            }
+            Ok((
+                200,
+                serde_json::to_vec(&json!({
+                    "has_code": true,
+                    "code_hash": ch_c,
+                    "code_size": 1024
+                }))
+                .unwrap(),
+            ))
+        });
+
+        let raw = handle_verified_source_get(4314, addr).expect("verified bundle resolved");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["verified"], json!(true));
+        assert_eq!(parsed["address"], json!(addr));
+
+        std::env::remove_var("SOURCES_S3_BUCKET");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn posthog_csp_allows_only_managed_proxy_without_unsafe_inline_or_script_blob() {
+        let directives: std::collections::BTreeMap<&str, &str> = DEFAULT_CSP
+            .split(';')
+            .filter_map(|part| {
+                let p = part.trim();
+                p.split_once(' ').map(|(k, v)| (k.trim(), v.trim()))
+            })
+            .collect();
+
+        let script_src = directives.get("script-src").expect("script-src directive");
+        assert!(script_src.contains("'self'"));
+        assert!(script_src.contains("https://p.grexie.com"));
+        assert!(!script_src.contains("us-assets.i.posthog.com"));
+        assert!(!script_src.contains("us.i.posthog.com"));
+        assert!(!script_src.contains("'unsafe-inline'"));
+        assert!(!script_src.contains("blob:"));
+
+        let worker_src = directives.get("worker-src").expect("worker-src directive");
+        assert!(worker_src.contains("'self'"));
+        assert!(worker_src.contains("blob:"));
+
+        let connect_src = directives.get("connect-src").expect("connect-src directive");
+        assert!(connect_src.contains("https://p.grexie.com"));
+        assert!(!connect_src.contains("us-assets.i.posthog.com"));
+        assert!(!connect_src.contains("us.i.posthog.com"));
+        assert!(!connect_src.contains("blob:"));
+    }
+
+    #[test]
+    fn render_index_html_injects_escaped_posthog_meta_only_when_configured() {
+        let tpl = b"<!doctype html><html><head><title>Fortscan</title></head><body></body></html>";
+        assert_eq!(render_index_html_with_posthog(tpl, None, None, None), tpl);
+        assert_eq!(
+            render_index_html_with_posthog(tpl, Some("  "), Some(""), Some("  ")),
+            tpl
+        );
+
+        let injected = render_index_html_with_posthog(
+            tpl,
+            Some("test_tok_\"<script>"),
+            Some("https://p.grexie.com"),
+            Some("https://us.posthog.com"),
+        );
+        let html = String::from_utf8(injected).unwrap();
+        assert!(html.contains("<meta name=\"posthog-token\" content=\"test_tok_&quot;&lt;script&gt;\" />"));
+        assert!(html.contains("<meta name=\"posthog-host\" content=\"https://p.grexie.com\" />"));
+        assert!(html.contains("<meta name=\"posthog-ui-host\" content=\"https://us.posthog.com\" />"));
+        assert!(!html.contains("POSTHOG_MCP_HOST"));
+        assert!(html.find("posthog-token").unwrap() < html.find("</head>").unwrap());
     }
 }

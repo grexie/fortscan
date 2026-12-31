@@ -529,7 +529,7 @@ export function encodeFip4Arg(
     case "bytes": {
       const b = value instanceof Uint8Array ? value : hexToBytes(String(value ?? ""));
       if (isTrailingZkProof) {
-        if (b.length > 196_608) throw new Error("L2 zkProof exceeds 196,608-byte cap");
+        if (b.length > 262_144) throw new Error("L2 zkProof exceeds 262,144-byte cap");
         return concatBytes(encodeUnsignedLe(BigInt(b.length), 4), b);
       }
       if (b.length > 0xffff) throw new Error("FIP-4 bytes exceeds u16 length");

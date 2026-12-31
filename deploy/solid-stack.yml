@@ -14,4 +14,4 @@ services:
       FORT_RPC_4134_URL: https://rpc.mainnet.fortitude.grexie.com
     mounts:
       - path: /sources
-        readonly: true
+        readonly: false

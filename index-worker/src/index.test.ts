@@ -40,6 +40,7 @@ function makeSignedFinalityCert(opts: {
   blockHashHex?: string;
   signerCount?: number;
   tamperSig?: boolean;
+  baseTs?: number;
 }) {
   const chainId = opts.chainId ?? 4314;
   const genesis = Uint8Array.from(Buffer.from(opts.genesisHashHex, "hex"));
@@ -51,7 +52,7 @@ function makeSignedFinalityCert(opts: {
   const noteRoot = new Uint8Array(32).fill(0x33);
   const nullifierRoot = new Uint8Array(32).fill(0x44);
   const protocolVersion = 16;
-  const baseTs = 1798620000000;
+  const baseTs = opts.baseTs ?? 1798620000000;
   const u32 = (n: number) => {
     const b = new Uint8Array(4);
     new DataView(b.buffer).setUint32(0, n >>> 0, true);
@@ -731,5 +732,77 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
         "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
       ])
     ).toThrow(/EXPLORER-010.*0\/1/);
+  });
+
+  it("PQ-001: rejects replay of genuine historical height-5 ML-DSA-65 FinalityCertificate (T5 < T20) after indexing height 20 across 4 polls", async () => {
+    const ddb = new MockDdb();
+    const genesis = "77".repeat(32);
+    const blk1Hash = "01".padStart(64, "0");
+    const blocks20: any[] = [];
+    for (let h = 1; h <= 20; h++) {
+      const blk = makeBlock(h, { hash: h.toString(16).padStart(64, "0"), withTx: h === 20 });
+      blk.header.timestamp_ms = 1798620000000 + h * 1000; // T20 = 1798620020000
+      blocks20.push(blk);
+    }
+    const T5 = 1798620005000;
+    const replayCertH5 = makeSignedFinalityCert({
+      height: 5,
+      genesisHashHex: genesis,
+      baseTs: T5,
+    });
+
+    let replayMode = false;
+    let certHeightOverride = 5;
+    let certTsOverride = T5;
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 3,
+      trustedValidators: TEST_ROSTER,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (!replayMode) {
+          if (p === "/status") return { finalized_height: 20, genesis_hash: genesis } as T;
+          if (p.startsWith("/block/1")) return { block_hash: blk1Hash } as T;
+          if (p.startsWith("/blocks?")) return { blocks: blocks20 } as T;
+          throw new Error(`unexpected ${p}`);
+        }
+        if (p === "/status") return { finalized_height: 5, genesis_hash: genesis } as T;
+        if (p.startsWith("/block/1")) return { block_hash: "ee".repeat(32) } as T; // even with conflicting block1
+        if (p === "/finality/latest") {
+          return (certHeightOverride === 5 && certTsOverride === T5
+            ? replayCertH5
+            : makeSignedFinalityCert({
+                height: certHeightOverride,
+                genesisHashHex: genesis,
+                baseTs: certTsOverride,
+              })) as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    // Index height 1..20 cleanly
+    expect(await indexer.catchUp()).toBe(20);
+    const cur20 = await indexer.loadCursor();
+    expect(cur20.height).toBe(20);
+    expect(cur20.last_certified_timestamp_ms).toBe(1798620020000);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    // Replay genuine height-5 cert (T5 < T20) for 4 polls -> zero DynamoDB deletes!
+    replayMode = true;
+    for (let poll = 0; poll < 4; poll++) {
+      await expect(indexer.catchUp()).rejects.toThrow(/PQ-001/);
+      expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+      expect((await indexer.loadCursor()).height).toBe(20);
+    }
+
+    // Also reject when cert.height !== tip (even if timestamp > T20)
+    certHeightOverride = 4;
+    certTsOverride = 1798620099000;
+    await expect(indexer.catchUp()).rejects.toThrow(/PQ-001.*height \(4\) != \/status tip \(5\)/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
   });
 });

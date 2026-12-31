@@ -87,6 +87,19 @@ else
   echo "  + Created table $HOLDERS_TABLE (with GSI by_balance)"
 fi
 
+# AWS-010: Enable TTL (`ttl_epoch_s`) on meta table (matches deploy/terraform/main.tf)
+META_TABLE="${PREFIX}_${CHAIN_ID}_meta"
+TTL_STATUS="$(aws dynamodb describe-time-to-live --table-name "$META_TABLE" --region "$REGION" --query 'TimeToLiveDescription.TimeToLiveStatus' --output text 2>/dev/null || true)"
+if [ "$TTL_STATUS" != "ENABLED" ] && [ "$TTL_STATUS" != "ENABLING" ]; then
+  aws dynamodb update-time-to-live \
+    --region "$REGION" \
+    --table-name "$META_TABLE" \
+    --time-to-live-specification "Enabled=true,AttributeName=ttl_epoch_s" >/dev/null
+  echo "  + Enabled ttl_epoch_s TTL on $META_TABLE"
+else
+  echo "  ✓ TTL ttl_epoch_s already enabled on $META_TABLE"
+fi
+
 echo "==> Ensuring S3 solid-storage bucket s3://${BUCKET}"
 if ! aws s3api head-bucket --bucket "$BUCKET" --region "$REGION" 2>/dev/null; then
   aws s3api create-bucket \
@@ -190,12 +203,20 @@ POLICY_JSON=$(cat <<EOF
       ]
     },
     {
-      "Sid": "S3SourcesReadWrite",
+      "Sid": "S3SourcesReadAndPublish",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject", "s3:DeleteObject"],
+      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject"],
       "Resource": [
         "arn:aws:s3:::${BUCKET}",
         "arn:aws:s3:::${BUCKET}/sources/*"
+      ]
+    },
+    {
+      "Sid": "S3DeployIntentsDelete",
+      "Effect": "Allow",
+      "Action": ["s3:DeleteObject"],
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}/sources/deploy-intents/*"
       ]
     }
   ]

@@ -9,6 +9,7 @@ import { formatUnits, shortenHash } from "../codec/fip4";
 import {
   computeBlockHeaderHash,
   computeVestedSupplyBreakdown,
+  isSupplyBadgeFullyVerified,
   MAX_SUPPLY_CAP,
   selectCommitteeForFinality,
   verifyFinalityCertificateClientSide,
@@ -16,6 +17,7 @@ import {
   type FinalityVerificationResult,
   type SupplyVerificationResult,
 } from "../crypto/verify";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 
 export const SupplyPage: React.FC = () => {
   const {
@@ -136,12 +138,13 @@ export const SupplyPage: React.FC = () => {
               genesisHash: network.genesisHash || undefined,
               blockHeader: matchingHeader,
               blockHash: hdrHash,
-              supplyRoot: matchingHeader ? sv.computedSupplyRoot : undefined,
+              supplyRoot: sv.computedSupplyRoot,
               ...committeeOpts,
             }
           )
         );
       } catch (err) {
+        console.error("[fortscan:supply] verifyFinalityCertificate failed", formatErrorLogMeta(err));
         setCertResult({
           valid: false,
           quorumMode: "pinned-roster",
@@ -446,7 +449,7 @@ export const SupplyPage: React.FC = () => {
                 verifyResult.invariantsPassed &&
                 verifyResult.matchesReportedRoot &&
                 verifyResult.matchesHeaderRoot;
-              const fullyVerified = rootAndHeaderOk && Boolean(certResult?.valid);
+              const fullyVerified = isSupplyBadgeFullyVerified(verifyResult, certResult);
               return (
                 <span
                   className={

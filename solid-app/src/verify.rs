@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
 const MAX_COMPILED_ARTIFACT_BYTES: usize = 256 * 1024;
-const DEFAULT_FORC_VERSION: &str = "v0.8.11";
+const DEFAULT_FORC_VERSION: &str = "v0.9.0";
 
 fn now_iso_utc() -> String {
     let secs = db::now_epoch_s();
@@ -448,10 +448,18 @@ pub struct OnchainCodeMeta {
     pub bytecode_hex: Option<IgnoredAny>,
 }
 
-pub fn fetch_onchain_code_meta(chain_id: u64, addr: &str) -> Option<OnchainCodeMeta> {
+pub fn fetch_onchain_code_meta_checked(
+    chain_id: u64,
+    addr: &str,
+) -> Result<OnchainCodeMeta, String> {
     let path = format!("/code/{addr}");
-    let bytes = rpc_fetch_bytes(chain_id, &path).ok()?;
-    serde_json::from_slice::<OnchainCodeMeta>(&bytes).ok()
+    let bytes = rpc_fetch_bytes(chain_id, &path)?;
+    serde_json::from_slice::<OnchainCodeMeta>(&bytes)
+        .map_err(|e| format!("invalid /code/{addr} JSON: {e}"))
+}
+
+pub fn fetch_onchain_code_meta(chain_id: u64, addr: &str) -> Option<OnchainCodeMeta> {
+    fetch_onchain_code_meta_checked(chain_id, addr).ok()
 }
 
 fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<u64>)> {
@@ -635,6 +643,8 @@ pub(crate) struct VerifyRequest<'a> {
     layout: Option<&'a RawValue>,
     #[serde(borrow, alias = "circuits")]
     l2_circuits: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub(crate) context: Option<Cow<'a, str>>,
 }
 
 fn is_valid_canonical_fip4_primitive(t: &str) -> bool {
@@ -987,14 +997,26 @@ fn validate_abi_json(
             }
         }
 
-        // Check BOTH `kind` (forc ABI) and `type` (Solidity ABI) — including `shielded_function`!
-        let kind = obj
+        // Reject conflicting `kind` (forc ABI) vs `type` (Solidity ABI) (`FORTSCAN-003`)
+        let kind_opt = obj
             .get("kind")
-            .or_else(|| obj.get("type"))
             .and_then(|v| v.as_str())
-            .unwrap_or("function")
-            .trim()
-            .to_ascii_lowercase();
+            .map(|s| s.trim().to_ascii_lowercase());
+        let type_opt = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let (Some(k), Some(t)) = (&kind_opt, &type_opt) {
+            if k != t {
+                return Err((
+                    400,
+                    format!("`abi[{idx}]` has conflicting `kind` (`{k}`) and `type` (`{t}`)"),
+                ));
+            }
+        }
+        let kind = kind_opt
+            .or(type_opt)
+            .unwrap_or_else(|| "function".to_string());
         if matches!(
             kind.as_str(),
             "constructor" | "event" | "error" | "fallback" | "receive"
@@ -1032,6 +1054,14 @@ fn validate_abi_json(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
+                    if !is_shielded {
+                        return Err((
+                            400,
+                            format!(
+                                "`abi[{idx}]` non-shielded function cannot mark inputs as `private: true`"
+                            ),
+                        ));
+                    }
                     continue;
                 }
                 let Some(ty) = inp_obj.get("type").and_then(|t| t.as_str()) else {
@@ -2145,53 +2175,55 @@ pub(crate) fn verify_and_publish_parsed(
         None,
     );
 
-    let deploy_rank = invert_height_key(deploy_height, &addr);
-    let mut cats = vec!["ALL".to_string()];
-    for iface in &interfaces {
-        if iface != "FRC165" && !cats.iter().any(|c| c == iface) {
-            cats.push(iface.clone());
+    if deploy_height > 0 {
+        let deploy_rank = invert_height_key(deploy_height, &addr);
+        let mut cats = vec!["ALL".to_string()];
+        for iface in &interfaces {
+            if iface != "FRC165" && !cats.iter().any(|c| c == iface) {
+                cats.push(iface.clone());
+            }
         }
-    }
-    for cat in cats {
-        let mut d_names = Map::new();
-        d_names.insert("#n".to_string(), json!("name"));
-        let mut d_vals = Map::new();
-        d_vals.insert(":a".to_string(), json!(addr));
-        d_vals.insert(":v".to_string(), json!(true));
-        d_vals.insert(":ch".to_string(), json!(chain_hash));
-        d_vals.insert(":n".to_string(), json!(name));
-        d_vals.insert(":if".to_string(), json!(interfaces));
-        d_vals.insert(":dh".to_string(), json!(deploy_height));
-        let mut d_parts = vec![
-            "address = :a",
-            "verified = :v",
-            "code_hash = :ch",
-            "#n = if_not_exists(#n, :n)",
-            "interfaces = if_not_exists(interfaces, :if)",
-            "deploy_height = if_not_exists(deploy_height, :dh)",
-        ];
-        if let Some(ref sym) = symbol {
-            d_vals.insert(":sym".to_string(), json!(sym));
-            d_parts.push("symbol = if_not_exists(symbol, :sym)");
+        for cat in cats {
+            let mut d_names = Map::new();
+            d_names.insert("#n".to_string(), json!("name"));
+            let mut d_vals = Map::new();
+            d_vals.insert(":a".to_string(), json!(addr));
+            d_vals.insert(":v".to_string(), json!(true));
+            d_vals.insert(":ch".to_string(), json!(chain_hash));
+            d_vals.insert(":n".to_string(), json!(name));
+            d_vals.insert(":if".to_string(), json!(interfaces));
+            d_vals.insert(":dh".to_string(), json!(deploy_height));
+            let mut d_parts = vec![
+                "address = :a",
+                "verified = :v",
+                "code_hash = :ch",
+                "#n = if_not_exists(#n, :n)",
+                "interfaces = if_not_exists(interfaces, :if)",
+                "deploy_height = if_not_exists(deploy_height, :dh)",
+            ];
+            if let Some(ref sym) = symbol {
+                d_vals.insert(":sym".to_string(), json!(sym));
+                d_parts.push("symbol = if_not_exists(symbol, :sym)");
+            }
+            if let Some(ref desc) = description {
+                d_vals.insert(":desc".to_string(), json!(desc));
+                d_parts.push("description = if_not_exists(description, :desc)");
+            }
+            if let Some(dec) = decimals {
+                d_vals.insert(":dec".to_string(), json!(dec));
+                d_parts.push("decimals = if_not_exists(decimals, :dec)");
+            }
+            let _ = dynamodb::update_item(
+                &ddb,
+                chain_id,
+                "directory",
+                &json!({ "category": cat, "deploy_rank": deploy_rank }),
+                &format!("SET {}", d_parts.join(", ")),
+                Some(d_names),
+                Some(d_vals),
+                None,
+            );
         }
-        if let Some(ref desc) = description {
-            d_vals.insert(":desc".to_string(), json!(desc));
-            d_parts.push("description = if_not_exists(description, :desc)");
-        }
-        if let Some(dec) = decimals {
-            d_vals.insert(":dec".to_string(), json!(dec));
-            d_parts.push("decimals = if_not_exists(decimals, :dec)");
-        }
-        let _ = dynamodb::update_item(
-            &ddb,
-            chain_id,
-            "directory",
-            &json!({ "category": cat, "deploy_rank": deploy_rank }),
-            &format!("SET {}", d_parts.join(", ")),
-            Some(d_names),
-            Some(d_vals),
-            None,
-        );
     }
 
     let net_slug = if chain_id == 4134 {
@@ -2315,6 +2347,13 @@ mod tests {
         // 2. Spoofed name vs signature (matching signature+selector pair, lying name!) (`FORTSCAN-002`)
         let name_spoof = br#"[{"name":"claimAirdrop","signature":"transfer(tag32,uint256)","selector":"0x3b1f033a","type":"function","inputs":[{"name":"to","type":"tag32"},{"name":"amount","type":"uint256"}]}]"#;
         assert!(validate_abi_json(name_spoof, None, false).is_err());
+
+        // 2b. Conflicting kind/type bypass and private:true on non-shielded functions MUST be rejected (`FORTSCAN-003`)
+        let kind_type_conflict = br#"[{"kind":"event","type":"function","name":"claimAirdrop","selector":"0x3b1f033a","inputs":[]}]"#;
+        assert!(validate_abi_json(kind_type_conflict, None, false).is_err());
+
+        let private_non_shielded = br#"[{"kind":"function","name":"transfer","inputs":[{"name":"secret","type":"bytes32","private":true},{"name":"to","type":"tag32"}]}]"#;
+        assert!(validate_abi_json(private_non_shielded, None, false).is_err());
 
         // 3. Spoofed shielded_function name vs signature via `kind` (`FORTSCAN-002`)
         let shielded_spoof = br#"[{"kind":"shielded_function","name":"claimReward","signature":"transfer(tag32,uint256)","selector":"0x3b1f033a","inputs":[{"name":"sk","type":"bytes32","private":true},{"name":"to","type":"tag32"},{"name":"amount","type":"uint256"}]}]"#;

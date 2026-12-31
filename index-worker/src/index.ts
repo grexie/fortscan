@@ -149,7 +149,13 @@ export function verifyFinalityCertificateQuorum(
   expectedChainId: number,
   expectedGenesisHex: string,
   trustedValidators: readonly string[]
-): { verifiedSigners: string[]; quorumRequired: number; height: number } {
+): {
+  verifiedSigners: string[];
+  quorumRequired: number;
+  height: number;
+  minTimestampMs: number;
+  maxTimestampMs: number;
+} {
   const roster = new Set(
     trustedValidators.map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0)
   );
@@ -220,6 +226,8 @@ export function verifyFinalityCertificateQuorum(
 
   const seen = new Set<string>();
   const verifiedSigners: string[] = [];
+  let minTimestampMs = Number.POSITIVE_INFINITY;
+  let maxTimestampMs = 0;
 
   for (const att of cert.attestations) {
     if (!att || typeof att !== "object" || !att.roots || typeof att.roots !== "object") {
@@ -298,6 +306,8 @@ export function verifyFinalityCertificateQuorum(
       if (mlDsa65PublicVerify(pk, ckptDigest, sig, FORT_SIG_CONTEXT)) {
         seen.add(valNorm);
         verifiedSigners.push(valRaw);
+        if (att.timestamp_ms < minTimestampMs) minTimestampMs = att.timestamp_ms;
+        if (att.timestamp_ms > maxTimestampMs) maxTimestampMs = att.timestamp_ms;
       }
     } catch {
       continue;
@@ -310,7 +320,7 @@ export function verifyFinalityCertificateQuorum(
     );
   }
 
-  return { verifiedSigners, quorumRequired, height: certHeight };
+  return { verifiedSigners, quorumRequired, height: certHeight, minTimestampMs, maxTimestampMs };
 }
 
 const CHAIN_ID = Number(process.env.FORT_CHAIN_ID || "4314");
@@ -399,6 +409,7 @@ export interface IndexerCursor {
   block_hash: string;
   genesis_hash: string;
   indexed_block1_hash: string;
+  last_certified_timestamp_ms?: number;
 }
 
 export interface DdbLike {
@@ -707,6 +718,7 @@ export function createIndexer(cfg: IndexerConfig) {
           block_hash: cursor.block_hash,
           genesis_hash: cursor.genesis_hash,
           indexed_block1_hash: cursor.indexed_block1_hash,
+          last_certified_timestamp_ms: cursor.last_certified_timestamp_ms ?? 0,
           updated_at: new Date().toISOString(),
         },
       })
@@ -725,6 +737,7 @@ export function createIndexer(cfg: IndexerConfig) {
       block_hash: String(res?.Item?.block_hash ?? ""),
       genesis_hash: String(res?.Item?.genesis_hash ?? ""),
       indexed_block1_hash: String(res?.Item?.indexed_block1_hash ?? ""),
+      last_certified_timestamp_ms: Number(res?.Item?.last_certified_timestamp_ms ?? 0),
     };
     return cursorState;
   }
@@ -801,7 +814,12 @@ export function createIndexer(cfg: IndexerConfig) {
   let pendingResetFingerprint: string | null = null;
   let pendingResetCount = 0;
 
-  async function verifyFinalityCertificateForReset(expectedGenesis: string): Promise<void> {
+  async function verifyFinalityCertificateForReset(
+    expectedGenesis: string,
+    tip: number,
+    cur: IndexerCursor,
+    liveBlock1Hash: string
+  ): Promise<{ minTimestampMs: number; maxTimestampMs: number }> {
     let rawCert: any;
     try {
       rawCert = await cfg.rpcFetch<any>("/finality/latest");
@@ -810,7 +828,31 @@ export function createIndexer(cfg: IndexerConfig) {
         `EXPLORER-008: /finality/latest unavailable while confirming chain reset (${err?.message || err}); refusing destructive purge`
       );
     }
-    verifyFinalityCertificateQuorum(rawCert, cfg.chainId, expectedGenesis, trustedValidators);
+    const res = verifyFinalityCertificateQuorum(
+      rawCert,
+      cfg.chainId,
+      expectedGenesis,
+      trustedValidators
+    );
+    // PQ-001: Require cert.height === tip so stale historical certificates cannot authorize resets
+    if (res.height !== tip) {
+      throw new Error(
+        `PQ-001: /finality/latest height (${res.height}) != /status tip (${tip}); refusing destructive purge`
+      );
+    }
+    const isGenesisReset = Boolean(cur.genesis_hash && expectedGenesis !== cur.genesis_hash);
+    if (!isGenesisReset) {
+      const hasConflictingBlock1 = Boolean(
+        cur.indexed_block1_hash && liveBlock1Hash && liveBlock1Hash !== cur.indexed_block1_hash
+      );
+      const lastTs = cur.last_certified_timestamp_ms ?? 0;
+      if (!hasConflictingBlock1 || res.minTimestampMs <= lastTs) {
+        throw new Error(
+          `PQ-001: reset certificate timestamp (${res.minTimestampMs}) is not strictly newer than indexed cursor timestamp (${lastTs}) with a conflicting block #1 hash; refusing destructive purge`
+        );
+      }
+    }
+    return { minTimestampMs: res.minTimestampMs, maxTimestampMs: res.maxTimestampMs };
   }
 
   /**
@@ -897,8 +939,13 @@ export function createIndexer(cfg: IndexerConfig) {
         );
       }
 
-      // EXPLORER-008 Rule 3: Cross-check verified /finality/latest before counting confirmation.
-      await verifyFinalityCertificateForReset(liveGenesis);
+      // EXPLORER-008 + PQ-001 Rule 3: Cross-check verified /finality/latest at exact tip & monotonic timestamp.
+      const resetCert = await verifyFinalityCertificateForReset(
+        liveGenesis,
+        tip,
+        cur,
+        liveBlock1Hash
+      );
 
       // EXPLORER-008 Rule 4: Require consecutive matching polls before executing destructive purge.
       const fingerprint = `${liveGenesis}:${liveBlock1Hash}:${resetReason}`;
@@ -924,7 +971,13 @@ export function createIndexer(cfg: IndexerConfig) {
       );
       contractInterfacesCache.clear();
       await purgeStaleTablesOnReset();
-      cur = { height: 0, block_hash: "", genesis_hash: liveGenesis, indexed_block1_hash: liveBlock1Hash };
+      cur = {
+        height: 0,
+        block_hash: "",
+        genesis_hash: liveGenesis,
+        indexed_block1_hash: liveBlock1Hash,
+        last_certified_timestamp_ms: resetCert.minTimestampMs,
+      };
       await persistCursor(cur);
       // Also clear on_demand_cursor so the Solid app restarts cleanly on the new chain
       await cfg.ddb.send(
@@ -1190,11 +1243,16 @@ export function createIndexer(cfg: IndexerConfig) {
       height === 1 && blockHash
         ? blockHash
         : block1Hash || cur.indexed_block1_hash;
+    const blockTsMs = Number(block?.header?.timestamp_ms ?? 0);
+    const nextCertifiedTs = Number.isSafeInteger(blockTsMs) && blockTsMs > 0
+      ? Math.max(cur.last_certified_timestamp_ms ?? 0, blockTsMs)
+      : (cur.last_certified_timestamp_ms ?? 0);
     const nextCursor: IndexerCursor = {
       height,
       block_hash: blockHash,
       genesis_hash: genesisHash || cur.genesis_hash,
       indexed_block1_hash: resolvedBlock1,
+      last_certified_timestamp_ms: nextCertifiedTs,
     };
 
     if (writes > 0) {

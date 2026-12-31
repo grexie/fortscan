@@ -9,6 +9,7 @@ import { PrivacyBadge } from "../components/PrivacyBadge";
 import { RelativeTime } from "../components/RelativeTime";
 import { formatUnits, normalizeHex } from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import { honeypotClient, type EncryptedNoteWire } from "../wallet/client";
 
 type TabId = "overview" | "notes" | "call" | "logs" | "json";
@@ -49,6 +50,7 @@ export const TxDetailPage: React.FC = () => {
           setNullifierStates(map);
         }
       } catch (e) {
+        console.error("[fortscan:tx] getTx failed", formatErrorLogMeta(e));
         if (active) setError(e instanceof Error ? e.message : "Transaction not found");
       } finally {
         if (active) setLoading(false);
@@ -94,6 +96,7 @@ export const TxDetailPage: React.FC = () => {
   const wireNotes: EncryptedNoteWire[] = (shielded?.encrypted_notes || [])
     .map((n, idx) => ({
       outputIndex: idx,
+      kemAlg: (n as { kem_alg?: number }).kem_alg,
       kemCiphertextHex: normalizeHex(n.kem_ciphertext, false),
       ephemeralTagHex: normalizeHex(n.ephemeral_tag, false),
       ciphertextHex: normalizeHex(n.ciphertext, false),
@@ -104,7 +107,7 @@ export const TxDetailPage: React.FC = () => {
     }))
     .filter(
       (n) =>
-        n.kemCiphertextHex.length === 2176 &&
+        n.kemCiphertextHex.length === 3136 &&
         n.ephemeralTagHex.length === 8 &&
         n.ciphertextHex.length === 288 &&
         n.macHex.length === 64
@@ -128,6 +131,7 @@ export const TxDetailPage: React.FC = () => {
     try {
       await decryptTxNotes(cleanHash, tx.block_height ?? 0, wireNotes);
     } catch (e) {
+      console.error("[fortscan:tx] decryptTxNotes failed", formatErrorLogMeta(e));
       setDecryptErr(e instanceof Error ? e.message : "Failed to decrypt with Honeypot");
     } finally {
       setDecrypting(false);
@@ -165,6 +169,7 @@ export const TxDetailPage: React.FC = () => {
         "Exported single-transaction Auditor Viewing Receipt directly inside Honeypot (plaintext values and blinding never entered fortscan.grexie.com)."
       );
     } catch (e) {
+      console.error("[fortscan:tx] exportAuditReceipt failed", formatErrorLogMeta(e));
       setAuditMsg(e instanceof Error ? e.message : "Audit receipt export cancelled");
     }
   };
@@ -195,7 +200,8 @@ export const TxDetailPage: React.FC = () => {
             type="button"
             disabled={decrypting}
             onClick={() => void onDecrypt()}
-            className="fs-btn-primary"
+            data-pii="true"
+            className="fs-btn-primary ph-no-capture"
           >
             <Eye className="h-3.5 w-3.5" />
             {decrypting
@@ -206,18 +212,24 @@ export const TxDetailPage: React.FC = () => {
       </div>
 
       {decryptErr && (
-        <div className="rounded-lg border border-[#F5C2C7] bg-[#F8D7DA] px-4 py-2.5 text-[12.5px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]">
+        <div
+          data-pii="true"
+          className="ph-no-capture rounded-lg border border-[#F5C2C7] bg-[#F8D7DA] px-4 py-2.5 text-[12.5px] text-[#842029] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#F5A3AB]"
+        >
           {decryptErr}
         </div>
       )}
       {auditMsg && (
-        <div className="rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#56D39A]">
+        <div
+          data-pii="true"
+          className="ph-no-capture rounded-lg border border-[#D1E7DD] bg-[#F0F9F4] px-4 py-2.5 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#56D39A]"
+        >
           {auditMsg}
         </div>
       )}
 
       {decrypted.length > 0 && (
-        <div className="fs-card p-4 space-y-2.5">
+        <div data-pii="true" className="fs-card ph-no-capture p-4 space-y-2.5">
           <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#0F5132] dark:text-[#56D39A]">
             <ShieldCheck className="h-4 w-4" />
             Honeypot Isolated Wallet View (plaintext values, directions, memos &amp; keys rendered strictly inside honeypot.grexie.com)

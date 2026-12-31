@@ -29,6 +29,7 @@ pub const MAX_VERIFY_PER_MIN: u32 = 5;
 pub const AUTH_ENDPOINT_RPM: u32 = 30;
 pub const REGISTER_IP_PER_HOUR: u32 = 5;
 pub const REGISTER_ANONYMOUS_DEV_PER_HOUR: u32 = 20;
+pub const DCR_IP_PER_HOUR: u32 = 10;
 pub const DEPLOY_STAGE_PER_HOUR: u32 = 20;
 const RATE_WINDOW_SECS: u64 = 60;
 const HOUR_WINDOW_SECS: u64 = 3_600;
@@ -130,6 +131,8 @@ struct RateBucket {
     window_start_s: u64,
     #[serde(rename = "c")]
     count: u32,
+    #[serde(rename = "e", default)]
+    expires_at_s: u64,
 }
 
 thread_local! {
@@ -544,19 +547,29 @@ fn check_bucket_with_window(
     let decision = LOCAL_RATE_BUCKETS.with(|cell| {
         let mut map = cell.borrow_mut();
         if map.len() >= MAX_RATE_BUCKETS {
-            map.retain(|_, b| b.window_start_s == window_start_s);
+            // Retain all unexpired buckets across ALL window durations (e.g. 60s AND 3600s) (`FORTSCAN-005`)
+            map.retain(|_, b| b.expires_at_s > now_s);
             if map.len() >= MAX_RATE_BUCKETS {
-                map.clear();
+                // Evict soonest-expiring short-window buckets first, preserving 3600s buckets
+                let mut entries: Vec<(String, u64)> =
+                    map.iter().map(|(k, v)| (k.clone(), v.expires_at_s)).collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                let to_drop = entries.len().saturating_sub(MAX_RATE_BUCKETS / 2);
+                for (k, _) in entries.into_iter().take(to_drop) {
+                    map.remove(&k);
+                }
             }
         }
         let bucket = map.entry(bucket_key.to_string()).or_insert(RateBucket {
             window_start_s,
             count: 0,
+            expires_at_s: reset_epoch_s,
         });
         if bucket.window_start_s != window_start_s {
             bucket.window_start_s = window_start_s;
             bucket.count = 0;
         }
+        bucket.expires_at_s = reset_epoch_s;
         let current = bucket.count.max(db_count);
         if current.saturating_add(cost) > limit {
             bucket.count = current;
@@ -581,6 +594,7 @@ fn check_bucket_with_window(
     let next_bucket = RateBucket {
         window_start_s,
         count: decision.1,
+        expires_at_s: reset_epoch_s,
     };
     let _ = db::put_json(TABLE_RL, bucket_key, None, &next_bucket);
 
@@ -630,6 +644,16 @@ pub fn check_register_ip_rate_limit(ip: &str) -> RateLimitStatus {
 pub fn check_deploy_stage_rate_limit(account_id: &str) -> RateLimitStatus {
     let key = format!("STAGE#{account_id}");
     check_bucket_with_window(&key, DEPLOY_STAGE_PER_HOUR, 1, HOUR_WINDOW_SECS)
+}
+
+/// Per-IP Dynamic Client Registration cap (10 registrations/hour) (`FORTSCAN-005`).
+pub fn check_dcr_ip_rate_limit(ip: &str) -> RateLimitStatus {
+    let (key, limit) = if ip == "anonymous" {
+        ("DCR_IP#anonymous_dev".to_string(), DCR_IP_PER_HOUR * 2)
+    } else {
+        (format!("DCR_IP#{ip}"), DCR_IP_PER_HOUR)
+    };
+    check_bucket_with_window(&key, limit, 1, HOUR_WINDOW_SECS)
 }
 
 /// Read-only inspection of current-minute per-account API & verify usage for `/api/v1/dev/me`.
@@ -747,5 +771,25 @@ mod tests {
             ..verify_only_key
         };
         assert!(!temp_key.can_mint_temp_keys());
+    }
+
+    #[test]
+    fn rate_bucket_compaction_retains_unexpired_hourly_buckets() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hourly = check_register_ip_rate_limit("198.51.100.88");
+        assert!(hourly.allowed);
+        assert_eq!(hourly.used, 1);
+
+        // Fill > MAX_RATE_BUCKETS 60s buckets to trigger compaction
+        for i in 0..(MAX_RATE_BUCKETS + 50) {
+            let _ = check_bucket_with_window(&format!("API#ip:10.0.{}.{}", i / 256, i % 256), 30, 1, 60);
+        }
+
+        // The active 3600s hourly bucket MUST NOT have been evicted!
+        let hourly_after = check_register_ip_rate_limit("198.51.100.88");
+        assert!(hourly_after.allowed);
+        assert_eq!(hourly_after.used, 2);
     }
 }

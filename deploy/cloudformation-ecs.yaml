@@ -40,7 +40,7 @@ Parameters:
     Default: https://rpc.mainnet.fortitude.grexie.com
   DefaultForcVersion:
     Type: String
-    Default: v0.8.11
+    Default: v0.9.0
   VerifierDesiredCount:
     Type: Number
     Default: 2
@@ -146,9 +146,13 @@ Resources:
                 Action:
                   - s3:GetObject
                   - s3:PutObject
-                  - s3:DeleteObject
                 Resource:
                   - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/*'
+              - Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/deploy-intents/*'
 
   # ---------------------------------------------------------------------------
   # 3. CloudWatch Log Groups

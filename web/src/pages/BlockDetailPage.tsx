@@ -15,6 +15,7 @@ import {
   type FinalityCertificateJson,
   type FinalityVerificationResult,
 } from "../crypto/verify";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 
 type TabId = "overview" | "txs" | "finality" | "roots" | "json";
 
@@ -54,6 +55,7 @@ export const BlockDetailPage: React.FC = () => {
           if (active) setCert(null);
         }
       } catch (e) {
+        console.error("[fortscan:block] getBlock failed", formatErrorLogMeta(e));
         if (active) setError(e instanceof Error ? e.message : "Block not found");
       } finally {
         if (active) setLoading(false);

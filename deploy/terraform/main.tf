@@ -65,6 +65,21 @@ resource "aws_dynamodb_table" "simple" {
     }
   }
 
+  # AWS-010: Enable ttl_epoch_s TTL on meta table so single-use tombstones and expired DCR clients auto-expire
+  dynamic "ttl" {
+    for_each = each.key == "meta" ? [1] : []
+    content {
+      attribute_name = "ttl_epoch_s"
+      enabled        = true
+    }
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  deletion_protection_enabled = var.chain_id == 4134 ? true : var.enable_deletion_protection
+
   tags = {
     Project = "fortscan"
     ChainId = tostring(var.chain_id)
@@ -101,6 +116,12 @@ resource "aws_dynamodb_table" "token_holders" {
     read_capacity   = var.billing_mode == "PROVISIONED" ? 2 : null
     write_capacity  = var.billing_mode == "PROVISIONED" ? 2 : null
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  deletion_protection_enabled = var.chain_id == 4134 ? true : var.enable_deletion_protection
 
   tags = {
     Project = "fortscan"
@@ -185,14 +206,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "sources" {
   }
 }
 
-# FORTSCAN-017: Prefer short-lived STS / OIDC IAM Role (zero wildcard account ARNs; policy matches actual runtime tables)
+# AWS-010 & FORTSCAN-017: Unified parameterized IAM Roles & Policies (never trusts :root;
+# runtime intentionally omits Scan/BatchWriteItem/DeleteItem on indexed tables per FORTSCAN-001;
+# s3:DeleteObject is scoped strictly to sources/deploy-intents/*).
 data "aws_iam_policy_document" "fortscan_runtime_assume" {
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRole"]
     principals {
-      type        = "AWS"
-      identifiers = var.runtime_trusted_principal_arns != null ? var.runtime_trusted_principal_arns : ["arn:aws:iam::${local.account_id}:root"]
+      type = "AWS"
+      identifiers = (
+        length(var.runtime_trusted_principal_arns) > 0
+        ? var.runtime_trusted_principal_arns
+        : ["arn:aws:iam::${local.account_id}:role/${var.solid_runtime_caller_role_name}"]
+      )
     }
   }
 }
@@ -251,10 +278,107 @@ resource "aws_iam_role_policy" "fortscan_runtime" {
         ]
       },
       {
-        Sid      = "S3SourcesReadWrite"
+        Sid      = "S3SourcesReadAndPublish"
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"]
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
         Resource = [aws_s3_bucket.sources.arn, "${aws_s3_bucket.sources.arn}/sources/*"]
+      },
+      {
+        Sid      = "S3DeployIntentsDelete"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = ["${aws_s3_bucket.sources.arn}/sources/deploy-intents/*"]
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role" "fortscan_index_worker" {
+  name = "fortscan-index-worker-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+  tags = {
+    Project = "fortscan"
+  }
+}
+
+resource "aws_iam_role_policy" "fortscan_index_worker" {
+  name = "fortscan-index-worker-scoped-policy"
+  role = aws_iam_role.fortscan_index_worker.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid    = "FortscanIndexWorkerDynamoDbScoped"
+      Effect = "Allow"
+      Action = [
+        "dynamodb:BatchWriteItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:UpdateItem",
+      ]
+      Resource = flatten([
+        for cid in local.supported_chain_ids : [
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*",
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*/index/*",
+        ]
+      ])
+    }]
+  })
+}
+
+resource "aws_iam_role" "fortscan_verifier" {
+  name = "fortscan-verifier-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+  tags = {
+    Project = "fortscan"
+  }
+}
+
+resource "aws_iam_role_policy" "fortscan_verifier" {
+  name = "fortscan-verifier-scoped-policy"
+  role = aws_iam_role.fortscan_verifier.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "FortscanVerifierDynamoDbScoped"
+        Effect = "Allow"
+        Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+        Resource = flatten([
+          for cid in local.supported_chain_ids : [
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_contracts",
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_directory",
+            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_verified_sources",
+          ]
+        ])
+      },
+      {
+        Sid      = "FortscanVerifierSourcesS3ReadPublish"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject"]
+        Resource = "${aws_s3_bucket.sources.arn}/sources/*"
+      },
+      {
+        Sid      = "FortscanVerifierDeployIntentsDelete"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.sources.arn}/sources/deploy-intents/*"
       }
     ]
   })

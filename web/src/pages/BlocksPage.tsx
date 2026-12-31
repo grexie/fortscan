@@ -7,6 +7,7 @@ import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { RelativeTime } from "../components/RelativeTime";
 import { formatUnits } from "../codec/fip4";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 
 const PAGE_SIZE = 15;
 
@@ -37,6 +38,7 @@ export const BlocksPage: React.FC = () => {
       const sorted = [...(resp.blocks || [])].sort((a, b) => b.header.height - a.header.height);
       setHistoricalBlocks(sorted);
     } catch (e) {
+      console.error("[fortscan:blocks] loadBlocksPage failed", formatErrorLogMeta(e));
       setErr(e instanceof Error ? e.message : "Failed to load blocks");
     } finally {
       setLoading(false);

@@ -9,6 +9,7 @@ import {
   formatUnits,
 } from "../../codec/fip4";
 import { HashText } from "../CopyButton";
+import { formatErrorLogMeta } from "../../analytics/consoleSanitizer";
 
 const FRC134_ASSURANCE_CLASSES = [
   { tag: 0, name: "Unreserved", backing: "Shared vault available balance", exclusive: "No", risk: "Bounded locally by provider policy" },
@@ -68,6 +69,7 @@ export const ContractStorageTab: React.FC<{
       }
       setSlotResult({ ...val, proof });
     } catch (e) {
+      console.error("[fortscan:storage] getStorageAt failed", formatErrorLogMeta(e));
       setSlotErr(e instanceof Error ? e.message : "Failed to read storage slot");
     } finally {
       setSlotLoading(false);
@@ -84,6 +86,7 @@ export const ContractStorageTab: React.FC<{
       setDerivedKey(key);
       setSlotKeyHex(key);
     } catch (e) {
+      console.error("[fortscan:storage] deriveMappingKey failed", formatErrorLogMeta(e));
       setSlotErr(e instanceof Error ? e.message : "Failed to derive mapping key");
     }
   };
@@ -99,6 +102,7 @@ export const ContractStorageTab: React.FC<{
       const res = await fortscanApi.getCustodyBucket(chainId, address, id, h);
       setBucketRes(res);
     } catch (err) {
+      console.error("[fortscan:storage] getCustodyBucket failed", formatErrorLogMeta(err));
       setBucketErr(err instanceof Error ? err.message : "Bucket lookup failed");
     } finally {
       setBucketLoading(false);

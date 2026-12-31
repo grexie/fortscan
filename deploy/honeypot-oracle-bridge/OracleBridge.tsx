@@ -14,9 +14,9 @@
  * 4. Full bridge method parity (`fort_decryptNotes`, `fort_decryptContractActivity`,
  *    `fort_exportAuditReceipt`, `fort_requestWriteCall`) with per-request cap & scope enforcement.
  * 5. Clear-signing confirmation for `fort_requestWriteCall`: validates `WriteCallRequestSchema`
- *    (including `selectorHex === computeFip4SelectorHex(methodSignature)`), rejects concurrent
- *    pending writes, and displays full `contractAddress`, `methodSignature`, `selectorHex`,
- *    raw `calldataHex`, `attachedFortBaseUnits`, and `privateWitnessHint`.
+ *    (including `selectorHex === computeFip4SelectorHex(methodSignature)` and `chainId`),
+ *    locally decodes `calldataHex` via `decodeFip4CalldataArgs` (NEVER trusting `privateWitnessHint`),
+ *    enforces `ev.source === window.opener`, single `bridge_init`, and short write-session TTL (`INTERCHAIN-002`).
  */
 
 import React, { useEffect, useRef, useState } from "react";
@@ -26,17 +26,20 @@ import {
   ConnectWriteSessionParamsSchema,
   DecryptContractActivityParamsSchema,
   DecryptNotesParamsSchema,
+  DEFAULT_WRITE_TTL_SECONDS,
   ExportAuditReceiptParamsSchema,
   FORTSCAN_BRIDGE_PROTOCOL,
   MAX_NOTES_PER_DECRYPT_REQUEST,
   MAX_VIEW_TTL_SECONDS,
   WriteCallRequestSchema,
+  decodeFip4CalldataArgs,
   redactContractActivityForExplorer,
   redactNoteViewForExplorer,
   type AuditReceiptBundle,
   type AuditReceiptExportAck,
   type ConnectViewSessionParams,
   type ConnectWriteSessionParams,
+  type DecodedFip4Arg,
   type DecryptContractActivityParams,
   type DecryptNotesParams,
   type ExportAuditReceiptParams,
@@ -91,6 +94,7 @@ type PendingConsent =
 
 interface PendingWrite {
   req: WriteCallRequest;
+  decodedArgs: DecodedFip4Arg[];
   resolve: (v: WriteCallReceipt) => void;
   reject: (e: Error) => void;
 }
@@ -290,11 +294,19 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             break;
           }
           case "fort_requestWriteCall": {
-            // Enforces selectorHex === SHA3-256(methodSignature)[0..4] via WriteCallRequestSchema!
+            // Enforces selectorHex === SHA3-256(methodSignature)[0..4], chainId, and exact FIP-4 calldata decode!
             const p = WriteCallRequestSchema.parse(req.params);
             const active = writeSessionRef.current;
-            if (!active || p.writeSessionId !== active.grant.writeSessionId) {
-              throw new Error("Write session not authorized");
+            if (
+              !active ||
+              p.writeSessionId !== active.grant.writeSessionId ||
+              (active.grant.expiresAtMs !== undefined && Date.now() >= active.grant.expiresAtMs)
+            ) {
+              revokeWrite();
+              throw new Error("Write session expired or not authorized");
+            }
+            if (p.chainId !== active.grant.chainId) {
+              throw new Error("Write call chainId does not match authorized write session chainId");
             }
             if (
               active.contractAllowlist &&
@@ -302,11 +314,12 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             ) {
               throw new Error("Contract address not in authorized write session allowlist");
             }
+            const decodedArgs = decodeFip4CalldataArgs(p.methodSignature, p.calldataHex);
             if (pendingWriteRef.current) {
               throw new Error("Another write confirmation is already pending");
             }
             const receipt = await new Promise<WriteCallReceipt>((resolve, reject) => {
-              const entry: PendingWrite = { req: p, resolve, reject };
+              const entry: PendingWrite = { req: p, decodedArgs, resolve, reject };
               pendingWriteRef.current = entry;
               setPendingWrite(entry);
             });
@@ -324,12 +337,15 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
       }
     };
 
+    let initialized = false;
     const onMessage = (ev: MessageEvent) => {
+      if (ev.source !== window.opener) return;
       if (ev.origin !== requestedOrigin) return;
       if (ev.data?.protocol !== FORTSCAN_BRIDGE_PROTOCOL || ev.data?.type !== "bridge_init") return;
+      if (initialized) return;
       const port = ev.ports[0];
       if (!port) return;
-      // Close any obsolete port before attaching new port
+      initialized = true;
       portRef.current?.close();
       portRef.current = port;
       port.onmessage = (msgEv: MessageEvent<WalletBridgeRequest>) => {
@@ -444,6 +460,7 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
                     writeSessionId: `ws_${crypto.randomUUID().replace(/-/g, "")}`,
                     chainId: pc.params.chainId,
                     walletLabel: handlersRef.current.walletLabel,
+                    expiresAtMs: Date.now() + DEFAULT_WRITE_TTL_SECONDS * 1000,
                   };
                   const allow = pc.params.contractAllowlist?.length
                     ? new Set(pc.params.contractAllowlist.map((a) => a.toLowerCase()))
@@ -513,6 +530,9 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
           <h4>Confirm Contract Write (Clear Signing)</h4>
           <div style={{ fontSize: 12, wordBreak: "break-all" }}>
             <div>
+              <strong>Chain ID:</strong> <code>{pendingWrite.req.chainId}</code>
+            </div>
+            <div>
               <strong>Contract:</strong> <code>{pendingWrite.req.contractAddress}</code>
             </div>
             <div>
@@ -528,15 +548,22 @@ export const OracleBridge: React.FC<{ handlers: HoneypotOracleHandlers }> = ({ h
             <div>
               <strong>Calldata Args Hex:</strong> <code>{pendingWrite.req.calldataHex}</code>
             </div>
-            {pendingWrite.req.privateWitnessHint &&
-              Object.keys(pendingWrite.req.privateWitnessHint).length > 0 && (
-                <div style={{ marginTop: 6 }}>
-                  <strong>Decoded Arguments Preview:</strong>
-                  <pre style={{ fontSize: 11, overflow: "auto" }}>
-                    {JSON.stringify(pendingWrite.req.privateWitnessHint, null, 2)}
-                  </pre>
-                </div>
-              )}
+            {pendingWrite.decodedArgs.length > 0 && (
+              <div style={{ marginTop: 6 }}>
+                <strong>Locally Decoded Arguments (from calldataHex):</strong>
+                <pre style={{ fontSize: 11, overflow: "auto" }}>
+                  {JSON.stringify(
+                    pendingWrite.decodedArgs.map((a) => ({
+                      index: a.index,
+                      type: a.type,
+                      value: a.formatted,
+                    })),
+                    null,
+                    2
+                  )}
+                </pre>
+              </div>
+            )}
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
             <button

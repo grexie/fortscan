@@ -5,6 +5,7 @@ import { fortscanApi } from "../api/client";
 import { fetchDevMe, type DevMeResponse } from "../api/passkeyAuth";
 import { useApp } from "../context/AppContext";
 import { isValidFortAddress } from "../codec/fip4";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 
 interface SourceFileEntry {
   path: string;
@@ -34,7 +35,7 @@ export const VerifyPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { chainId, netPath } = useApp();
   const [address, setAddress] = useState(searchParams.get("address") || "");
-  const [forcVersion, setForcVersion] = useState("v0.8.11");
+  const [forcVersion, setForcVersion] = useState("v0.9.0");
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
@@ -47,7 +48,10 @@ export const VerifyPage: React.FC = () => {
   useEffect(() => {
     fetchDevMe()
       .then((me) => setDevSession(me))
-      .catch(() => setDevSession(null));
+      .catch((err) => {
+        console.error("[fortscan:verify] fetchDevMe failed", formatErrorLogMeta(err));
+        setDevSession(null);
+      });
   }, []);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{
@@ -105,6 +109,7 @@ export const VerifyPage: React.FC = () => {
       );
       setResult(res);
     } catch (err) {
+      console.error("[fortscan:verify] verifyContractSource failed", formatErrorLogMeta(err));
       setResult({
         verified: false,
         error: err instanceof Error ? err.message : "Verification request failed",
@@ -147,6 +152,7 @@ export const VerifyPage: React.FC = () => {
               onChange={(e) => setForcVersion(e.target.value)}
               className="fs-input font-mono"
             >
+              <option value="v0.9.0">forc v0.9.0 (Protocol V17 / Hardened FRI &amp; FIP-118)</option>
               <option value="v0.8.11">forc v0.8.11 (Protocol V16 / &gt;100b Proven FRI)</option>
               <option value="v0.8.10">forc v0.8.10 (Protocol V16 / &gt;100b Proven FRI)</option>
               <option value="v0.8.9">forc v0.8.9 (Protocol V16 / FIP-117)</option>
@@ -195,7 +201,10 @@ export const VerifyPage: React.FC = () => {
             <label className="fs-label mb-1.5 block">
               Fortscan Verify API Key (<code>X-API-Key</code>)
               {devSession && (
-                <span className="ml-2 font-normal normal-case text-[#157347] dark:text-[#6EE7B7]">
+                <span
+                  data-pii="true"
+                  className="ph-no-capture ml-2 font-normal normal-case text-[#157347] dark:text-[#6EE7B7]"
+                >
                   (Optional — signed in via Passkey as {devSession.account.handle}, 5 verifications/min)
                 </span>
               )}
@@ -210,12 +219,13 @@ export const VerifyPage: React.FC = () => {
                   ? "Optional override key (leave blank to use signed-in Passkey session)"
                   : "fs_live_... or fs_tmp_... (or sign in with a Passkey on /developers)"
               }
-              className="fs-input font-mono"
+              data-pii="true"
+              className="fs-input ph-no-capture font-mono"
             />
           </div>
         </div>
 
-        <div className="space-y-3">
+        <div data-pii="true" className="ph-no-capture space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="fs-label">Forlica (.for) Source Files</span>
             <div className="flex items-center gap-2">
@@ -227,7 +237,8 @@ export const VerifyPage: React.FC = () => {
                   multiple
                   accept=".for,.txt,.json"
                   onChange={(e) => void onUploadFiles(e)}
-                  className="hidden"
+                  data-pii="true"
+                  className="hidden ph-no-capture"
                 />
               </label>
               <button type="button" onClick={addFile} className="fs-btn-secondary">

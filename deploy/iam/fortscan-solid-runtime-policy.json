@@ -55,9 +55,17 @@
         "s3:PutObject"
       ],
       "Resource": [
-        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-eu-west-1",
-        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-eu-west-1/sources/*"
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>",
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/*"
       ]
+    },
+    {
+      "Sid": "FortscanRuntimeDeployIntentsDelete",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/deploy-intents/*"
     }
   ]
 }

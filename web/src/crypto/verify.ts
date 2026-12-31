@@ -1590,3 +1590,25 @@ export function computeBlockHeaderHash(header: Record<string, any>): string {
 
   return bytesToHex(sha3_256(concatBytes(...chunks)), true);
 }
+
+/**
+ * Computes whether SupplyPage may render the green ML-DSA-65 quorum-verified badge (`PQ-002`).
+ * Requires invariants/root match AND cryptographic certificate binding to both block header and supply_root.
+ */
+export function isSupplyBadgeFullyVerified(
+  verifyResult: Pick<
+    SupplyVerificationResult,
+    "invariantsPassed" | "matchesReportedRoot" | "matchesHeaderRoot"
+  > | null,
+  certResult: Pick<FinalityVerificationResult, "valid" | "headerBound" | "supplyRootMatches"> | null
+): boolean {
+  if (!verifyResult) return false;
+  const rootAndHeaderOk =
+    verifyResult.invariantsPassed &&
+    verifyResult.matchesReportedRoot &&
+    verifyResult.matchesHeaderRoot;
+  return (
+    rootAndHeaderOk &&
+    Boolean(certResult?.valid && certResult?.headerBound && certResult?.supplyRootMatches)
+  );
+}

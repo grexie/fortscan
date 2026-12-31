@@ -38,7 +38,7 @@ const MIN_AUTH_TOKEN_BYTES = 32;
 const MAX_SOURCE_FILES = 64;
 const MAX_TOTAL_SOURCE_BYTES = 1_500_000;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
-export const DEFAULT_FORC_VERSION = "v0.8.11";
+export const DEFAULT_FORC_VERSION = "v0.9.0";
 
 /**
  * Extracts normalized `vX.Y.Z` compiler version from `forc --version` stdout
@@ -225,13 +225,14 @@ function lexSourceTokens(filePath: string, source: string): LexToken[] {
   return tokens;
 }
 
-/**
- * Extracts and validates ALL local `import` targets using a stateful lexer (`FORTSCAN-007`),
- * catching multi-line imports, `as Alias` imports, comments inside `import/**\/...`,
- * semicolons/mixed quotes inside import strings, and code string literals containing `"import"`.
- */
-export function extractAndValidateImports(filePath: string, source: string): string[] {
-  const imports: string[] = [];
+interface ParsedImportTarget {
+  rawTarget: string;
+  primary: string;
+  fallback?: string;
+}
+
+function extractImportTargets(filePath: string, source: string): ParsedImportTarget[] {
+  const imports: ParsedImportTarget[] = [];
   const tokens = lexSourceTokens(filePath, source);
 
   for (let idx = 0; idx < tokens.length; idx++) {
@@ -270,20 +271,17 @@ export function extractAndValidateImports(filePath: string, source: string): str
           throw new Error(`Disallowed import path "${rawTarget}" in ${filePath}`);
         }
         const baseDir = path.posix.dirname(filePath);
-        const resolved = path.posix.normalize(
-          rawTarget.startsWith("./")
-            ? path.posix.join(baseDir, rawTarget)
-            : baseDir === "."
-              ? rawTarget
-              : path.posix.join(baseDir, rawTarget)
+        const primary = path.posix.normalize(
+          baseDir === "." ? rawTarget : path.posix.join(baseDir, rawTarget)
         );
-        if (resolved.startsWith("..") || path.posix.isAbsolute(resolved)) {
+        if (primary.startsWith("..") || path.posix.isAbsolute(primary)) {
           throw new Error(`Import path "${rawTarget}" escapes project root in ${filePath}`);
         }
-        imports.push(resolved);
-        if (!rawTarget.startsWith("./")) {
-          imports.push(path.posix.normalize(rawTarget));
-        }
+        const fallback =
+          !rawTarget.startsWith("./") && baseDir !== "."
+            ? path.posix.normalize(rawTarget)
+            : undefined;
+        imports.push({ rawTarget, primary, fallback });
       }
     }
     if (!foundSemicolon && foundString) {
@@ -295,7 +293,17 @@ export function extractAndValidateImports(filePath: string, source: string): str
 }
 
 /**
- * Walks reachable imports from `entryFile` so unreferenced decoy files are never compiled or published.
+ * Extracts and validates ALL local `import` targets using a stateful lexer (`FORTSCAN-007`),
+ * returning `forc`'s canonical single-target resolved path per import (`FORTSCAN-003`).
+ */
+export function extractAndValidateImports(filePath: string, source: string): string[] {
+  return extractImportTargets(filePath, source).map((t) => t.primary);
+}
+
+/**
+ * Walks reachable imports from `entryFile` using `forc`'s exact single-target resolution
+ * (relative to importing file's directory first, else root fallback; rejects ambiguous
+ * dual-target imports where both exist) so uncompiled decoy files are never published (`FORTSCAN-003`).
  */
 export function computeReachableFiles(
   entryFile: string,
@@ -313,10 +321,21 @@ export function computeReachableFiles(
     visited.add(cur);
     reachable[cur] = src;
 
-    const candidates = extractAndValidateImports(cur, src);
-    for (const cand of candidates) {
-      if (files[cand] !== undefined && !visited.has(cand)) {
-        queue.push(cand);
+    const specs = extractImportTargets(cur, src);
+    for (const spec of specs) {
+      const hasPrimary = files[spec.primary] !== undefined;
+      const hasFallback =
+        spec.fallback !== undefined &&
+        spec.fallback !== spec.primary &&
+        files[spec.fallback] !== undefined;
+      if (hasPrimary && hasFallback) {
+        throw new Error(
+          `Ambiguous dual-target import "${spec.rawTarget}" in ${cur}: both "${spec.primary}" and "${spec.fallback}" exist`
+        );
+      }
+      const resolved = hasPrimary ? spec.primary : hasFallback ? spec.fallback! : spec.primary;
+      if (files[resolved] !== undefined && !visited.has(resolved)) {
+        queue.push(resolved);
       }
     }
   }
@@ -692,10 +711,22 @@ export function createVerifyHandler(deps: VerifierDeps) {
         };
       }
 
-      const abi = await fs
-        .readFile(outAbi, "utf8")
-        .then((s) => JSON.parse(s))
-        .catch(() => []);
+      let abi: unknown;
+      try {
+        const rawAbi = await fs.readFile(outAbi, "utf8");
+        abi = JSON.parse(rawAbi);
+        if (!abi || (typeof abi !== "object")) {
+          throw new Error("ABI JSON must be an array or object");
+        }
+      } catch (err: any) {
+        return {
+          status: 500,
+          payload: {
+            verified: false,
+            error: `Failed to parse compiled ABI output: ${err?.message || "invalid JSON"}`,
+          },
+        };
+      }
       const layout =
         storageTarget === "slots"
           ? await fs
@@ -710,8 +741,6 @@ export function createVerifyHandler(deps: VerifierDeps) {
       const verifiedAt = new Date().toISOString();
       const rawVerifiedBy = String(body.verifiedBy ?? body.verified_by ?? "").trim().slice(0, 64);
       const verifiedBy = rawVerifiedBy || undefined;
-      const reqName = typeof body.name === "string" ? body.name.trim().slice(0, 64) || undefined : undefined;
-      const reqSymbol = typeof body.symbol === "string" ? body.symbol.trim().slice(0, 16) || undefined : undefined;
 
       // Write to a per-attempt unique content-addressed S3 key BEFORE conditional DynamoDB PutItem
       // so: (a) transient S3 errors never permanently lock 409, AND (b) a 409 loser ONLY cleans up
@@ -805,14 +834,14 @@ export function createVerifyHandler(deps: VerifierDeps) {
             `${deps.tablePrefix}_${chainId}_contracts`,
             addr,
             compiledHash,
-            "reproducible_source_match",
-            { name: reqName, symbol: reqSymbol }
+            "reproducible_source_match"
           )
           .catch(() => undefined);
       }
 
-      if (deps.updateDirectoryVerifiedFn) {
-        const deployHeight = Number(contractMeta?.deploy_height ?? 0);
+      // Never synthesize `deploy_height = 0` directory rows; only update directory when indexed at height > 0 (`FORTSCAN-003`)
+      const deployHeight = Number(contractMeta?.deploy_height ?? 0);
+      if (deps.updateDirectoryVerifiedFn && Number.isFinite(deployHeight) && deployHeight > 0) {
         const interfaces =
           Array.isArray(contractMeta?.interfaces) && contractMeta!.interfaces.length > 0
             ? contractMeta!.interfaces
@@ -822,8 +851,8 @@ export function createVerifyHandler(deps: VerifierDeps) {
             deploy_height: deployHeight,
             interfaces,
             code_hash: compiledHash,
-            name: contractMeta?.name || reqName,
-            symbol: contractMeta?.symbol || reqSymbol,
+            name: contractMeta?.name,
+            symbol: contractMeta?.symbol,
           })
           .catch(() => {});
       }
@@ -912,6 +941,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
 }
 
 const PER_VERSION_BIN_ENV: ReadonlyArray<readonly [string, string]> = [
+  ["v0.9.0", "FORC_BIN_V0_9_0"],
   ["v0.8.11", "FORC_BIN_V0_8_11"],
   ["v0.8.10", "FORC_BIN_V0_8_10"],
   ["v0.8.9", "FORC_BIN_V0_8_9"],
@@ -1046,41 +1076,33 @@ if (isMain) {
         })
       );
     },
-    updateContractVerifiedFn: async (TableName, address, codeHash, level, meta) => {
+    updateContractVerifiedFn: async (TableName, address, codeHash, level) => {
       const existing = await ddb
         .send(new GetCommand({ TableName, Key: { address } }))
         .then((r) => r.Item)
         .catch(() => undefined);
-      const exprNames: Record<string, string> = {};
       const exprVals: Record<string, unknown> = { ":v": true, ":ch": codeHash, ":vl": level };
       const clauses = ["verified = :v", "code_hash = :ch", "verification_level = :vl"];
-      if (meta?.name) {
-        exprNames["#n"] = "name";
-        exprVals[":n"] = meta.name;
-        clauses.push("#n = if_not_exists(#n, :n)");
-      }
-      if (meta?.symbol) {
-        exprVals[":sym"] = meta.symbol;
-        clauses.push("symbol = if_not_exists(symbol, :sym)");
-      }
       await ddb.send(
         new UpdateCommand({
           TableName,
           Key: { address },
           UpdateExpression: `SET ${clauses.join(", ")}`,
-          ...(Object.keys(exprNames).length > 0 ? { ExpressionAttributeNames: exprNames } : {}),
           ExpressionAttributeValues: exprVals,
         })
       );
       return {
         deploy_height: Number(existing?.deploy_height ?? 0),
         interfaces: Array.isArray(existing?.interfaces) ? (existing!.interfaces as string[]) : ["FRC165"],
-        name: (existing?.name as string | undefined) || meta?.name,
-        symbol: (existing?.symbol as string | undefined) || meta?.symbol,
+        name: existing?.name as string | undefined,
+        symbol: existing?.symbol as string | undefined,
       };
     },
     updateDirectoryVerifiedFn: async (TableName, address, meta) => {
-      const inv = (999_999_999_999n - BigInt(Math.min(meta.deploy_height || 0, 999_999_999_999)))
+      if (!Number.isFinite(meta.deploy_height) || meta.deploy_height <= 0) {
+        return;
+      }
+      const inv = (999_999_999_999n - BigInt(Math.min(meta.deploy_height, 999_999_999_999)))
         .toString()
         .padStart(12, "0");
       const deployRank = `${inv}#${address.toLowerCase()}`;
@@ -1091,7 +1113,7 @@ if (isMain) {
           ":a": address.toLowerCase(),
           ":v": true,
           ":if": meta.interfaces,
-          ":dh": meta.deploy_height || 0,
+          ":dh": meta.deploy_height,
         };
         const clauses = [
           "address = :a",

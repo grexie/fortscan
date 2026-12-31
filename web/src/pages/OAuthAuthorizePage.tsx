@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CheckCircle2, Fingerprint, Plus, ShieldCheck } from "lucide-react";
+import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import {
   approveOAuth,
   fetchDevMe,
@@ -17,6 +18,16 @@ export const OAuthAuthorizePage: React.FC = () => {
   const state = searchParams.get("state") || "";
   const codeChallenge = searchParams.get("code_challenge") || "";
   const codeChallengeMethod = searchParams.get("code_challenge_method") || "S256";
+  const rawScope = searchParams.get("scope") || "";
+  const requestedScopes = Array.from(
+    new Set(
+      rawScope
+        .split(/\s+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  const effectiveScopes = requestedScopes.length > 0 ? requestedScopes : ["read"];
 
   const [clientName, setClientName] = useState("MCP Client");
   const [clientFound, setClientFound] = useState(false);
@@ -46,6 +57,8 @@ export const OAuthAuthorizePage: React.FC = () => {
           setRegisteredRedirects([]);
         }
         setDevMe(me);
+      } catch (err) {
+        console.error("[fortscan:oauth] loadClientAndSession failed", formatErrorLogMeta(err));
       } finally {
         if (active) setLoading(false);
       }
@@ -67,6 +80,7 @@ export const OAuthAuthorizePage: React.FC = () => {
       state,
       code_challenge: codeChallenge,
       code_challenge_method: codeChallengeMethod,
+      scope: effectiveScopes.join(" "),
     });
     window.location.assign(res.redirect_to);
   };
@@ -80,6 +94,7 @@ export const OAuthAuthorizePage: React.FC = () => {
       setDevMe(me);
       await completeApprove();
     } catch (err) {
+      console.error("[fortscan:oauth] passkeyApprove failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Passkey authorization failed");
       setBusy(false);
     }
@@ -93,6 +108,7 @@ export const OAuthAuthorizePage: React.FC = () => {
       setDevMe(me);
       await completeApprove();
     } catch (err) {
+      console.error("[fortscan:oauth] switchPasskeyApprove failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Passkey sign-in failed");
       setBusy(false);
     }
@@ -109,6 +125,7 @@ export const OAuthAuthorizePage: React.FC = () => {
       setDevMe(me);
       await completeApprove();
     } catch (err) {
+      console.error("[fortscan:oauth] createPasskeyApprove failed", formatErrorLogMeta(err));
       setError(err instanceof Error ? err.message : "Passkey registration failed");
       setBusy(false);
     }
@@ -134,27 +151,40 @@ export const OAuthAuthorizePage: React.FC = () => {
           </p>
 
           <div className="space-y-2 rounded-lg border border-[#E5E5E0] bg-[#FAFAF8] p-3.5 text-[12.5px] dark:border-[#262932] dark:bg-[#14171D]">
-            <div className="font-semibold text-[#111113] dark:text-white">Granted Capabilities</div>
+            <div className="font-semibold text-[#111113] dark:text-white">
+              Requested Scopes ({effectiveScopes.join(" ")})
+            </div>
             <ul className="space-y-1 text-[#52525B] dark:text-[#9CA3AF]">
-              <li className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
-                Read blocks, shielded txs, contracts, verified Forlica sources &amp; RPC (120 req/min shared account quota)
-              </li>
-              <li className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
-                Verify &amp; publish contract sources (max 5 verifications/min per account)
-              </li>
-              <li className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
-                Mint up to 2 revocable temporary CLI API keys (&le; 30 min, bound by your account limits)
-              </li>
-              <li className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
-                Generate Honeypot <code>/deploy</code> links (never accesses your wallet private keys)
-              </li>
+              {effectiveScopes.includes("read") && (
+                <li className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
+                  <code>read</code>: Read blocks, shielded txs, contracts, verified Forlica sources &amp; RPC
+                </li>
+              )}
+              {effectiveScopes.includes("verify") && (
+                <li className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
+                  <code>verify</code>: Verify &amp; publish contract sources (max 5 verifications/min per account)
+                </li>
+              )}
+              {effectiveScopes.includes("temp_keys") && (
+                <li className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
+                  <code>temp_keys</code>: Mint up to 2 revocable temporary CLI API keys (&le; 30 min)
+                </li>
+              )}
+              {effectiveScopes.includes("deploy") && (
+                <li className="flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#198754]" />
+                  <code>deploy</code>: Generate Honeypot <code>/deploy</code> links (never accesses wallet private keys)
+                </li>
+              )}
             </ul>
             {redirectUri && (
-              <div className="mt-2 border-t border-[#E5E5E0] pt-2 font-mono text-[11px] text-[#71717A] break-all dark:border-[#262932]">
+              <div
+                data-pii="true"
+                className="ph-no-capture mt-2 border-t border-[#E5E5E0] pt-2 font-mono text-[11px] text-[#71717A] break-all dark:border-[#262932]"
+              >
                 Callback: {redirectUri}
               </div>
             )}
@@ -176,7 +206,10 @@ export const OAuthAuthorizePage: React.FC = () => {
           ) : (
             <>
               {devMe && (
-                <div className="rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-3 py-2 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+                <div
+                  data-pii="true"
+                  className="ph-no-capture rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-3 py-2 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]"
+                >
                   Signed in as <strong>{devMe.account.handle}</strong> (
                   <code>{devMe.account.account_id}</code>) — dedicated Passkey UV confirmation is
                   required to approve MCP access.
@@ -232,7 +265,8 @@ export const OAuthAuthorizePage: React.FC = () => {
                       onChange={(e) => setNewHandle(e.target.value)}
                       placeholder="Handle (optional, e.g. grexie-dev)"
                       maxLength={32}
-                      className="fs-input"
+                      data-pii="true"
+                      className="fs-input ph-no-capture"
                     />
                     <button
                       type="submit"

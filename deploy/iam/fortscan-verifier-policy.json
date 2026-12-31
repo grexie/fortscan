@@ -10,12 +10,12 @@
         "dynamodb:UpdateItem"
       ],
       "Resource": [
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_contracts",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_directory",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4314_verified_sources",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_contracts",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_directory",
-        "arn:aws:dynamodb:eu-west-1:013969385921:table/fortscan_4134_verified_sources"
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4314_contracts",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4314_directory",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4314_verified_sources",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4134_contracts",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4134_directory",
+        "arn:aws:dynamodb:<AWS_REGION>:<ACCOUNT_ID>:table/fortscan_4134_verified_sources"
       ]
     },
     {
@@ -23,10 +23,17 @@
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
-        "s3:PutObject",
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/*"
+    },
+    {
+      "Sid": "FortscanVerifierDeployIntentsDelete",
+      "Effect": "Allow",
+      "Action": [
         "s3:DeleteObject"
       ],
-      "Resource": "arn:aws:s3:::grexie-fortscan-sources-013969385921-eu-west-1/sources/*"
+      "Resource": "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/deploy-intents/*"
     }
   ]
 }
