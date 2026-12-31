@@ -159,64 +159,61 @@ POLICY_JSON=$(cat <<EOF
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DynamoDbScopedRead",
+      "Sid": "FortscanRuntimeReadTables",
       "Effect": "Allow",
-      "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:BatchGetItem"
+      ],
       "Resource": [
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*/index/*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*/index/*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_api_keys"
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*/index/*"
       ]
     },
     {
-      "Sid": "DynamoDbScopedWrite",
+      "Sid": "FortscanRuntimeVerifyWrite",
       "Effect": "Allow",
-      "Action": ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Action": [
+        "dynamodb:PutItem"
+      ],
       "Resource": [
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_verified_sources",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contracts",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_directory",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_commitments",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_nullifiers",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contract_txs",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_tag_activity",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_verified_sources",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contracts",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_directory",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_commitments",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_nullifiers",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contract_txs",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_tag_activity",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_verified_sources",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_contracts",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_directory"
       ]
     },
     {
-      "Sid": "DynamoDbMetaAtomicConsume",
+      "Sid": "FortscanRuntimeSingleUseTombstones",
       "Effect": "Allow",
-      "Action": ["dynamodb:DeleteItem"],
+      "Action": [
+        "dynamodb:PutItem"
+      ],
       "Resource": [
         "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
         "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
-      ]
+      ],
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "USED_CH#*",
+            "USED_STEPUP#*",
+            "USED_CODE#*"
+          ]
+        }
+      }
     },
     {
-      "Sid": "S3SourcesReadAndPublish",
+      "Sid": "FortscanRuntimeSourcesS3",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject"],
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:PutObject"
+      ],
       "Resource": [
         "arn:aws:s3:::${BUCKET}",
         "arn:aws:s3:::${BUCKET}/sources/*"
-      ]
-    },
-    {
-      "Sid": "S3DeployIntentsDelete",
-      "Effect": "Allow",
-      "Action": ["s3:DeleteObject"],
-      "Resource": [
-        "arn:aws:s3:::${BUCKET}/sources/deploy-intents/*"
       ]
     }
   ]

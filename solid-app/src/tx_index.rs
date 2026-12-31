@@ -1217,7 +1217,10 @@ fn sync_tip_to_dynamodb_inner(
                     if success {
                         match verify::fetch_onchain_code_meta(chain_id, dep_addr) {
                             Some(cm) => {
-                                if cm.has_code {
+                                if cm.has_code
+                                    && cm.code_size > 0
+                                    && cm.code_hash.as_deref().is_some_and(|ch| !ch.is_empty())
+                                {
                                     let c_name =
                                         format!("Contract {}...", &dep_addr[..dep_addr.len().min(12)]);
                                     let mut c_names = Map::new();
@@ -1235,7 +1238,7 @@ fn sync_tip_to_dynamodb_inner(
                                         chain_id,
                                         "contracts",
                                         &json!({ "address": dep_addr }),
-                                        "SET deploy_height = if_not_exists(deploy_height, :dh), deploy_tx = if_not_exists(deploy_tx, :dt), code_hash = :ch, code_size = :cs, interfaces = if_not_exists(interfaces, :if), #n = if_not_exists(#n, :n), verified = if_not_exists(verified, :vf)",
+                                        "SET deploy_height = :dh, deploy_tx = :dt, code_hash = :ch, code_size = :cs, interfaces = if_not_exists(interfaces, :if), #n = if_not_exists(#n, :n), verified = if_not_exists(verified, :vf)",
                                         Some(c_names),
                                         Some(c_vals),
                                         None,
@@ -1250,6 +1253,7 @@ fn sync_tip_to_dynamodb_inner(
                                     let mut d_vals = Map::new();
                                     d_vals.insert(":a".to_string(), json!(dep_addr));
                                     d_vals.insert(":ch".to_string(), json!(cm.code_hash));
+                                    d_vals.insert(":cs".to_string(), json!(cm.code_size));
                                     d_vals.insert(":n".to_string(), json!(c_name));
                                     d_vals.insert(":if".to_string(), json!(["FIP4"]));
                                     d_vals.insert(":vf".to_string(), json!(false));
@@ -1262,7 +1266,7 @@ fn sync_tip_to_dynamodb_inner(
                                             "category": "ALL",
                                             "deploy_rank": format!("{}#{dep_addr}", inv_height_12(h))
                                         }),
-                                        "SET address = :a, code_hash = :ch, #n = if_not_exists(#n, :n), interfaces = if_not_exists(interfaces, :if), verified = if_not_exists(verified, :vf), deploy_height = :dh",
+                                        "SET address = :a, code_hash = :ch, code_size = :cs, #n = if_not_exists(#n, :n), interfaces = if_not_exists(interfaces, :if), verified = if_not_exists(verified, :vf), deploy_height = :dh",
                                         Some(d_names),
                                         Some(d_vals),
                                         None,
@@ -1271,6 +1275,10 @@ fn sync_tip_to_dynamodb_inner(
                                     {
                                         block_ok = false;
                                     }
+                                } else {
+                                    // Lagging RPC replica returned empty code right after deploy (`LIVE-007`):
+                                    // hold the cursor back so the next poll retries once replicas catch up.
+                                    block_ok = false;
                                 }
                             }
                             None => {

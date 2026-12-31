@@ -1,4 +1,11 @@
-import { BatchWriteCommand, GetCommand, PutCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  BatchWriteCommand,
+  DeleteCommand,
+  GetCommand,
+  PutCommand,
+  ScanCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { sha3_256 } from "@noble/hashes/sha3";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
 import { bech32m } from "@scure/base";
@@ -7,6 +14,7 @@ import {
   batchPutWithClient,
   createIndexer,
   dedupeByKeys,
+  deployRankKey,
   deriveFortAddressFromPubkey,
   sanitizeMetadataString,
   verifyFinalityCertificateQuorum,
@@ -126,6 +134,7 @@ class MockDdb implements DdbLike {
   tables = new Map<string, Map<string, Record<string, unknown>>>();
   failUnprocessedForTable: string | null = null;
   updateCommands: Array<{ table: string; expr: string; key: any; vals: any }> = [];
+  deleteCommands: Array<{ table: string; key: any }> = [];
 
   private tblMap(name: string) {
     let m = this.tables.get(name);
@@ -147,14 +156,27 @@ class MockDdb implements DdbLike {
       const pk =
         Item?.key !== undefined
           ? JSON.stringify({ key: Item.key })
-          : Item?.address !== undefined
-            ? JSON.stringify({ address: Item.address })
-            : JSON.stringify(Item);
+          : Item?.category !== undefined && Item?.deploy_rank !== undefined
+            ? JSON.stringify({ category: Item.category, deploy_rank: Item.deploy_rank })
+            : Item?.address !== undefined
+              ? JSON.stringify({ address: Item.address })
+              : JSON.stringify(Item);
       this.tblMap(TableName!).set(pk, { ...Item });
       return {};
     }
+    if (cmd instanceof DeleteCommand) {
+      const { TableName, Key } = cmd.input;
+      this.deleteCommands.push({ table: TableName!, key: Key });
+      const tbl = this.tblMap(TableName!);
+      tbl.delete(JSON.stringify(Key));
+      for (const [k, row] of tbl.entries()) {
+        const matches = Object.entries(Key || {}).every(([f, v]) => row[f] === v);
+        if (matches) tbl.delete(k);
+      }
+      return {};
+    }
     if (cmd instanceof UpdateCommand) {
-      const { TableName, Key, UpdateExpression, ExpressionAttributeValues } = cmd.input;
+      const { TableName, Key, UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues } = cmd.input;
       this.updateCommands.push({
         table: TableName!,
         expr: UpdateExpression || "",
@@ -163,16 +185,24 @@ class MockDdb implements DdbLike {
       });
       const m = this.tblMap(TableName!);
       const k = JSON.stringify(Key);
-      const existing = m.get(k) || { ...Key };
-      // Simulate `verified = if_not_exists(verified, :vfalse)`
-      if (existing.verified === undefined) {
-        existing.verified = ExpressionAttributeValues?.[":vfalse"] ?? false;
-      }
-      if (ExpressionAttributeValues?.[":ifaces"]) {
-        existing.interfaces = ExpressionAttributeValues[":ifaces"];
-      }
-      if (existing.name === undefined && ExpressionAttributeValues?.[":n"]) {
-        existing.name = ExpressionAttributeValues[":n"];
+      const existing = { ...(m.get(k) || { ...Key }) };
+      const setBody = String(UpdateExpression || "").replace(/^\s*SET\s+/i, "");
+      for (const rawClause of setBody.split(/,\s*(?![^()]*\))/)) {
+        const clause = rawClause.trim();
+        if (!clause) continue;
+        const eqIdx = clause.indexOf("=");
+        if (eqIdx === -1) continue;
+        const lhsRaw = clause.slice(0, eqIdx).trim();
+        const rhsRaw = clause.slice(eqIdx + 1).trim();
+        const attr = ExpressionAttributeNames?.[lhsRaw] ?? lhsRaw;
+        const ineMatch = rhsRaw.match(/^if_not_exists\(\s*([^,]+?)\s*,\s*(:[a-zA-Z0-9_]+)\s*\)$/);
+        if (ineMatch) {
+          if (existing[attr] === undefined) {
+            existing[attr] = ExpressionAttributeValues?.[ineMatch[2]];
+          }
+        } else if (rhsRaw.startsWith(":")) {
+          existing[attr] = ExpressionAttributeValues?.[rhsRaw];
+        }
       }
       m.set(k, existing);
       return {};
@@ -804,5 +834,326 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     certTsOverride = 1798620099000;
     await expect(indexer.catchUp()).rejects.toThrow(/PQ-001.*height \(4\) != \/status tip \(5\)/);
     expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+  });
+
+  it("LIVE-007: retries transient missing /code/{addr} during deploy and populates code_hash + code_size on contracts and directory", async () => {
+    const ddb = new MockDdb();
+    const addr = "fort1snhqc6jva0amcyl7m3srn0g0cax9yegpkpvvj3a6aq00hl2s8n0sdz8tlt";
+    const expectedHash = "b76ab336e9e6c073922f7cf0745067744b2874f11ffe6c6c50ad71e4e4fec5cc";
+    const codeCalls: string[] = [];
+
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      codeFetchRetryDelaysMs: [0, 0, 0, 0],
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p.startsWith("/code/")) {
+          codeCalls.push(p);
+          // Attempt 1 (?height=1035) throws HTTP 400 (lagging replica); fallback returns empty code
+          if (codeCalls.length === 1) throw new Error("RPC /code HTTP 400");
+          if (codeCalls.length <= 3) {
+            return { has_code: false, code_hash: null, code_size: 0 } as T;
+          }
+          return { has_code: true, code_hash: expectedHash, code_size: 12556 } as T;
+        }
+        if (p === "/call") return { output_hex: "00" } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    await indexer.detectAndIndexContract(addr, 1035, "1c".repeat(32));
+
+    expect(codeCalls.length).toBe(4);
+    expect(codeCalls[0]).toContain("?height=1035");
+    expect(codeCalls[1]).toBe(`/code/${addr}`);
+
+    const contractRow = ddb.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: addr }));
+    expect(contractRow?.code_hash).toBe(expectedHash);
+    expect(contractRow?.code_size).toBe(12556);
+    expect(contractRow?.deploy_height).toBe(1035);
+
+    const dirRow = ddb.tables
+      .get("fortscan_4314_directory")
+      ?.get(JSON.stringify({ category: "ALL", deploy_rank: deployRankKey(1035, addr) }));
+    expect(dirRow?.code_hash).toBe(expectedHash);
+    expect(dirRow?.code_size).toBe(12556);
+    expect(dirRow?.deploy_height).toBe(1035);
+
+    // Exhausted retries (all replicas return empty code) MUST NOT persist code_size: 0
+    const ddb2 = new MockDdb();
+    const emptyIndexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb: ddb2,
+      retryBaseDelayMs: 0,
+      codeFetchRetryDelaysMs: [0, 0, 0, 0],
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p.startsWith("/code/")) return { has_code: false, code_hash: null, code_size: 0 } as T;
+        if (p === "/call") return { output_hex: "00" } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+    await emptyIndexer.detectAndIndexContract(addr, 1035, "1c".repeat(32));
+    const emptyContract = ddb2.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: addr }));
+    expect(emptyContract?.code_size).toBeUndefined();
+    expect(emptyContract?.code_hash).toBeUndefined();
+  });
+
+  it("LIVE-007: repairs existing code_size=0 / missing code_hash rows on interaction and via reconcileMissingContractCode", async () => {
+    const ddb = new MockDdb();
+    const addrInteract = "fort1hveklswu3t5e2c7turd78kc5wtfzx87tvdup5symsh34fy63gknshwa7u0";
+    const addrReconcile = "fort1taf6v4s2jua7mvvxd6t2z63aeqf2juz08p6g9jxuauqtcftma9zqyygypy";
+    const addrHealthy = "fort1ps5y2vv0ah2rgw85qrshlsenmcp4kzwsdnvxqdvl2ymxpt075jesa2rpqj";
+    const hashA = "e33e6d7d8291".padEnd(64, "a");
+    const hashB = "e58b9306e34e".padEnd(64, "b");
+    const hashHealthy = "a7f4a70f5665".padEnd(64, "c");
+
+    // Pre-seed two broken contracts (code_size: 0, no code_hash) and one healthy contract
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: {
+          address: addrInteract,
+          code_size: 0,
+          deploy_height: 1029,
+          interfaces: ["FRC165", "FRC20"],
+          verified: false,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_directory",
+        Item: {
+          category: "ALL",
+          deploy_rank: deployRankKey(1029, addrInteract),
+          address: addrInteract,
+          deploy_height: 1029,
+          interfaces: ["FRC165", "FRC20"],
+          verified: false,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: {
+          address: addrReconcile,
+          code_size: 0,
+          deploy_height: 985,
+          interfaces: ["FRC165"],
+          name: "VerifiedVault",
+          verified: true,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_directory",
+        Item: {
+          category: "ALL",
+          deploy_rank: deployRankKey(985, addrReconcile),
+          address: addrReconcile,
+          deploy_height: 985,
+          interfaces: ["FRC165"],
+          name: "VerifiedVault",
+          verified: true,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: {
+          address: addrHealthy,
+          code_hash: hashHealthy,
+          code_size: 7260,
+          deploy_height: 1059,
+          interfaces: [],
+          verified: false,
+        },
+      })
+    );
+
+    const fetchedCodeAddrs: string[] = [];
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      codeFetchRetryDelaysMs: [0, 0, 0, 0],
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p.startsWith("/code/")) {
+          const target = decodeURIComponent(p.slice("/code/".length).split("?")[0]);
+          fetchedCodeAddrs.push(target);
+          if (target === addrInteract) {
+            return { has_code: true, code_hash: hashA, code_size: 7170 } as T;
+          }
+          if (target === addrReconcile) {
+            return { has_code: true, code_hash: hashB, code_size: 11489 } as T;
+          }
+          throw new Error(`unexpected code fetch for healthy contract ${target}`);
+        }
+        if (p === "/call") return { output_hex: "00".repeat(32) } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    // 1. Indexing a contract interaction on addrInteract repairs BOTH contracts and directory rows
+    const interactBlock = {
+      header: { height: 1060, parent_hash: "00".repeat(32), timestamp_ms: 1798699000000 },
+      block_hash: "60".padStart(64, "0"),
+      txs: [
+        {
+          kind: {
+            Shielded: {
+              output_commitments: [],
+              nullifiers: [],
+              payload: "deadbeef",
+              caller_tag: "44".repeat(32),
+              target_contract: addrInteract,
+            },
+          },
+        },
+      ],
+      receipts: [{ tx_hash: "aa".repeat(32), success: true, fuel_consumed: 500 }],
+    };
+    await indexer.indexBlock(interactBlock);
+
+    const repairedA = ddb.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: addrInteract }));
+    expect(repairedA?.code_hash).toBe(hashA);
+    expect(repairedA?.code_size).toBe(7170);
+
+    const repairedDirAAll = ddb.tables
+      .get("fortscan_4314_directory")
+      ?.get(JSON.stringify({ category: "ALL", deploy_rank: deployRankKey(1029, addrInteract) }));
+    const repairedDirAFrc20 = ddb.tables
+      .get("fortscan_4314_directory")
+      ?.get(JSON.stringify({ category: "FRC20", deploy_rank: deployRankKey(1029, addrInteract) }));
+    expect(repairedDirAAll?.code_hash).toBe(hashA);
+    expect(repairedDirAAll?.code_size).toBe(7170);
+    expect(repairedDirAFrc20?.code_hash).toBe(hashA);
+    expect(repairedDirAFrc20?.code_size).toBe(7170);
+
+    // 2. Periodic reconcileMissingContractCode repairs remaining broken contract B without touching healthy C or verified flag
+    const summary = await indexer.reconcileMissingContractCode();
+    expect(summary).toEqual({ scanned: 3, missing: 1, repaired: 1, failed: 0 });
+    expect(fetchedCodeAddrs).toEqual([addrInteract, addrReconcile]);
+
+    const repairedB = ddb.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: addrReconcile }));
+    expect(repairedB?.code_hash).toBe(hashB);
+    expect(repairedB?.code_size).toBe(11489);
+    expect(repairedB?.verified).toBe(true);
+    expect(repairedB?.name).toBe("VerifiedVault");
+
+    const repairedDirB = ddb.tables
+      .get("fortscan_4314_directory")
+      ?.get(JSON.stringify({ category: "ALL", deploy_rank: deployRankKey(985, addrReconcile) }));
+    expect(repairedDirB?.code_hash).toBe(hashB);
+    expect(repairedDirB?.code_size).toBe(11489);
+    expect(repairedDirB?.verified).toBe(true);
+  });
+
+  it("CAN-159: replaces placeholder deploy_height=0 with real deployHeight>0 and deletes stale 999999999999#<addr> directory rows", async () => {
+    const ddb = new MockDdb();
+    const addr = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+    const zeroRank = deployRankKey(0, addr);
+    expect(zeroRank).toBe(`999999999999#${addr}`);
+
+    // Pre-seed a contract row with placeholder deploy_height=0 and stale zero-height directory rows
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: {
+          address: addr,
+          deploy_height: 0,
+          deploy_tx: "",
+          name: "PreVerifiedContract",
+          interfaces: ["FRC165", "FRC20"],
+          verified: true,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_directory",
+        Item: {
+          category: "ALL",
+          deploy_rank: zeroRank,
+          address: addr,
+          deploy_height: 0,
+          name: "PreVerifiedContract",
+          interfaces: ["FRC165", "FRC20"],
+          verified: true,
+        },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_directory",
+        Item: {
+          category: "FRC20",
+          deploy_rank: zeroRank,
+          address: addr,
+          deploy_height: 0,
+          name: "PreVerifiedContract",
+          interfaces: ["FRC165", "FRC20"],
+          verified: true,
+        },
+      })
+    );
+
+    const expectedHash = "8c10769e32a51930e443cc0526b289a072450fdba99e3709cd58f8d792b2340c";
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      codeFetchRetryDelaysMs: [0, 0, 0, 0],
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p.startsWith("/code/")) {
+          return { has_code: true, code_hash: expectedHash, code_size: 65273 } as T;
+        }
+        if (p === "/call") return { output_hex: "00" } as T;
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    await indexer.detectAndIndexContract(addr, 420, "de".repeat(32));
+
+    // contracts table MUST overwrite deploy_height: 0 -> 420 and deploy_tx: "" -> "de..." while preserving verified=true & name
+    const contractRow = ddb.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: addr }));
+    expect(contractRow?.deploy_height).toBe(420);
+    expect(contractRow?.deploy_tx).toBe("de".repeat(32));
+    expect(contractRow?.code_hash).toBe(expectedHash);
+    expect(contractRow?.code_size).toBe(65273);
+    expect(contractRow?.verified).toBe(true);
+    expect(contractRow?.name).toBe("PreVerifiedContract");
+
+    // Stale 999999999999#<addr> directory rows MUST be deleted across both ALL and previous FRC20 categories
+    const dirTable = ddb.tables.get("fortscan_4314_directory")!;
+    expect(dirTable.get(JSON.stringify({ category: "ALL", deploy_rank: zeroRank }))).toBeUndefined();
+    expect(dirTable.get(JSON.stringify({ category: "FRC20", deploy_rank: zeroRank }))).toBeUndefined();
+
+    // New directory row at deployRankKey(420, addr) MUST exist with deploy_height=420 and preserved verified=true
+    const newRank = deployRankKey(420, addr);
+    const newDirRow = dirTable.get(JSON.stringify({ category: "ALL", deploy_rank: newRank }));
+    expect(newDirRow?.deploy_height).toBe(420);
+    expect(newDirRow?.code_hash).toBe(expectedHash);
+    expect(newDirRow?.code_size).toBe(65273);
+    expect(newDirRow?.verified).toBe(true);
+    expect(newDirRow?.name).toBe("PreVerifiedContract");
   });
 });

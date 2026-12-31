@@ -31,16 +31,6 @@ locals {
     meta             = { pk = "key", sk = null, rcu = 2, wcu = 2 }
   }
   supported_chain_ids = [4314, 4134]
-  runtime_write_tables = [
-    "contracts",
-    "directory",
-    "verified_sources",
-    "commitments",
-    "nullifiers",
-    "contract_txs",
-    "tag_activity",
-    "meta",
-  ]
 }
 
 resource "aws_dynamodb_table" "simple" {
@@ -206,9 +196,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "sources" {
   }
 }
 
-# AWS-010 & FORTSCAN-017: Unified parameterized IAM Roles & Policies (never trusts :root;
-# runtime intentionally omits Scan/BatchWriteItem/DeleteItem on indexed tables per FORTSCAN-001;
-# s3:DeleteObject is scoped strictly to sources/deploy-intents/*).
+# AWS-010, FORTSCAN-017 & CAN-008: Unified parameterized IAM Roles & Policies (never trusts :root;
+# fortscan-solid-runtime-role matches deploy/iam/fortscan-solid-runtime-policy.json and live IAM 1-for-1:
+# omits Scan/BatchWriteItem/UpdateItem/DeleteItem and s3:DeleteObject, scoping meta PutItem strictly to
+# single-use tombstone LeadingKeys; staged deploy-intents expire automatically via S3 lifecycle rule).
 data "aws_iam_policy_document" "fortscan_runtime_assume" {
   statement {
     effect  = "Allow"
@@ -239,55 +230,62 @@ resource "aws_iam_role_policy" "fortscan_runtime" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid    = "DynamoDbScopedRead"
+        Sid    = "FortscanRuntimeReadTables"
         Effect = "Allow"
-        Action = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
-        Resource = flatten([
-          for cid in local.supported_chain_ids : [
-            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*",
-            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_*/index/*"
-          ]
-        ])
-      },
-      {
-        Sid    = "DynamoDbApiKeysRead"
-        Effect = "Allow"
-        Action = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:BatchGetItem",
+        ]
         Resource = [
-          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_api_keys"
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_*",
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_*/index/*",
         ]
       },
       {
-        Sid    = "DynamoDbScopedWrite"
+        Sid    = "FortscanRuntimeVerifyWrite"
         Effect = "Allow"
-        Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"]
-        Resource = flatten([
-          for cid in local.supported_chain_ids : [
-            for suffix in local.runtime_write_tables :
-            "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_${suffix}"
-          ]
-        ])
+        Action = [
+          "dynamodb:PutItem",
+        ]
+        Resource = [
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_*_verified_sources",
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_*_contracts",
+          "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_*_directory",
+        ]
       },
       {
-        Sid    = "DynamoDbMetaAtomicConsume"
+        Sid    = "FortscanRuntimeSingleUseTombstones"
         Effect = "Allow"
-        Action = ["dynamodb:DeleteItem"]
+        Action = [
+          "dynamodb:PutItem",
+        ]
         Resource = [
           for cid in local.supported_chain_ids :
           "arn:aws:dynamodb:${var.aws_region}:${local.account_id}:table/${var.table_prefix}_${cid}_meta"
         ]
+        Condition = {
+          "ForAllValues:StringLike" = {
+            "dynamodb:LeadingKeys" = [
+              "USED_CH#*",
+              "USED_STEPUP#*",
+              "USED_CODE#*",
+            ]
+          }
+        }
       },
       {
-        Sid      = "S3SourcesReadAndPublish"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
-        Resource = [aws_s3_bucket.sources.arn, "${aws_s3_bucket.sources.arn}/sources/*"]
-      },
-      {
-        Sid      = "S3DeployIntentsDelete"
-        Effect   = "Allow"
-        Action   = ["s3:DeleteObject"]
-        Resource = ["${aws_s3_bucket.sources.arn}/sources/deploy-intents/*"]
+        Sid    = "FortscanRuntimeSourcesS3"
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject",
+          "s3:ListBucket",
+          "s3:PutObject",
+        ]
+        Resource = [
+          aws_s3_bucket.sources.arn,
+          "${aws_s3_bucket.sources.arn}/sources/*",
+        ]
       }
     ]
   })

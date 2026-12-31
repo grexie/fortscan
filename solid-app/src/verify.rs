@@ -1932,10 +1932,12 @@ pub(crate) fn verify_and_publish_parsed(
     let decimals = req
         .decimals
         .or_else(|| existing_meta.as_ref().and_then(|m| m["decimals"].as_u64()));
-    let deploy_height = existing_meta
+    let existing_deploy_height = existing_meta
         .as_ref()
         .and_then(|m| m["deploy_height"].as_u64())
-        .or(req.deploy_height)
+        .filter(|&h| h > 0);
+    let deploy_height = existing_deploy_height
+        .or(req.deploy_height.filter(|&h| h > 0))
         .unwrap_or(0);
     let deploy_tx = existing_meta
         .as_ref()
@@ -2130,6 +2132,7 @@ pub(crate) fn verify_and_publish_parsed(
     }
 
     // Update DynamoDB `contracts` preserving any existing indexed fields (`FORTSCAN-016`)
+    // and replacing any placeholder `deploy_height = 0` when a real deploy_height > 0 is known (`CAN-159`).
     let mut c_names = Map::new();
     c_names.insert("#n".to_string(), json!("name"));
     let mut c_vals = Map::new();
@@ -2138,8 +2141,6 @@ pub(crate) fn verify_and_publish_parsed(
     c_vals.insert(":ch".to_string(), json!(chain_hash));
     c_vals.insert(":cs".to_string(), json!(final_code_size));
     c_vals.insert(":n".to_string(), json!(name));
-    c_vals.insert(":dh".to_string(), json!(deploy_height));
-    c_vals.insert(":dt".to_string(), json!(deploy_tx));
     c_vals.insert(":if".to_string(), json!(interfaces));
 
     let mut update_parts = vec![
@@ -2148,10 +2149,20 @@ pub(crate) fn verify_and_publish_parsed(
         "code_hash = :ch",
         "code_size = :cs",
         "#n = if_not_exists(#n, :n)",
-        "deploy_height = if_not_exists(deploy_height, :dh)",
-        "deploy_tx = if_not_exists(deploy_tx, :dt)",
         "interfaces = if_not_exists(interfaces, :if)",
     ];
+    if deploy_height > 0 {
+        c_vals.insert(":dh".to_string(), json!(deploy_height));
+        if existing_deploy_height.is_none() {
+            update_parts.push("deploy_height = :dh");
+        } else {
+            update_parts.push("deploy_height = if_not_exists(deploy_height, :dh)");
+        }
+    }
+    if !deploy_tx.is_empty() {
+        c_vals.insert(":dt".to_string(), json!(deploy_tx));
+        update_parts.push("deploy_tx = if_not_exists(deploy_tx, :dt)");
+    }
     if let Some(ref sym) = symbol {
         c_vals.insert(":sym".to_string(), json!(sym));
         update_parts.push("symbol = if_not_exists(symbol, :sym)");
@@ -2199,7 +2210,7 @@ pub(crate) fn verify_and_publish_parsed(
                 "code_hash = :ch",
                 "#n = if_not_exists(#n, :n)",
                 "interfaces = if_not_exists(interfaces, :if)",
-                "deploy_height = if_not_exists(deploy_height, :dh)",
+                "deploy_height = :dh",
             ];
             if let Some(ref sym) = symbol {
                 d_vals.insert(":sym".to_string(), json!(sym));

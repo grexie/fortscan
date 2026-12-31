@@ -98,7 +98,7 @@ export function resolvePostHogConfig(options?: {
   env?: PostHogEnvSource;
 }): ResolvedPostHogConfig | null {
   const doc =
-    options && "doc" in options
+    options && options.doc !== undefined
       ? options.doc
       : typeof document !== "undefined"
         ? document
@@ -164,8 +164,26 @@ const URL_PROPERTY_KEYS = new Set([
 
 const PATHNAME_PROPERTY_KEYS = new Set([
   "$pathname",
+  "$session_entry_pathname",
   "$prev_pageview_pathname",
   "pathname",
+]);
+
+const PRESERVED_SYSTEM_KEYS = new Set([
+  "$lib",
+  "$lib_version",
+  "$browser",
+  "$browser_version",
+  "$os",
+  "$os_version",
+  "$raw_user_agent",
+  "$session_id",
+  "$window_id",
+  "$device_id",
+  "distinct_id",
+  "$insert_id",
+  "$host",
+  "$session_entry_host",
 ]);
 
 function sanitizeUnknown(value: unknown, keyHint?: string, depth = 0): unknown {
@@ -197,14 +215,35 @@ function sanitizeUnknown(value: unknown, keyHint?: string, depth = 0): unknown {
   return value;
 }
 
-export function sanitizePostHogEvent(event: CaptureResult): CaptureResult | null {
+let activeProjectToken: string | null = null;
+
+export function sanitizePostHogEvent(
+  event: CaptureResult,
+  configuredToken?: string,
+): CaptureResult | null {
   if (!event) return null;
   if (event.event === "$identify") {
     return null;
   }
 
-  const sanitizedProperties = (sanitizeUnknown(event.properties ?? {}) ??
+  const expectedToken = configuredToken ?? activeProjectToken;
+  const rawProps = event.properties ?? {};
+  const sanitizedProperties = (sanitizeUnknown(rawProps) ??
     {}) as CaptureResult["properties"];
+
+  if (
+    typeof rawProps.token === "string" &&
+    (expectedToken
+      ? rawProps.token === expectedToken
+      : /^phc_[A-Za-z0-9_-]{12,}$/.test(rawProps.token))
+  ) {
+    sanitizedProperties.token = rawProps.token;
+  }
+  for (const sysKey of PRESERVED_SYSTEM_KEYS) {
+    if (typeof rawProps[sysKey] === "string") {
+      sanitizedProperties[sysKey] = rawProps[sysKey];
+    }
+  }
 
   if (typeof sanitizedProperties.$current_url === "string") {
     sanitizedProperties.$current_url = sanitizeUrlString(sanitizedProperties.$current_url);
@@ -275,6 +314,7 @@ let activeClient: PostHogClientLike | null = null;
 export function resetPostHogForTests(): void {
   initialized = false;
   activeClient = null;
+  activeProjectToken = null;
 }
 
 export function createSupportReplayBridge(
@@ -382,7 +422,10 @@ export function initPostHog(options?: {
   }
 
   const env = options?.env ?? ((import.meta as unknown as { env?: PostHogEnvSource }).env ?? {});
-  const resolved = resolvePostHogConfig({ doc: options?.doc, env });
+  const resolved = resolvePostHogConfig({
+    ...(options && options.doc !== undefined ? { doc: options.doc } : {}),
+    env,
+  });
 
   if (!resolved) {
     if (env.DEV) {
@@ -393,6 +436,7 @@ export function initPostHog(options?: {
   }
 
   const client = options?.client ?? posthog;
+  activeProjectToken = resolved.token;
   client.init(resolved.token, buildPostHogInitOptions(resolved.host, resolved.uiHost));
   activeClient = client;
   initialized = true;

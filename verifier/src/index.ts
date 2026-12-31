@@ -1120,7 +1120,7 @@ if (isMain) {
           "address = :a",
           "verified = :v",
           "interfaces = if_not_exists(interfaces, :if)",
-          "deploy_height = if_not_exists(deploy_height, :dh)",
+          "deploy_height = :dh",
         ];
         if (meta.code_hash) {
           exprVals[":ch"] = meta.code_hash;

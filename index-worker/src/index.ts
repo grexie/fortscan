@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   BatchWriteCommand,
+  DeleteCommand,
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
@@ -335,6 +336,8 @@ const RPC_API_KEY = process.env.FORT_RPC_API_KEY || "";
 const MAX_NAME_LEN = 64;
 const MAX_SYMBOL_LEN = 16;
 const EMPTY_BLOCK_FLUSH_INTERVAL = 50;
+const DEFAULT_CODE_FETCH_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 1500];
+const RECONCILE_MISSING_CODE_INTERVAL_MS = 5 * 60 * 1000;
 
 const defaultDdb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: AWS_REGION }), {
   marshallOptions: { removeUndefinedValues: true },
@@ -422,6 +425,8 @@ export interface IndexerConfig {
   ddb: DdbLike;
   rpcFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
   retryBaseDelayMs?: number;
+  /** Backoff delays (ms) for retrying `/code/{addr}` when an RPC replica lags behind a deploy (`LIVE-007`). */
+  codeFetchRetryDelaysMs?: readonly number[];
   /** Opt-in gate for per-tag caller history indexing (`EXPLORER-006`). Default `false` unless FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1. */
   enableTagActivityIndex?: boolean;
   /** Explicit opt-in for destructive chain-reset purge on non-mainnet chains (`EXPLORER-008`). ALWAYS refused on Mainnet 4134. */
@@ -430,6 +435,22 @@ export interface IndexerConfig {
   resetConfirmPolls?: number;
   /** Pinned trusted validator `fort1...` roster for cryptographic ML-DSA-65 finality verification (`EXPLORER-010`). */
   trustedValidators?: readonly string[];
+}
+
+export function hasValidContractCode(code: unknown): code is { code_hash: string; code_size: number } {
+  if (!code || typeof code !== "object") return false;
+  const c = code as { has_code?: unknown; code_hash?: unknown; code_size?: unknown };
+  if (c.has_code === false) return false;
+  const hash = normHex(c.code_hash);
+  const size = Number(c.code_size ?? 0);
+  return hash.length > 0 && Number.isFinite(size) && size > 0;
+}
+
+export function hasMissingContractCode(item: Record<string, unknown> | undefined | null): boolean {
+  if (!item) return false;
+  const hash = normHex(item.code_hash);
+  const size = Number(item.code_size ?? 0);
+  return !hash || !Number.isFinite(size) || size <= 0;
 }
 
 export function dedupeByKeys(
@@ -519,15 +540,60 @@ function u256LeHexToBigInt(hex64: string): bigint {
 export function createIndexer(cfg: IndexerConfig) {
   const tbl = (suffix: string) => `${cfg.tablePrefix}_${cfg.chainId}_${suffix}`;
   const retryDelay = cfg.retryBaseDelayMs ?? 150;
+  const codeRetryDelays: readonly number[] =
+    cfg.codeFetchRetryDelaysMs ?? (retryDelay === 0 ? [0, 0, 0, 0] : DEFAULT_CODE_FETCH_RETRY_DELAYS_MS);
   const enableTagActivityIndex =
     cfg.enableTagActivityIndex ??
     (process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX === "1" ||
       process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX?.toLowerCase() === "true");
   const contractInterfacesCache = new Map<string, string[]>();
+  const contractCodeVerifiedCache = new Set<string>();
   let cursorState: IndexerCursor | null = null;
   let emptyBlocksSincePersist = 0;
   let serializedQueue: Promise<void> = Promise.resolve();
   let catchUpInFlight: Promise<number> | null = null;
+
+  async function fetchCodeOnce(addrLower: string, deployHeight?: number): Promise<any> {
+    const encoded = encodeURIComponent(addrLower);
+    if (deployHeight && deployHeight > 0) {
+      try {
+        return await cfg.rpcFetch<any>(`/code/${encoded}?height=${deployHeight}`);
+      } catch {
+        // `/code/{addr}?height=H` returns HTTP 400 if H exceeds a lagging replica's tip,
+        // is older than `earliest_historical_state_height`, or is unsupported; fall back to latest.
+        return cfg.rpcFetch<any>(`/code/${encoded}`).catch(() => null);
+      }
+    }
+    return cfg.rpcFetch<any>(`/code/${encoded}`).catch(() => null);
+  }
+
+  /**
+   * Fetches `/code/{addr}` with bounded backoff retries so an ALB-routed lagging RPC replica
+   * returning `has_code: false` / `code_size: 0` right after a deploy does not permanently stick
+   * the contract at `code_size: 0` with no `code_hash` (`LIVE-007`).
+   */
+  async function fetchCodeWithRetry(
+    address: string,
+    deployHeight?: number
+  ): Promise<{ code_hash: string; code_size: number } | null> {
+    const addrLower = address.toLowerCase();
+    for (let attempt = 0; attempt <= codeRetryDelays.length; attempt++) {
+      const code = await fetchCodeOnce(addrLower, deployHeight);
+      if (hasValidContractCode(code)) {
+        return {
+          code_hash: normHex(code.code_hash),
+          code_size: Number(code.code_size),
+        };
+      }
+      if (attempt < codeRetryDelays.length) {
+        const delayMs = codeRetryDelays[attempt];
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+      }
+    }
+    return null;
+  }
 
   async function fetchBlockHashAt(height: number): Promise<string> {
     if (height <= 0) return "";
@@ -562,7 +628,12 @@ export function createIndexer(cfg: IndexerConfig) {
     deployTx: string
   ): Promise<string[]> {
     const addrLower = address.toLowerCase();
-    const code = await cfg.rpcFetch<any>(`/code/${encodeURIComponent(addrLower)}`).catch(() => null);
+    const code = await fetchCodeWithRetry(addrLower, deployHeight);
+    const existingContract = await cfg.ddb
+      .send(new GetCommand({ TableName: tbl("contracts"), Key: { address: addrLower } }))
+      .then((r: any) => r?.Item as Record<string, unknown> | undefined)
+      .catch(() => undefined);
+
     const interfaces: string[] = [];
 
     for (const probe of FRC_PROBES) {
@@ -583,10 +654,18 @@ export function createIndexer(cfg: IndexerConfig) {
     const decBuf = await callContractRead(addrLower, selectorHex("decimals()"));
     const decimals = decBuf && decBuf.length >= 1 ? decBuf[0] : undefined;
 
-    // Preserve verified=true and verified metadata using UpdateCommand + if_not_exists (FORTSCAN-016)!
+    // CAN-159: Replace an existing placeholder `deploy_height = 0` (or empty `deploy_tx`) when
+    // indexing the real deploy height > 0, while preserving verified=true & verified metadata (FORTSCAN-016)!
+    const existingDeployHeight = Number(existingContract?.deploy_height ?? 0);
+    const overwriteDeployHeight =
+      deployHeight > 0 && (!Number.isFinite(existingDeployHeight) || existingDeployHeight <= 0);
+    const existingDeployTx =
+      typeof existingContract?.deploy_tx === "string" ? existingContract.deploy_tx.trim() : "";
+    const overwriteDeployTx = Boolean(deployTx) && !existingDeployTx;
+
     const setClauses = [
-      "deploy_height = if_not_exists(deploy_height, :dh)",
-      "deploy_tx = if_not_exists(deploy_tx, :dt)",
+      overwriteDeployHeight ? "deploy_height = :dh" : "deploy_height = if_not_exists(deploy_height, :dh)",
+      overwriteDeployTx ? "deploy_tx = :dt" : "deploy_tx = if_not_exists(deploy_tx, :dt)",
       "interfaces = :ifaces",
       "verified = if_not_exists(verified, :vfalse)",
     ];
@@ -597,11 +676,10 @@ export function createIndexer(cfg: IndexerConfig) {
       ":ifaces": interfaces,
       ":vfalse": false,
     };
-    if (code?.code_hash) {
+    // LIVE-007: Only persist non-empty code_hash and strictly positive code_size (> 0).
+    if (code) {
       setClauses.push("code_hash = :ch");
       exprVals[":ch"] = code.code_hash;
-    }
-    if (code?.code_size !== undefined) {
       setClauses.push("code_size = :cs");
       exprVals[":cs"] = code.code_size;
     }
@@ -629,62 +707,233 @@ export function createIndexer(cfg: IndexerConfig) {
       })
     );
 
-    const categories = ["ALL", ...interfaces.filter((i) => i !== "FRC165")];
-    const deployRank = deployRankKey(deployHeight, addrLower);
-    for (const category of categories) {
-      const dirSet = [
-        "address = :addr",
-        "interfaces = :ifaces",
-        "deploy_height = if_not_exists(deploy_height, :dh)",
-        "verified = if_not_exists(verified, :vfalse)",
-      ];
-      const dirNames: Record<string, string> = {};
-      const dirVals: Record<string, unknown> = {
-        ":addr": addrLower,
-        ":ifaces": interfaces,
-        ":dh": deployHeight,
-        ":vfalse": false,
-      };
-      if (code?.code_hash) {
-        dirSet.push("code_hash = :ch");
-        dirVals[":ch"] = code.code_hash;
-      }
-      if (name !== undefined) {
-        dirSet.push("#n = if_not_exists(#n, :n)");
-        dirNames["#n"] = "name";
-        dirVals[":n"] = name;
-      }
-      if (symbol !== undefined) {
-        dirSet.push("symbol = if_not_exists(symbol, :sym)");
-        dirVals[":sym"] = symbol;
-      }
-      if (decimals !== undefined) {
-        dirSet.push("decimals = if_not_exists(decimals, :dec)");
-        dirVals[":dec"] = decimals;
-      }
-      await cfg.ddb.send(
-        new UpdateCommand({
-          TableName: tbl("directory"),
-          Key: { category, deploy_rank: deployRank },
-          UpdateExpression: `SET ${dirSet.join(", ")}`,
-          ...(Object.keys(dirNames).length > 0 ? { ExpressionAttributeNames: dirNames } : {}),
-          ExpressionAttributeValues: dirVals,
-        })
+    if (code) {
+      contractCodeVerifiedCache.add(addrLower);
+    } else {
+      contractCodeVerifiedCache.delete(addrLower);
+    }
+
+    if (deployHeight > 0) {
+      const categories = Array.from(
+        new Set(["ALL", ...interfaces.filter((i) => i !== "FRC165")])
       );
+      const deployRank = deployRankKey(deployHeight, addrLower);
+      const preservedVerified = existingContract?.verified === true;
+      const effectiveName =
+        name ??
+        (typeof existingContract?.name === "string" && existingContract.name.trim()
+          ? sanitizeMetadataString(existingContract.name, MAX_NAME_LEN)
+          : undefined);
+      const effectiveSymbol =
+        symbol ??
+        (typeof existingContract?.symbol === "string" && existingContract.symbol.trim()
+          ? sanitizeMetadataString(existingContract.symbol, MAX_SYMBOL_LEN)
+          : undefined);
+      const effectiveDecimals =
+        decimals ??
+        (typeof existingContract?.decimals === "number" ? existingContract.decimals : undefined);
+
+      for (const category of categories) {
+        const dirSet = [
+          "address = :addr",
+          "interfaces = :ifaces",
+          "deploy_height = :dh",
+          "verified = if_not_exists(verified, :vdefault)",
+        ];
+        const dirNames: Record<string, string> = {};
+        const dirVals: Record<string, unknown> = {
+          ":addr": addrLower,
+          ":ifaces": interfaces,
+          ":dh": deployHeight,
+          ":vdefault": preservedVerified,
+        };
+        if (code) {
+          dirSet.push("code_hash = :ch");
+          dirVals[":ch"] = code.code_hash;
+          dirSet.push("code_size = :cs");
+          dirVals[":cs"] = code.code_size;
+        }
+        if (effectiveName !== undefined) {
+          dirSet.push("#n = if_not_exists(#n, :n)");
+          dirNames["#n"] = "name";
+          dirVals[":n"] = effectiveName;
+        }
+        if (effectiveSymbol !== undefined) {
+          dirSet.push("symbol = if_not_exists(symbol, :sym)");
+          dirVals[":sym"] = effectiveSymbol;
+        }
+        if (effectiveDecimals !== undefined) {
+          dirSet.push("decimals = if_not_exists(decimals, :dec)");
+          dirVals[":dec"] = effectiveDecimals;
+        }
+        await cfg.ddb.send(
+          new UpdateCommand({
+            TableName: tbl("directory"),
+            Key: { category, deploy_rank: deployRank },
+            UpdateExpression: `SET ${dirSet.join(", ")}`,
+            ...(Object.keys(dirNames).length > 0 ? { ExpressionAttributeNames: dirNames } : {}),
+            ExpressionAttributeValues: dirVals,
+          })
+        );
+      }
+
+      // CAN-159: Clean up any stale `999999999999#<addr>` (deploy_height=0) directory rows.
+      const staleZeroRank = deployRankKey(0, addrLower);
+      const existingIfaces = Array.isArray(existingContract?.interfaces)
+        ? (existingContract!.interfaces as string[])
+        : [];
+      const staleCategories = Array.from(
+        new Set([
+          ...categories,
+          ...existingIfaces.filter((i) => typeof i === "string" && i !== "FRC165"),
+        ])
+      );
+      for (const category of staleCategories) {
+        await cfg.ddb.send(
+          new DeleteCommand({
+            TableName: tbl("directory"),
+            Key: { category, deploy_rank: staleZeroRank },
+          })
+        );
+      }
     }
 
     return interfaces;
   }
 
+  /**
+   * Re-fetches `/code/{addr}` for an existing contract row missing `code_hash` or `code_size > 0`
+   * and updates both `contracts` and `directory` tables without clobbering verified metadata (`LIVE-007`).
+   */
+  async function repairContractCodeRecord(item: Record<string, unknown>): Promise<boolean> {
+    const addrLower = String(item.address || "").trim().toLowerCase();
+    if (!addrLower) return false;
+    const code = await fetchCodeWithRetry(addrLower);
+    if (!code) return false;
+
+    await cfg.ddb.send(
+      new UpdateCommand({
+        TableName: tbl("contracts"),
+        Key: { address: addrLower },
+        UpdateExpression: "SET code_hash = :ch, code_size = :cs",
+        ExpressionAttributeValues: {
+          ":ch": code.code_hash,
+          ":cs": code.code_size,
+        },
+      })
+    );
+
+    const deployHeight = Number(item.deploy_height ?? 0);
+    if (Number.isFinite(deployHeight) && deployHeight > 0) {
+      const interfaces = Array.isArray(item.interfaces) ? (item.interfaces as string[]) : [];
+      const categories = Array.from(
+        new Set(["ALL", ...interfaces.filter((i) => typeof i === "string" && i !== "FRC165")])
+      );
+      const deployRank = deployRankKey(deployHeight, addrLower);
+      for (const category of categories) {
+        await cfg.ddb.send(
+          new UpdateCommand({
+            TableName: tbl("directory"),
+            Key: { category, deploy_rank: deployRank },
+            UpdateExpression:
+              "SET address = :addr, code_hash = :ch, code_size = :cs, deploy_height = :dh, interfaces = if_not_exists(interfaces, :ifaces), verified = if_not_exists(verified, :vdefault)",
+            ExpressionAttributeValues: {
+              ":addr": addrLower,
+              ":ch": code.code_hash,
+              ":cs": code.code_size,
+              ":dh": deployHeight,
+              ":ifaces": interfaces,
+              ":vdefault": item.verified === true,
+            },
+          })
+        );
+      }
+    }
+
+    contractCodeVerifiedCache.add(addrLower);
+    return true;
+  }
+
+  /**
+   * Scans `contracts` and repairs any row with missing `code_hash` or `code_size === 0` (`LIVE-007`).
+   */
+  async function reconcileMissingContractCode(): Promise<{
+    scanned: number;
+    missing: number;
+    repaired: number;
+    failed: number;
+  }> {
+    return enqueue(async () => {
+      let scanned = 0;
+      let missing = 0;
+      let repaired = 0;
+      let failed = 0;
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+
+      do {
+        const scanResp = await cfg.ddb.send(
+          new ScanCommand({
+            TableName: tbl("contracts"),
+            ExclusiveStartKey: exclusiveStartKey,
+            Limit: 100,
+          })
+        );
+        const items: Record<string, unknown>[] = scanResp?.Items || [];
+        for (const item of items) {
+          scanned++;
+          const addrLower = String(item.address || "").trim().toLowerCase();
+          if (!addrLower) continue;
+          if (!hasMissingContractCode(item)) {
+            contractCodeVerifiedCache.add(addrLower);
+            continue;
+          }
+          missing++;
+          try {
+            const ok = await repairContractCodeRecord(item);
+            if (ok) {
+              repaired++;
+              console.log(`[index-worker] LIVE-007 repaired missing code metadata for ${addrLower}`);
+            } else {
+              failed++;
+            }
+          } catch (err: any) {
+            failed++;
+            console.warn(
+              `[index-worker] LIVE-007 reconcile repair error for ${addrLower}:`,
+              err?.message || err
+            );
+          }
+        }
+        exclusiveStartKey = scanResp?.LastEvaluatedKey;
+      } while (exclusiveStartKey);
+
+      return { scanned, missing, repaired, failed };
+    });
+  }
+
   async function getContractInterfaces(addr: string): Promise<string[]> {
     const lower = addr.toLowerCase();
     const cached = contractInterfacesCache.get(lower);
-    if (cached) return cached;
+    if (cached && contractCodeVerifiedCache.has(lower)) return cached;
     const res = await cfg.ddb.send(
       new GetCommand({ TableName: tbl("contracts"), Key: { address: lower } })
     );
-    const ifaces = (res?.Item?.interfaces as string[] | undefined) || [];
+    const item = res?.Item as Record<string, unknown> | undefined;
+    const ifaces = (item?.interfaces as string[] | undefined) || cached || [];
     contractInterfacesCache.set(lower, ifaces);
+
+    if (item) {
+      if (hasMissingContractCode(item)) {
+        await repairContractCodeRecord(item).catch((err) => {
+          console.warn(
+            `[index-worker] LIVE-007 interaction code repair failed for ${lower}:`,
+            err?.message || err
+          );
+        });
+      } else {
+        contractCodeVerifiedCache.add(lower);
+      }
+    }
     return ifaces;
   }
 
@@ -970,6 +1219,7 @@ export function createIndexer(cfg: IndexerConfig) {
         `[index-worker] Confirmed chain reset on chain ${cfg.chainId} (${resetReason}) after ${requiredResetPolls} polls + finality verification. Purging stale rows and resetting cursor.`
       );
       contractInterfacesCache.clear();
+      contractCodeVerifiedCache.clear();
       await purgeStaleTablesOnReset();
       cur = {
         height: 0,
@@ -1342,6 +1592,8 @@ export function createIndexer(cfg: IndexerConfig) {
   return {
     indexBlock: indexBlockRows,
     detectAndIndexContract,
+    fetchCodeWithRetry,
+    reconcileMissingContractCode,
     loadCursor,
     ensureChainContinuity,
     processContiguousBlock,
@@ -1421,6 +1673,20 @@ function startWsLoop() {
       .catchUp()
       .catch((err) => console.warn("[index-worker] backfill poll:", err.message));
   }, 30_000);
+
+  // Periodic LIVE-007 repair for any contract rows missing code_hash or code_size > 0
+  setInterval(() => {
+    defaultIndexer
+      .reconcileMissingContractCode()
+      .then((r) => {
+        if (r.repaired > 0 || r.failed > 0) {
+          console.log(
+            `[index-worker] LIVE-007 periodic code reconcile: scanned=${r.scanned} missing=${r.missing} repaired=${r.repaired} failed=${r.failed}`
+          );
+        }
+      })
+      .catch((err) => console.warn("[index-worker] code reconcile poll:", err.message));
+  }, RECONCILE_MISSING_CODE_INTERVAL_MS);
 }
 
 const isMain =
@@ -1430,5 +1696,17 @@ if (isMain) {
   defaultIndexer
     .catchUp()
     .catch((err) => console.warn("[index-worker] initial catchUp warning:", err.message))
+    .then(() =>
+      defaultIndexer
+        .reconcileMissingContractCode()
+        .then((r) => {
+          if (r.missing > 0) {
+            console.log(
+              `[index-worker] LIVE-007 startup code reconcile: scanned=${r.scanned} missing=${r.missing} repaired=${r.repaired} failed=${r.failed}`
+            );
+          }
+        })
+        .catch((err) => console.warn("[index-worker] initial code reconcile warning:", err.message))
+    )
     .finally(() => startWsLoop());
 }

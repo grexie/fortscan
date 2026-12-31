@@ -567,7 +567,7 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(tfMain).not.toMatch(/Action\s*=\s*\[[^\]]*s3:DeleteObject[^\]]*\][^}]*\/sources\/\*/);
 
     expect(provSh).toContain("ttl_epoch_s");
-    expect(provSh).toContain("sources/deploy-intents/*");
+    expect(provSh).toContain("sources/deploy-intents/");
     expect(stackYml).toContain("readonly: false");
 
     for (const iamFile of [
@@ -597,5 +597,97 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(cfn).toContain("HttpTokens: required");
     expect(cfn).toContain("HttpPutResponseHopLimit: 1");
     expect(cfn).toContain("Encrypted: true");
+  });
+
+  it("CAN-008: fortscan-solid-runtime IAM policy JSON, Terraform role policy, and shell scripts stay aligned with live least-privilege permissions", async () => {
+    const deployDir = path.resolve(import.meta.dirname, "../../deploy");
+    const runtimeJsonRaw = await fs.readFile(
+      path.join(deployDir, "iam/fortscan-solid-runtime-policy.json"),
+      "utf8"
+    );
+    const runtimePolicy = JSON.parse(runtimeJsonRaw) as {
+      Version: string;
+      Statement: Array<{
+        Sid: string;
+        Effect: string;
+        Action: string[];
+        Resource: string | string[];
+        Condition?: Record<string, Record<string, string[]>>;
+      }>;
+    };
+
+    // 1. Canonical JSON policy MUST contain exact 4 least-privilege statements and omit s3:DeleteObject / UpdateItem / DeleteItem
+    expect(runtimePolicy.Statement.map((s) => s.Sid)).toEqual([
+      "FortscanRuntimeReadTables",
+      "FortscanRuntimeVerifyWrite",
+      "FortscanRuntimeSingleUseTombstones",
+      "FortscanRuntimeSourcesS3",
+    ]);
+    const allRuntimeActions = runtimePolicy.Statement.flatMap((s) => s.Action);
+    expect(allRuntimeActions).not.toContain("s3:DeleteObject");
+    expect(allRuntimeActions).not.toContain("dynamodb:UpdateItem");
+    expect(allRuntimeActions).not.toContain("dynamodb:DeleteItem");
+    expect(allRuntimeActions).not.toContain("dynamodb:Scan");
+    expect(allRuntimeActions).not.toContain("dynamodb:BatchWriteItem");
+
+    const tombstoneStmt = runtimePolicy.Statement.find(
+      (s) => s.Sid === "FortscanRuntimeSingleUseTombstones"
+    );
+    expect(tombstoneStmt?.Condition?.["ForAllValues:StringLike"]?.["dynamodb:LeadingKeys"]).toEqual([
+      "USED_CH#*",
+      "USED_STEPUP#*",
+      "USED_CODE#*",
+    ]);
+
+    // 2. Terraform `aws_iam_role_policy.fortscan_runtime` MUST align statement-for-statement with JSON
+    const tfMain = await fs.readFile(path.join(deployDir, "terraform/main.tf"), "utf8");
+    const tfRuntimeBlockMatch = tfMain.match(
+      /resource "aws_iam_role_policy" "fortscan_runtime" \{[\s\S]*?\n\}\n\nresource "aws_iam_role" "fortscan_index_worker"/
+    );
+    expect(tfRuntimeBlockMatch).not.toBeNull();
+    const tfRuntimeBlock = tfRuntimeBlockMatch![0];
+
+    for (const stmt of runtimePolicy.Statement) {
+      expect(tfRuntimeBlock).toContain(`Sid    = "${stmt.Sid}"`);
+      for (const action of stmt.Action) {
+        expect(tfRuntimeBlock).toContain(`"${action}"`);
+      }
+    }
+    expect(tfRuntimeBlock).toContain('"dynamodb:LeadingKeys"');
+    expect(tfRuntimeBlock).toContain('"USED_CH#*"');
+    expect(tfRuntimeBlock).toContain('"USED_STEPUP#*"');
+    expect(tfRuntimeBlock).toContain('"USED_CODE#*"');
+    // Drift guard: none of the removed over-broad statements/actions may exist in fortscan_runtime
+    expect(tfRuntimeBlock).not.toContain("DynamoDbApiKeysRead");
+    expect(tfRuntimeBlock).not.toContain("DynamoDbScopedWrite");
+    expect(tfRuntimeBlock).not.toContain("DynamoDbMetaAtomicConsume");
+    expect(tfRuntimeBlock).not.toContain("S3DeployIntentsDelete");
+    expect(tfRuntimeBlock).not.toContain("s3:DeleteObject");
+    expect(tfRuntimeBlock).not.toContain("dynamodb:UpdateItem");
+    expect(tfRuntimeBlock).not.toContain("dynamodb:DeleteItem");
+
+    // 3. Shell provisioning helpers (`bind-solid-aws.sh`, `provision-aws.sh`) MUST emit the same 4 statements
+    for (const scriptName of ["bind-solid-aws.sh", "provision-aws.sh"]) {
+      const script = await fs.readFile(path.join(deployDir, scriptName), "utf8");
+      const policyMatch = script.match(/(?:^|\n)POLICY_JSON=\$\(cat <<EOF\n([\s\S]*?)\nEOF\n\)/);
+      expect(policyMatch).not.toBeNull();
+      const parsed = JSON.parse(
+        policyMatch![1]
+          .replace(/\$\{REGION\}/g, "eu-west-1")
+          .replace(/\$\{ACCOUNT_ID\}/g, "123456789012")
+          .replace(/\$\{PREFIX\}/g, "fortscan")
+          .replace(/\$\{BUCKET\}/g, "grexie-fortscan-sources-123456789012-eu-west-1")
+      ) as typeof runtimePolicy;
+
+      expect(parsed.Statement.map((s) => s.Sid)).toEqual(
+        runtimePolicy.Statement.map((s) => s.Sid)
+      );
+      expect(parsed.Statement.map((s) => s.Action)).toEqual(
+        runtimePolicy.Statement.map((s) => s.Action)
+      );
+      expect(parsed.Statement.map((s) => s.Condition)).toEqual(
+        runtimePolicy.Statement.map((s) => s.Condition)
+      );
+    }
   });
 });

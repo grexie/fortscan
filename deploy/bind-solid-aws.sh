@@ -7,11 +7,11 @@ set -euo pipefail
 # provisioned by `deploy/terraform/main.tf`) over long-lived static IAM user access keys whenever
 # your hosting runtime supports OIDC / STS role assumption.
 #
-# Grants strictly scoped permissions across BOTH Maranaia (4314) and Mainnet (4134):
-# - DynamoDB GetItem/Query/BatchGetItem on fortscan_{4314,4134}_* + fortscan_api_keys
-# - DynamoDB PutItem/UpdateItem on explicitly enumerated chain tables (never fortscan_api_keys)
-# - DynamoDB DeleteItem strictly on fortscan_{4314,4134}_meta (atomic single-use auth consume)
-# - S3 GetObject/ListBucket/PutObject/DeleteObject strictly under /sources/*
+# Grants strictly scoped permissions matching deploy/iam/fortscan-solid-runtime-policy.json (CAN-008):
+# - DynamoDB GetItem/Query/BatchGetItem on fortscan_* & fortscan_*/index/*
+# - DynamoDB PutItem on fortscan_*_{verified_sources,contracts,directory}
+# - DynamoDB PutItem on fortscan_{4314,4134}_meta strictly for single-use tombstone LeadingKeys
+# - S3 GetObject/ListBucket/PutObject strictly under /sources/* (no s3:DeleteObject)
 
 REGION="${AWS_REGION:-eu-west-1}"
 PREFIX="${DYNAMODB_TABLE_PREFIX:-fortscan}"
@@ -26,64 +26,61 @@ POLICY_JSON=$(cat <<EOF
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DynamoDbScopedRead",
+      "Sid": "FortscanRuntimeReadTables",
       "Effect": "Allow",
-      "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:BatchGetItem"
+      ],
       "Resource": [
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_*/index/*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_*/index/*",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_api_keys"
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*/index/*"
       ]
     },
     {
-      "Sid": "DynamoDbScopedWrite",
+      "Sid": "FortscanRuntimeVerifyWrite",
       "Effect": "Allow",
-      "Action": ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+      "Action": [
+        "dynamodb:PutItem"
+      ],
       "Resource": [
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_verified_sources",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contracts",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_directory",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_commitments",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_nullifiers",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_contract_txs",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_tag_activity",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_verified_sources",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contracts",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_directory",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_commitments",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_nullifiers",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_contract_txs",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_tag_activity",
-        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_verified_sources",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_contracts",
+        "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_*_directory"
       ]
     },
     {
-      "Sid": "DynamoDbMetaAtomicConsume",
+      "Sid": "FortscanRuntimeSingleUseTombstones",
       "Effect": "Allow",
-      "Action": ["dynamodb:DeleteItem"],
+      "Action": [
+        "dynamodb:PutItem"
+      ],
       "Resource": [
         "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4314_meta",
         "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${PREFIX}_4134_meta"
-      ]
+      ],
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "USED_CH#*",
+            "USED_STEPUP#*",
+            "USED_CODE#*"
+          ]
+        }
+      }
     },
     {
-      "Sid": "S3SourcesReadAndPublish",
+      "Sid": "FortscanRuntimeSourcesS3",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket", "s3:PutObject"],
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:PutObject"
+      ],
       "Resource": [
         "arn:aws:s3:::${BUCKET}",
         "arn:aws:s3:::${BUCKET}/sources/*"
-      ]
-    },
-    {
-      "Sid": "S3DeployIntentsDelete",
-      "Effect": "Allow",
-      "Action": ["s3:DeleteObject"],
-      "Resource": [
-        "arn:aws:s3:::${BUCKET}/sources/deploy-intents/*"
       ]
     }
   ]
