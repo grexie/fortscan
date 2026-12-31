@@ -922,6 +922,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
         version: deps.defaultForcVersion,
         default_forc_version: deps.defaultForcVersion,
         supported_forc_versions: Object.keys(deps.forcBins),
+        sandbox: deps.useBwrap ? "bwrap" : "unsandboxed",
       });
     }
     if (req.method === "POST" && req.url === "/verify") {
@@ -1148,7 +1149,49 @@ if (isMain) {
   };
 
   const server = createVerifierServer(AUTH_TOKEN, deps);
-  server.listen(PORT, HOST, () => {
-    console.log(`[fortscan-verifier] Listening on ${HOST}:${PORT}`);
-  });
+  (async () => {
+    if (deps.useBwrap) {
+      const defaultBin = deps.forcBins[deps.defaultForcVersion] || Object.values(deps.forcBins)[0];
+      try {
+        const res = await execFileAsync(
+          "bwrap",
+          [
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            defaultBin,
+            "--version",
+          ],
+          {
+            env: { PATH: deps.safePathEnv, LANG: "C.UTF-8" },
+            timeout: 10_000,
+          }
+        );
+        console.log(
+          `[fortscan-verifier] Bubblewrap sandbox self-test OK (${String(res.stdout || "").trim()})`
+        );
+      } catch (err: any) {
+        console.error(
+          `[fortscan-verifier] FATAL: Bubblewrap sandbox self-test failed; refusing to start unsandboxed:`,
+          err?.stderr || err?.message || err
+        );
+        process.exit(1);
+      }
+    }
+    server.listen(PORT, HOST, () => {
+      console.log(
+        `[fortscan-verifier] Listening on ${HOST}:${PORT} (sandbox=${deps.useBwrap ? "bwrap" : "unsandboxed"})`
+      );
+    });
+  })();
 }

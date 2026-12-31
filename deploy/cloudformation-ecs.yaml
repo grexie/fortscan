@@ -1,8 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Fortscan Auxiliary Services on AWS ECS Fargate (ARM64, multi-AZ) — fortscan-index-worker
-  and HA fortscan-verifier with native least-privilege ECS Task IAM Roles (zero static IAM
-  keys), AWS Secrets Manager auth token injection, and Cloudflare-only PQ TLS 1.3 ALB ingress.
+  Fortscan Auxiliary Services on AWS ECS (ARM64, multi-AZ, private subnets) —
+  Fargate fortscan-index-worker and HA Bubblewrap-sandboxed fortscan-verifier (ECS on EC2
+  ARM64 with encrypted EBS + IMDSv2 hop-limit=1 so unprivileged bwrap --unshare-all works
+  natively), native least-privilege ECS Task IAM Roles, AWS Secrets Manager auth token
+  injection, and PQ TLS 1.3 ALB ingress.
 
 Parameters:
   VpcId:
@@ -10,7 +12,18 @@ Parameters:
     Description: Target VPC ID for the ALB, ECS tasks, and security groups.
   SubnetIds:
     Type: CommaDelimitedList
-    Description: At least two public subnet IDs across availability zones.
+    Description: At least two public subnet IDs across availability zones (for the internet-facing ALB).
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Description: At least two private NAT-backed subnet IDs across availability zones (for ECS tasks and EC2 verifier hosts; zero public IPs).
+  VerifierEc2AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
+    Description: Amazon Linux 2023 ECS-optimized ARM64 AMI ID for Bubblewrap-sandboxed verifier hosts.
+  VerifierInstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: ARM64 EC2 instance type for ECS verifier hosts.
   AcmCertificateArn:
     Type: String
     Description: ACM certificate ARN for verifier.fortscan.grexie.com in this region.
@@ -154,6 +167,27 @@ Resources:
                 Resource:
                   - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/deploy-intents/*'
 
+  VerifierEc2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-verifier-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+
+  VerifierEc2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${AWS::StackName}-verifier-ec2-profile'
+      Roles:
+        - !Ref VerifierEc2InstanceRole
+
   # ---------------------------------------------------------------------------
   # 3. CloudWatch Log Groups
   # ---------------------------------------------------------------------------
@@ -222,6 +256,111 @@ Resources:
           FromPort: 53
           ToPort: 53
           CidrIp: 172.31.0.0/16
+
+  VerifierEc2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-verifier-ec2-sg'
+      GroupDescription: Private-subnet ECS EC2 hosts for fortscan-verifier (zero inbound; egress HTTPS/DNS only)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  VerifierEc2LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-verifier-ec2-lt'
+      LaunchTemplateData:
+        ImageId: !Ref VerifierEc2AmiId
+        InstanceType: !Ref VerifierInstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt VerifierEc2InstanceProfile.Arn
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 30
+              Encrypted: true
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            Groups:
+              - !Ref VerifierEc2SecurityGroup
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            mkdir -p /etc/ecs /etc/docker
+            cat <<'EOF' > /etc/ecs/ecs.config
+            ECS_CLUSTER=${FortscanCluster}
+            ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true
+            ECS_ENABLE_TASK_IAM_ROLE=true
+            ECS_ENABLE_TASK_IAM_ROLE_NETWORK_HOST=false
+            EOF
+            echo "user.max_user_namespaces = 15000" > /etc/sysctl.d/99-fortscan-bwrap.conf
+            sysctl --system
+            # Allow unprivileged Bubblewrap user-namespace sandboxing (clone/unshare/mount/pivot_root)
+            # while continuing to block high-risk kernel/escape syscalls on dedicated verifier hosts.
+            cat <<'EOF' > /etc/docker/bwrap-seccomp.json
+            {
+              "defaultAction": "SCMP_ACT_ALLOW",
+              "architectures": ["SCMP_ARCH_AARCH64", "SCMP_ARCH_X86_64"],
+              "syscalls": [
+                {
+                  "names": [
+                    "acct", "add_key", "adjtimex", "bpf", "clock_adjtime", "clock_settime",
+                    "delete_module", "finit_module", "init_module", "io_uring_enter",
+                    "io_uring_register", "io_uring_setup", "kexec_file_load", "kexec_load",
+                    "keyctl", "lookup_dcookie", "name_to_handle_at", "open_by_handle_at",
+                    "perf_event_open", "process_vm_readv", "process_vm_writev", "ptrace",
+                    "quotactl", "reboot", "request_key", "settimeofday", "swapoff", "swapon",
+                    "userfaultfd"
+                  ],
+                  "action": "SCMP_ACT_ERRNO"
+                }
+              ]
+            }
+            EOF
+            cat <<'EOF' > /etc/docker/daemon.json
+            {
+              "seccomp-profile": "/etc/docker/bwrap-seccomp.json",
+              "live-restore": true
+            }
+            EOF
+            systemctl restart docker
+            systemctl enable --now --no-block ecs
+
+  VerifierEc2Asg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - FortscanCluster
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-verifier-asg'
+      VPCZoneIdentifier: !Ref PrivateSubnetIds
+      MinSize: '2'
+      MaxSize: '4'
+      DesiredCapacity: '2'
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 120
+      LaunchTemplate:
+        LaunchTemplateId: !Ref VerifierEc2LaunchTemplate
+        Version: !GetAtt VerifierEc2LaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-verifier-host'
+          PropagateAtLaunch: true
 
   # ---------------------------------------------------------------------------
   # 5. Application Load Balancer for fortscan-verifier (HTTPS PQ TLS 1.3 only)
@@ -349,8 +488,8 @@ Resources:
           Rollback: true
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: !Ref SubnetIds
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
           SecurityGroups:
             - !Ref IndexWorkerTaskSecurityGroup
 
@@ -360,9 +499,9 @@ Resources:
       Family: fortscan-verifier
       NetworkMode: awsvpc
       RequiresCompatibilities:
-        - FARGATE
+        - EC2
       Cpu: '1024'
-      Memory: '2048'
+      Memory: '1536'
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
@@ -409,8 +548,6 @@ Resources:
               Value: !Ref FortRpc4314Url
             - Name: FORT_RPC_4134_URL
               Value: !Ref FortRpc4134Url
-            - Name: VERIFIER_ALLOW_UNSANDBOXED
-              Value: '1'
           Secrets:
             - Name: VERIFIER_AUTH_TOKEN
               ValueFrom: !Ref FortscanVerifierAuthTokenSecret
@@ -425,13 +562,17 @@ Resources:
     Type: AWS::ECS::Service
     DependsOn:
       - VerifierHttpsListener
+      - VerifierEc2Asg
     Properties:
       ServiceName: fortscan-verifier
       Cluster: !Ref FortscanCluster
       TaskDefinition: !Ref VerifierTaskDef
       DesiredCount: !Ref VerifierDesiredCount
-      LaunchType: FARGATE
+      LaunchType: EC2
       HealthCheckGracePeriodSeconds: 30
+      PlacementStrategies:
+        - Type: spread
+          Field: instanceId
       DeploymentConfiguration:
         MaximumPercent: 200
         MinimumHealthyPercent: 100
@@ -440,8 +581,7 @@ Resources:
           Rollback: true
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: !Ref SubnetIds
+          Subnets: !Ref PrivateSubnetIds
           SecurityGroups:
             - !Ref VerifierTaskSecurityGroup
       LoadBalancers:

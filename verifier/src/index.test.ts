@@ -587,5 +587,15 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
         }
       }
     }
+
+    // CAN-001 / CAN-005: CloudFormation ECS template MUST NOT set VERIFIER_ALLOW_UNSANDBOXED
+    // or AssignPublicIp: ENABLED, and EC2 verifier hosts MUST enforce IMDSv2 hop=1 + encrypted EBS.
+    const cfn = await fs.readFile(path.join(deployDir, "cloudformation-ecs.yaml"), "utf8");
+    expect(cfn).not.toContain("VERIFIER_ALLOW_UNSANDBOXED");
+    expect(cfn).not.toContain("AssignPublicIp: ENABLED");
+    expect(cfn).toContain("AssignPublicIp: DISABLED");
+    expect(cfn).toContain("HttpTokens: required");
+    expect(cfn).toContain("HttpPutResponseHopLimit: 1");
+    expect(cfn).toContain("Encrypted: true");
   });
 });
