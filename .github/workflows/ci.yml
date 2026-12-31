@@ -39,6 +39,7 @@ jobs:
       - name: Test and build TypeScript workspaces
         run: |
           npm ci
+          npm run build:rpc
           npm test
           npm run build
 

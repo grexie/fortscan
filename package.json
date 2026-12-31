@@ -15,7 +15,7 @@
     "build:worker": "npm --workspace=@fortscan/index-worker run build",
     "build:verifier": "npm --workspace=@fortscan/verifier run build",
     "build": "npm run build:rpc && npm run build:web && npm run build:worker && npm run build:verifier",
-    "test": "npm --workspace=@fortscan/fort-wallet-rpc run test && npm --workspace=@fortscan/web run test && npm --workspace=@fortscan/verifier run test && npm --workspace=@fortscan/index-worker run test"
+    "test": "npm run build:rpc && npm --workspace=@fortscan/fort-wallet-rpc run test && npm --workspace=@fortscan/web run test && npm --workspace=@fortscan/verifier run test && npm --workspace=@fortscan/index-worker run test"
   },
   "license": "MIT OR Apache-2.0"
 }
