@@ -56,6 +56,10 @@ Parameters:
     Default: v0.9.0
   VerifierDesiredCount:
     Type: Number
+    Default: 1
+    MinValue: 1
+  VerifierMaxCount:
+    Type: Number
     Default: 2
     MinValue: 1
 
@@ -349,9 +353,10 @@ Resources:
     Properties:
       AutoScalingGroupName: !Sub '${AWS::StackName}-verifier-asg'
       VPCZoneIdentifier: !Ref PrivateSubnetIds
-      MinSize: '2'
-      MaxSize: '4'
-      DesiredCapacity: '2'
+      MinSize: '1'
+      MaxSize: !Ref VerifierMaxCount
+      DesiredCapacity: !Ref VerifierDesiredCount
+      NewInstancesProtectedFromScaleIn: true
       HealthCheckType: EC2
       HealthCheckGracePeriod: 120
       LaunchTemplate:
@@ -361,6 +366,34 @@ Resources:
         - Key: Name
           Value: !Sub '${AWS::StackName}-verifier-host'
           PropagateAtLaunch: true
+
+  VerifierCapacityProvider:
+    Type: AWS::ECS::CapacityProvider
+    Properties:
+      Name: fortscan-verifier-ec2-cp
+      AutoScalingGroupProvider:
+        AutoScalingGroupArn: !Ref VerifierEc2Asg
+        ManagedTerminationProtection: ENABLED
+        ManagedDraining: ENABLED
+        ManagedScaling:
+          Status: ENABLED
+          TargetCapacity: 100
+          MinimumScalingStepSize: 1
+          MaximumScalingStepSize: 1
+          InstanceWarmupPeriod: 120
+
+  FortscanClusterCapacityProviders:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: !Ref FortscanCluster
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+        - !Ref VerifierCapacityProvider
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 1
+          Weight: 1
 
   # ---------------------------------------------------------------------------
   # 5. Application Load Balancer for fortscan-verifier (HTTPS PQ TLS 1.3 only)
@@ -417,13 +450,6 @@ Resources:
     Type: AWS::ECS::Cluster
     Properties:
       ClusterName: fortscan
-      CapacityProviders:
-        - FARGATE
-        - FARGATE_SPOT
-      DefaultCapacityProviderStrategy:
-        - CapacityProvider: FARGATE
-          Base: 1
-          Weight: 1
 
   IndexWorkerTaskDef:
     Type: AWS::ECS::TaskDefinition
@@ -563,13 +589,19 @@ Resources:
     DependsOn:
       - VerifierHttpsListener
       - VerifierEc2Asg
+      - FortscanClusterCapacityProviders
     Properties:
       ServiceName: fortscan-verifier
       Cluster: !Ref FortscanCluster
       TaskDefinition: !Ref VerifierTaskDef
       DesiredCount: !Ref VerifierDesiredCount
-      LaunchType: EC2
+      CapacityProviderStrategy:
+        - CapacityProvider: !Ref VerifierCapacityProvider
+          Base: 1
+          Weight: 1
       HealthCheckGracePeriodSeconds: 30
+      PlacementConstraints:
+        - Type: distinctInstance
       PlacementStrategies:
         - Type: spread
           Field: instanceId
@@ -588,6 +620,45 @@ Resources:
         - ContainerName: verifier
           ContainerPort: 8787
           TargetGroupArn: !Ref VerifierTargetGroup
+
+  VerifierScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    DependsOn:
+      - VerifierService
+    Properties:
+      MaxCapacity: !Ref VerifierMaxCount
+      MinCapacity: 1
+      ResourceId: !Sub 'service/${FortscanCluster}/${VerifierService.Name}'
+      RoleARN: !Sub 'arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService'
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  VerifierCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: fortscan-verifier-cpu-scaling
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref VerifierScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 60.0
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+
+  VerifierAlbReqScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: fortscan-verifier-alb-req-scaling
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref VerifierScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 25.0
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub '${VerifierAlb.LoadBalancerFullName}/${VerifierTargetGroup.TargetGroupFullName}'
 
 Outputs:
   ClusterName:
