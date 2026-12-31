@@ -114,6 +114,368 @@ pub fn render_index_html_with_posthog(
     rendered.into_bytes()
 }
 
+const FORT_BASE_UNITS: u128 = 1_000_000_000_000_000_000;
+const FORT_MAX_SUPPLY_CAP: u128 = 100_000_000 * FORT_BASE_UNITS;
+const FORT_GENESIS_VESTING_CAP: u128 = 40_000_000 * FORT_BASE_UNITS;
+const FORT_VESTING_TERM_10Y_MS: u128 = 315_360_000_000;
+const FORT_VESTING_TERM_20Y_MS: u128 = 630_720_000_000;
+const MARANAIA_VESTING_GENESIS_MS: u64 = 1_798_484_400_000;
+
+struct SsrVestingPoolSpec {
+    label: &'static str,
+    json_key: &'static str,
+    horizon_years: u32,
+    term_ms: u128,
+    cap: u128,
+}
+
+const SSR_VESTING_POOLS: &[SsrVestingPoolSpec] = &[
+    SsrVestingPoolSpec {
+        label: "Grexie Development Treasury",
+        json_key: "grexie_treasury_emitted",
+        horizon_years: 10,
+        term_ms: FORT_VESTING_TERM_10Y_MS,
+        cap: 10_000_000 * FORT_BASE_UNITS,
+    },
+    SsrVestingPoolSpec {
+        label: "DAO Pool 1: Ecosystem Development",
+        json_key: "ecosystem_grants_emitted",
+        horizon_years: 20,
+        term_ms: FORT_VESTING_TERM_20Y_MS,
+        cap: 15_000_000 * FORT_BASE_UNITS,
+    },
+    SsrVestingPoolSpec {
+        label: "DAO Pool 2: Community Adoption",
+        json_key: "community_adoption_emitted",
+        horizon_years: 20,
+        term_ms: FORT_VESTING_TERM_20Y_MS,
+        cap: 6_000_000 * FORT_BASE_UNITS,
+    },
+    SsrVestingPoolSpec {
+        label: "DAO Pool 3: Security & Research",
+        json_key: "security_research_emitted",
+        horizon_years: 20,
+        term_ms: FORT_VESTING_TERM_20Y_MS,
+        cap: 7_000_000 * FORT_BASE_UNITS,
+    },
+    SsrVestingPoolSpec {
+        label: "DAO Pool 4: Sponsored Transactions",
+        json_key: "sponsored_transactions_emitted",
+        horizon_years: 20,
+        term_ms: FORT_VESTING_TERM_20Y_MS,
+        cap: 2_000_000 * FORT_BASE_UNITS,
+    },
+];
+
+fn parse_u128_field(v: &Value, key: &str) -> u128 {
+    match v.get(key) {
+        Some(Value::String(s)) => s.trim().parse::<u128>().unwrap_or(0),
+        Some(Value::Number(n)) => n.as_u64().map(u128::from).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn compute_fip101_pool_vested_u128(cap: u128, genesis_ms: u128, block_ms: u128, term_ms: u128) -> u128 {
+    if block_ms < genesis_ms || term_ms == 0 {
+        return 0;
+    }
+    let elapsed = (block_ms - genesis_ms).min(term_ms);
+    let initial = cap / 10;
+    initial + ((cap - initial) * elapsed) / term_ms
+}
+
+fn format_commas_u128(n: u128) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_fort_u128(val: u128) -> String {
+    let whole = val / FORT_BASE_UNITS;
+    let rem = val % FORT_BASE_UNITS;
+    let frac4 = (rem / 100_000_000_000_000) as u32;
+    if frac4 == 0 {
+        format_commas_u128(whole)
+    } else {
+        let mut f = format!("{frac4:04}");
+        while f.ends_with('0') {
+            f.pop();
+        }
+        format!("{}.{f}", format_commas_u128(whole))
+    }
+}
+
+fn format_cap_pct(val: u128) -> String {
+    let bp = (val.min(FORT_MAX_SUPPLY_CAP) * 10_000) / FORT_MAX_SUPPLY_CAP;
+    format!("{}.{:02}%", bp / 100, bp % 100)
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn supply_route_chain_id(trimmed_path: &str) -> Option<u64> {
+    match trimmed_path {
+        "supply" | "testnet-maranaia/supply" => Some(4314),
+        "mainnet/supply" => Some(4134),
+        _ => None,
+    }
+}
+
+/// Server-side renders live FIP-104 Certified Supply metrics directly into `<div id="root">`
+/// (plus `<title>` and `<meta name="description">`) so crawlers, AI agents, and first paint see
+/// exact consensus-grounded supply numbers immediately before React mounts via `createRoot`.
+pub fn render_supply_ssr_html(
+    base_html: &[u8],
+    chain_id: u64,
+    supply_json: Option<&Value>,
+    reference_ts_ms: Option<u64>,
+) -> Vec<u8> {
+    let Ok(html) = std::str::from_utf8(base_html) else {
+        return base_html.to_vec();
+    };
+    let net_name = if chain_id == 4134 {
+        "Fortitude Mainnet"
+    } else {
+        "Maranaia Testnet"
+    };
+    let genesis_ms = if chain_id == 4314 {
+        Some(MARANAIA_VESTING_GENESIS_MS)
+    } else {
+        None
+    };
+
+    let (page_title, meta_desc, ssr_body) = if let Some(s) = supply_json {
+        let snap = s.get("snapshot").unwrap_or(s);
+        let height = s
+            .get("finalized_height")
+            .or_else(|| s.get("height"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let certified = s.get("certified").and_then(Value::as_bool).unwrap_or(false);
+        let invariants_ok = s.get("invariants_ok").and_then(Value::as_bool).unwrap_or(false);
+        let supply_root = s
+            .get("supply_root")
+            .or_else(|| s.get("header_supply_root"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cert_ts = s
+            .pointer("/finality_certificate/attestations/0/timestamp_ms")
+            .and_then(Value::as_u64);
+        let block_ts = cert_ts.or(reference_ts_ms);
+        let has_schedule = matches!((genesis_ms, block_ts), (Some(g), Some(t)) if g > 0 && t > 0);
+
+        let mut treasury_claimed: u128 = 0;
+        let mut treasury_vested: u128 = 0;
+        let mut pool_rows = String::new();
+        for p in SSR_VESTING_POOLS {
+            let claimed = parse_u128_field(snap, p.json_key);
+            let scheduled = if let (Some(g), Some(t)) = (genesis_ms, block_ts) {
+                if g > 0 && t > 0 {
+                    compute_fip101_pool_vested_u128(p.cap, u128::from(g), u128::from(t), p.term_ms)
+                } else {
+                    claimed
+                }
+            } else {
+                claimed
+            };
+            let vested = claimed.max(scheduled.min(p.cap));
+            let unclaimed_vested = vested.saturating_sub(claimed);
+            let locked_unvested = p.cap.saturating_sub(vested);
+            treasury_claimed = treasury_claimed.saturating_add(claimed);
+            treasury_vested = treasury_vested.saturating_add(vested);
+
+            pool_rows.push_str(&format!(
+                "<tr class=\"border-t border-[#E5E5E0] dark:border-[#262932]\">\
+                <td class=\"py-2 pr-3 font-medium\">{} ({}-yr)</td>\
+                <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
+                <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
+                <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
+                <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
+                <td class=\"py-2 pl-3 font-mono\">{} FORT</td>\
+                </tr>",
+                escape_html_text(p.label),
+                p.horizon_years,
+                format_fort_u128(p.cap),
+                format_fort_u128(claimed),
+                format_fort_u128(vested),
+                format_fort_u128(unclaimed_vested),
+                format_fort_u128(locked_unvested),
+            ));
+        }
+
+        let genesis_initial = parse_u128_field(snap, "genesis_initial_minted");
+        let schedule_cap = if genesis_initial > 0 {
+            genesis_initial
+        } else {
+            FORT_GENESIS_VESTING_CAP
+        };
+        let validator_rewards = parse_u128_field(snap, "validator_rewards_emitted");
+        let pending_liabilities = parse_u128_field(snap, "validator_pending_liabilities");
+        let base_burned = parse_u128_field(snap, "total_base_fee_burned");
+        let contract_burned = parse_u128_field(snap, "total_contract_burned");
+        let total_burns = base_burned.saturating_add(contract_burned);
+        let treasury_unclaimed_vested = treasury_vested.saturating_sub(treasury_claimed);
+        let claimed_circulating = treasury_claimed
+            .saturating_add(validator_rewards)
+            .saturating_sub(total_burns);
+        let circulating_vested = treasury_vested
+            .saturating_add(validator_rewards)
+            .saturating_sub(total_burns);
+        let locked_unvested = schedule_cap.saturating_sub(treasury_vested);
+        let unminted_remaining = FORT_MAX_SUPPLY_CAP
+            .saturating_sub(circulating_vested)
+            .saturating_sub(locked_unvested)
+            .saturating_sub(pending_liabilities);
+        let testnet_liquid = parse_u128_field(s, "testnet_genesis_liquid");
+
+        let circ_str = format_fort_u128(circulating_vested);
+        let claimed_str = format_fort_u128(claimed_circulating);
+        let unclaimed_str = format_fort_u128(treasury_unclaimed_vested);
+        let locked_str = format_fort_u128(locked_unvested);
+        let unminted_str = format_fort_u128(unminted_remaining);
+        let rewards_str = format_fort_u128(validator_rewards);
+        let pending_str = format_fort_u128(pending_liabilities);
+        let burns_str = format_fort_u128(total_burns);
+
+        let title = format!(
+            "FIP-104 Certified Supply ({circ_str} FORT Circulating) — Fortscan ({net_name})"
+        );
+        let desc = format!(
+            "Live Fortitude (FORT) supply on {net_name} (Chain {chain_id}, Block #{height}): {circ_str} FORT vested circulating ({}), {claimed_str} FORT claimed on-chain, {unclaimed_str} FORT unclaimed vested, {locked_str} FORT time-locked unvested, {unminted_str} FORT unminted rewards, {burns_str} FORT burned, 100,000,000 FORT hard cap.",
+            format_cap_pct(circulating_vested)
+        );
+        let testnet_note = if chain_id == 4314 {
+            format!(
+                "<p class=\"text-[12px] text-[#71717A]\">Note: {net_name} (Chain {chain_id}) mirrors Mainnet FIP-100/FIP-101 supply accounting using strictly disposable, non-convertible testnet balances (testnet genesis liquid faucet balance: {} FORT).</p>",
+                format_fort_u128(testnet_liquid)
+            )
+        } else {
+            String::new()
+        };
+        let schedule_note = if has_schedule {
+            format!("FIP-101/FIP-116 linear vesting schedule applied at Block #{height}")
+        } else {
+            format!("On-chain emitted totals at Block #{height}")
+        };
+
+        let body = format!(
+            "<main class=\"mx-auto max-w-6xl space-y-5 px-4 py-6\" data-ssr=\"fortscan-supply\">\
+            <header class=\"border-b border-[#E5E5E0] pb-4 dark:border-[#262932]\">\
+              <h1 class=\"text-[22px] font-bold\">FIP-104 Certified Supply — {net_name} (Chain {chain_id})</h1>\
+              <p class=\"mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">Live consensus-certified Fortitude (FORT) supply at Block #{height} (certified: {certified}, invariants OK: {invariants_ok}). {schedule_note}. Hard cap: 100,000,000 FORT (burns never reopen issuance capacity).</p>\
+            </header>\
+            <section class=\"grid grid-cols-1 gap-4 md:grid-cols-3\">\
+              <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
+                <div class=\"text-[12px] text-[#71717A]\">Max Supply Hard Cap (FIP-100)</div>\
+                <div class=\"mt-1 font-mono text-[18px] font-semibold\">100,000,000 FORT</div>\
+                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">60M Rewards (60%) · 30M Grants DAO (30%) · 10M Grexie (10%)</div>\
+              </div>\
+              <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
+                <div class=\"text-[12px] text-[#71717A]\">Vested Circulating Supply (Net of Burns)</div>\
+                <div class=\"mt-1 font-mono text-[18px] font-semibold\">{circ_str} FORT ({circ_pct})</div>\
+                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">Claimed on-chain: {claimed_str} FORT · Unclaimed vested (releasable now): {unclaimed_str} FORT</div>\
+              </div>\
+              <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
+                <div class=\"text-[12px] text-[#71717A]\">Strictly Time-Locked Unvested</div>\
+                <div class=\"mt-1 font-mono text-[18px] font-semibold\">{locked_str} FORT ({locked_pct})</div>\
+                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">Unminted rewards remaining: {unminted_str} FORT ({unminted_pct})</div>\
+              </div>\
+            </section>\
+            <section class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
+              <h2 class=\"text-[14px] font-semibold\">Consensus Supply Snapshot (Block #{height})</h2>\
+              <dl class=\"mt-3 grid grid-cols-1 gap-2 text-[13px] md:grid-cols-2\">\
+                <div><dt class=\"text-[#71717A]\">Vested Circulating Supply (Net of Burns)</dt><dd class=\"font-mono font-semibold\">{circ_str} FORT ({circ_pct} of 100M cap)</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Claimed On-Chain Circulating</dt><dd class=\"font-mono\">{claimed_str} FORT ({claimed_pct})</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Unclaimed Vested (Unlocked &amp; Claimable Now)</dt><dd class=\"font-mono\">{unclaimed_str} FORT</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Strictly Time-Locked Unvested Genesis Principal</dt><dd class=\"font-mono\">{locked_str} FORT ({locked_pct})</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Validator &amp; Proof Network Rewards Emitted</dt><dd class=\"font-mono\">{rewards_str} FORT (Pending liabilities: {pending_str} FORT)</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Unminted Network Rewards Cap Remaining</dt><dd class=\"font-mono\">{unminted_str} FORT ({unminted_pct})</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Total Burned (Base Fees + Contract Burns)</dt><dd class=\"font-mono\">{burns_str} FORT</dd></div>\
+                <div><dt class=\"text-[#71717A]\">FIP-104 Supply Root</dt><dd class=\"font-mono break-all\">{supply_root_esc}</dd></div>\
+              </dl>\
+            </section>\
+            <section class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
+              <h2 class=\"text-[14px] font-semibold\">FIP-101 / FIP-116 Genesis Vesting Pools (40,000,000 FORT)</h2>\
+              <div class=\"mt-2 overflow-x-auto\">\
+                <table class=\"w-full text-left text-[12.5px]\">\
+                  <thead><tr class=\"text-[#71717A]\"><th class=\"py-2 pr-3\">Pool</th><th class=\"py-2 px-3\">Cap</th><th class=\"py-2 px-3\">Claimed</th><th class=\"py-2 px-3\">Vested</th><th class=\"py-2 px-3\">Unclaimed Vested</th><th class=\"py-2 pl-3\">Time-Locked Unvested</th></tr></thead>\
+                  <tbody>{pool_rows}</tbody>\
+                </table>\
+              </div>\
+            </section>\
+            {testnet_note}\
+            </main>",
+            net_name = escape_html_text(net_name),
+            schedule_note = escape_html_text(&schedule_note),
+            circ_pct = format_cap_pct(circulating_vested),
+            claimed_pct = format_cap_pct(claimed_circulating),
+            locked_pct = format_cap_pct(locked_unvested),
+            unminted_pct = format_cap_pct(unminted_remaining),
+            supply_root_esc = escape_html_text(supply_root),
+        );
+        (title, desc, body)
+    } else {
+        let title = format!("FIP-104 Certified Supply — Fortscan ({net_name})");
+        let desc = format!(
+            "Fortitude (FORT) monetary policy for {net_name} (Chain {chain_id}): fixed 100,000,000 FORT max supply cap (60M Permissionless Network Rewards, 30M Fortitude Grants DAO, 10M Grexie Development Treasury)."
+        );
+        let status_line = if chain_id == 4134 {
+            "Fortitude Mainnet (Chain 4134) is not yet live; live testnet supply is available on Maranaia Testnet (Chain 4314) at https://fortscan.grexie.com/supply."
+        } else {
+            "Live RPC supply snapshot is temporarily unavailable; loading interactive explorer view."
+        };
+        let body = format!(
+            "<main class=\"mx-auto max-w-6xl space-y-4 px-4 py-6\" data-ssr=\"fortscan-supply\">\
+              <h1 class=\"text-[22px] font-bold\">FIP-104 Certified Supply — {net_name} (Chain {chain_id})</h1>\
+              <p class=\"text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">{status_line}</p>\
+              <p class=\"text-[13px]\">Max Supply Cap (FIP-100): <strong>100,000,000 FORT</strong> (60% Permissionless Rewards / 30% Fortitude Grants DAO / 10% Grexie Development Treasury).</p>\
+            </main>",
+            net_name = escape_html_text(net_name),
+            status_line = escape_html_text(status_line),
+        );
+        (title, desc, body)
+    };
+
+    let mut out = html.to_string();
+    if let (Some(ts), Some(te)) = (out.find("<title>"), out.find("</title>")) {
+        if te > ts + 7 {
+            out.replace_range(ts + 7..te, &escape_html_text(&page_title));
+        }
+    }
+    if let Some(root_idx) = out.find("<div id=\"root\"></div>") {
+        let replacement = format!("<div id=\"root\">{ssr_body}</div>");
+        out.replace_range(root_idx..root_idx + "<div id=\"root\"></div>".len(), &replacement);
+    }
+    if let Some(head_end) = out.to_ascii_lowercase().find("</head>") {
+        let meta_override = format!(
+            "<meta property=\"og:title\" content=\"{}\" />\n    <meta property=\"og:description\" content=\"{}\" />\n    ",
+            escape_html_attr(&page_title),
+            escape_html_attr(&meta_desc)
+        );
+        out.insert_str(head_end, &meta_override);
+    }
+    out.into_bytes()
+}
+
 pub fn render_index_html() -> Vec<u8> {
     let token = std::env::var("POSTHOG_PROJECT_TOKEN").ok();
     let host = std::env::var("POSTHOG_HOST").ok();
@@ -2613,6 +2975,36 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
     }
 
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    if let Some(chain_id) = supply_route_chain_id(trimmed) {
+        let now = now_ms();
+        let cache_key = format!("ssr:supply:{chain_id}");
+        if let Some(hit) = cache::get(&cache_key, now) {
+            send_bytes(
+                out,
+                hit.status,
+                &hit.content_type,
+                &hit.cache_control,
+                &hit.body,
+                is_head,
+                None,
+            );
+            return;
+        }
+        let supply_opt = rpc_fetch_json(chain_id, "/supply").ok();
+        let html = render_supply_ssr_html(&render_index_html(), chain_id, supply_opt.as_ref(), Some(now));
+        let cc = "public, max-age=5, stale-while-revalidate=15";
+        cache::put(cache::CachedEntry {
+            key: cache_key,
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_string(),
+            cache_control: cc.to_string(),
+            body: html.clone(),
+            expires_at_ms: now.saturating_add(5_000),
+        });
+        send_bytes(out, 200, "text/html; charset=utf-8", cc, &html, is_head, None);
+        return;
+    }
+
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
         let html = render_index_html();
         send_bytes(
@@ -3266,5 +3658,45 @@ mod tests {
         assert!(html.contains("<meta name=\"posthog-ui-host\" content=\"https://us.posthog.com\" />"));
         assert!(!html.contains("POSTHOG_MCP_HOST"));
         assert!(html.find("posthog-token").unwrap() < html.find("</head>").unwrap());
+    }
+
+    #[test]
+    fn render_supply_ssr_html_computes_exact_fip104_breakdown() {
+        let tpl = b"<!doctype html><html><head><title>Fortscan</title></head><body><div id=\"root\"></div></body></html>";
+        let sample = json!({
+            "chain_id": 4314,
+            "height": 793,
+            "finalized_height": 793,
+            "certified": true,
+            "invariants_ok": true,
+            "supply_root": "0x8334887dd996715b78461be8d3a702ec65e1abf3bcae85e44d4afa1133b36bd1",
+            "testnet_genesis_liquid": "1000000000000000000000000",
+            "finality_certificate": {
+                "attestations": [{ "timestamp_ms": 1798687635000_u64 }]
+            },
+            "snapshot": {
+                "grexie_treasury_emitted": "1000000000000000000000000",
+                "ecosystem_grants_emitted": "0",
+                "community_adoption_emitted": "0",
+                "security_research_emitted": "0",
+                "sponsored_transactions_emitted": "0",
+                "genesis_initial_minted": "0",
+                "validator_rewards_emitted": "0",
+                "validator_pending_liabilities": "0",
+                "total_base_fee_burned": "0",
+                "total_contract_burned": "0"
+            }
+        });
+        let rendered = render_supply_ssr_html(tpl, 4314, Some(&sample), None);
+        let html = String::from_utf8(rendered).unwrap();
+        assert!(html.contains("data-ssr=\"fortscan-supply\""));
+        assert!(html.contains("Block #793"));
+        assert!(html.contains("100,000,000 FORT"));
+        assert!(html.contains("1,000,000 FORT")); // claimed on-chain
+        assert!(html.contains("4,014,500.")); // exact vested circulating supply at ts 1798687635000
+        assert!(html.contains("35,985,499.")); // exact strictly time-locked unvested principal
+        assert!(html.contains("60,000,000 FORT")); // unminted rewards
+        assert!(html.contains("Grexie Development Treasury (10-yr)"));
+        assert!(html.contains("0x8334887dd996715b78461be8d3a702ec65e1abf3bcae85e44d4afa1133b36bd1"));
     }
 }
