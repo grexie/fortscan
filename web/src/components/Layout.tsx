@@ -22,9 +22,6 @@ const NAV_LINKS = [
   { to: "/contracts", label: "Contracts" },
   { to: "/validators", label: "Validators" },
   { to: "/supply", label: "Supply" },
-  { to: "/liquidity-pool", label: "Liquidity" },
-  { to: "/bug-bounty", label: "Bug Bounty" },
-  { to: "/authority-registry", label: "Authority" },
   { to: "/developers", label: "Developers" },
 ];
 
