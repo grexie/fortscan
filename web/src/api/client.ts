@@ -1,10 +1,11 @@
 /**
  * Fortscan API & Archive RPC Client + Live WebSocket Manager.
  *
- * All Archive RPC calls go through Solid Hosted's `/rpc/*` cached proxy
- * (bounded 5-minute edge headers on finalized blocks/txs/receipts; 1-2s SWR on tip).
- * Secondary indexes (contracts, holders, NFTs, tag32, commitments, nullifiers, verified sources)
- * come from `/api/v1/*` backed by the 10-table AWS DynamoDB index & `/sources` S3 VFS.
+ * Read-only Archive RPC calls hit the public CORS-enabled Fortitude RPC endpoint directly
+ * (avoiding proxy contention on parallel `/call` bursts) with automatic fallback to Solid Hosted's
+ * `/rpc/*` proxy on network/CORS errors. Secondary indexes (contracts, holders, NFTs, tag40,
+ * commitments, nullifiers, verified sources) come from `/api/v1/*` backed by the 10-table AWS
+ * DynamoDB index & `/sources` S3 VFS.
  */
 
 import { knownContractsForChain, NETWORKS, type ChainId } from "./networks";
@@ -74,105 +75,126 @@ function withChain(path: string, chainId: ChainId): string {
   return `${path}${sep}chain=${chainId}`;
 }
 
+async function fetchRpcJson<T>(
+  chainId: ChainId,
+  rpcPath: string,
+  init?: RequestInit
+): Promise<T> {
+  const cleanPath = rpcPath.startsWith("/") ? rpcPath : `/${rpcPath}`;
+  const base = NETWORKS[chainId]?.rpcUrl?.replace(/\/+$/, "");
+  if (base && base.startsWith("https://")) {
+    try {
+      return await fetchJson<T>(`${base}${cleanPath}`, init);
+    } catch (err) {
+      if (err instanceof ApiError && err.status < 500) {
+        throw err;
+      }
+    }
+  }
+  return fetchJson<T>(withChain(`/rpc${cleanPath}`, chainId), init);
+}
+
 export const fortscanApi = {
-  // ---- Archive RPC via Solid Hosted LRU + Edge Cache Proxy ----
+  // ---- Archive RPC (direct CORS Fortitude RPC with `/rpc/*` fallback) ----
 
   getStatus(chainId: ChainId): Promise<NodeStatus> {
-    return fetchJson<NodeStatus>(withChain("/rpc/status", chainId));
+    return fetchRpcJson<NodeStatus>(chainId, "/status");
   },
 
   getProtocolParams(chainId: ChainId): Promise<Record<string, any>> {
-    return fetchJson(withChain("/rpc/protocol-params", chainId));
+    return fetchRpcJson(chainId, "/protocol-params");
   },
 
   getMempool(chainId: ChainId): Promise<MempoolInfo> {
-    return fetchJson<MempoolInfo>(withChain("/rpc/mempool", chainId));
+    return fetchRpcJson<MempoolInfo>(chainId, "/mempool");
   },
 
   getSupply(chainId: ChainId): Promise<SupplyResponse> {
-    return fetchJson<SupplyResponse>(withChain("/rpc/supply", chainId));
+    return fetchRpcJson<SupplyResponse>(chainId, "/supply");
   },
 
   getValidators(chainId: ChainId): Promise<ValidatorsResponse> {
-    return fetchJson<ValidatorsResponse>(withChain("/rpc/validators", chainId));
+    return fetchRpcJson<ValidatorsResponse>(chainId, "/validators");
   },
 
   getCommittee(chainId: ChainId): Promise<CommitteeResponse> {
-    return fetchJson<CommitteeResponse>(withChain("/rpc/committee", chainId));
+    return fetchRpcJson<CommitteeResponse>(chainId, "/committee");
   },
 
   getStorageNetworkStatus(chainId: ChainId): Promise<Record<string, any>> {
-    return fetchJson(withChain("/rpc/storage/status", chainId));
+    return fetchRpcJson(chainId, "/storage/status");
   },
 
   getProverStatus(chainId: ChainId): Promise<Record<string, any>> {
-    return fetchJson(withChain("/rpc/prover/status", chainId));
+    return fetchRpcJson(chainId, "/prover/status");
   },
 
   getArchiveSegments(chainId: ChainId): Promise<Record<string, any>> {
-    return fetchJson(withChain("/rpc/archive/segments", chainId));
+    return fetchRpcJson(chainId, "/archive/segments");
   },
 
   getBlocks(chainId: ChainId, from: number, to: number): Promise<{ from: number; to: number; count: number; blocks: BlockRpc[] }> {
-    return fetchJson(withChain(`/rpc/blocks?from=${from}&to=${to}&witnesses=false`, chainId));
+    return fetchRpcJson(chainId, `/blocks?from=${from}&to=${to}&witnesses=false`);
   },
 
   getBlock(chainId: ChainId, heightOrTag: string | number, witnesses = false): Promise<BlockRpc> {
-    return fetchJson(
-      withChain(`/rpc/block/${encodeURIComponent(String(heightOrTag))}${witnesses ? "" : "?witnesses=false"}`, chainId)
+    return fetchRpcJson(
+      chainId,
+      `/block/${encodeURIComponent(String(heightOrTag))}${witnesses ? "" : "?witnesses=false"}`
     );
   },
 
   getBlockByHash(chainId: ChainId, hash: string): Promise<BlockRpc> {
-    return fetchJson(withChain(`/rpc/block/hash/${encodeURIComponent(hash)}?witnesses=false`, chainId));
+    return fetchRpcJson(chainId, `/block/hash/${encodeURIComponent(hash)}?witnesses=false`);
   },
 
   getBlockReceipts(chainId: ChainId, height: number): Promise<{ receipts: any[]; decoded_logs: DecodedLogRpc[] }> {
-    return fetchJson(withChain(`/rpc/block/${height}/receipts`, chainId));
+    return fetchRpcJson(chainId, `/block/${height}/receipts`);
   },
 
   getFinalityCertificate(chainId: ChainId, height: number): Promise<FinalityCertificateJson> {
-    return fetchJson(withChain(`/rpc/finality/${height}`, chainId));
+    return fetchRpcJson(chainId, `/finality/${height}`);
   },
 
   getLatestFinality(chainId: ChainId): Promise<FinalityCertificateJson> {
-    return fetchJson(withChain("/rpc/finality/latest", chainId));
+    return fetchRpcJson(chainId, "/finality/latest");
   },
 
   getFinalityList(chainId: ChainId, after = 0, limit = 100): Promise<{ count: number; heights: number[]; has_more: boolean; next_after?: number }> {
-    return fetchJson(withChain(`/rpc/finality/list?after=${after}&limit=${limit}`, chainId));
+    return fetchRpcJson(chainId, `/finality/list?after=${after}&limit=${limit}`);
   },
 
   getTx(chainId: ChainId, hash: string, includeWitness = true): Promise<TxLookupRpc> {
-    return fetchJson(
-      withChain(`/rpc/tx/${encodeURIComponent(hash)}${includeWitness ? "" : "?witnesses=false"}`, chainId)
+    return fetchRpcJson(
+      chainId,
+      `/tx/${encodeURIComponent(hash)}${includeWitness ? "" : "?witnesses=false"}`
     );
   },
 
   getTxStatus(chainId: ChainId, hash: string): Promise<{ status: string; receipt?: any }> {
-    return fetchJson(withChain(`/rpc/tx-status/${encodeURIComponent(hash)}`, chainId));
+    return fetchRpcJson(chainId, `/tx-status/${encodeURIComponent(hash)}`);
   },
 
   getNullifier(chainId: ChainId, hex: string): Promise<{ nullifier: string; spent: boolean }> {
-    return fetchJson(withChain(`/rpc/nullifier/${encodeURIComponent(hex)}`, chainId));
+    return fetchRpcJson(chainId, `/nullifier/${encodeURIComponent(hex)}`);
   },
 
   getNotes(chainId: ChainId, from = 0, limit = 25): Promise<any> {
-    return fetchJson(withChain(`/rpc/notes?from=${from}&limit=${limit}&compact=1&envelope=1`, chainId));
+    return fetchRpcJson(chainId, `/notes?from=${from}&limit=${limit}&compact=1&envelope=1`);
   },
 
   getNotePath(chainId: ChainId, leafIndex: number): Promise<any> {
-    return fetchJson(withChain(`/rpc/note-path/${leafIndex}`, chainId));
+    return fetchRpcJson(chainId, `/note-path/${leafIndex}`);
   },
 
   getAccount(chainId: ChainId, addr: string, height?: number): Promise<any> {
     const q = height !== undefined ? `?height=${height}` : "";
-    return fetchJson(withChain(`/rpc/account/${encodeURIComponent(addr)}${q}`, chainId));
+    return fetchRpcJson(chainId, `/account/${encodeURIComponent(addr)}${q}`);
   },
 
   getCode(chainId: ChainId, addr: string, height?: number): Promise<CodeInfoRpc> {
     const q = height !== undefined ? `?height=${height}` : "";
-    return fetchJson(withChain(`/rpc/code/${encodeURIComponent(addr)}${q}`, chainId));
+    return fetchRpcJson(chainId, `/code/${encodeURIComponent(addr)}${q}`);
   },
 
   getStorageAt(
@@ -183,21 +205,23 @@ export const fortscanApi = {
   ): Promise<{ value_hex: string | null; height: number; state_root: string }> {
     const cleanKey = keyHex.trim().replace(/^0x/i, "");
     const q = height !== undefined ? `?height=${height}` : "";
-    return fetchJson(
-      withChain(`/rpc/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}${q}`, chainId)
+    return fetchRpcJson(
+      chainId,
+      `/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}${q}`
     );
   },
 
   getStorageProof(chainId: ChainId, addr: string, keyHex: string): Promise<any> {
     const cleanKey = keyHex.trim().replace(/^0x/i, "");
-    return fetchJson(
-      withChain(`/rpc/proof/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}`, chainId)
+    return fetchRpcJson(
+      chainId,
+      `/proof/storage/${encodeURIComponent(addr)}/${encodeURIComponent(cleanKey)}`
     );
   },
 
   getCustody(chainId: ChainId, addr: string, height?: number): Promise<CustodyInfoRpc> {
     const q = height !== undefined ? `?height=${height}` : "";
-    return fetchJson(withChain(`/rpc/custody/${encodeURIComponent(addr)}${q}`, chainId));
+    return fetchRpcJson(chainId, `/custody/${encodeURIComponent(addr)}${q}`);
   },
 
   getCustodyBucket(
@@ -208,11 +232,9 @@ export const fortscanApi = {
   ): Promise<CustodyBucketRpc> {
     const cleanBucket = bucketIdHex.trim().replace(/^0x/i, "");
     const q = height !== undefined ? `?height=${height}` : "";
-    return fetchJson(
-      withChain(
-        `/rpc/custody/${encodeURIComponent(addr)}/bucket/${encodeURIComponent(cleanBucket)}${q}`,
-        chainId
-      )
+    return fetchRpcJson(
+      chainId,
+      `/custody/${encodeURIComponent(addr)}/bucket/${encodeURIComponent(cleanBucket)}${q}`
     );
   },
 
@@ -220,7 +242,7 @@ export const fortscanApi = {
     chainId: ChainId,
     params: { to: string; data_hex: string; caller_tag_hex?: string; height?: number }
   ): Promise<{ output_hex: string; caller_tag_hex: string; height: number; state_root: string }> {
-    return fetchJson(withChain("/rpc/call", chainId), {
+    return fetchRpcJson(chainId, "/call", {
       method: "POST",
       body: JSON.stringify(params),
     });
@@ -236,7 +258,7 @@ export const fortscanApi = {
     if (params.to_block !== undefined) qs.set("to_block", String(params.to_block));
     if (params.event) qs.set("event", params.event);
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
-    return fetchJson(withChain(`/rpc/logs?${qs.toString()}`, chainId));
+    return fetchRpcJson(chainId, `/logs?${qs.toString()}`);
   },
 
   // ---- Secondary Indexes via Fortscan `/api/v1/*` (10-Table AWS DynamoDB + `/sources` VFS) ----
