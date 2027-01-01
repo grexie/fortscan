@@ -229,14 +229,24 @@ export interface SeedContractInfo {
  */
 export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   {
+    address: "fort1jtayf3yme06e4d58znjxgk0yk8znkullhpym23xfypd4jnyj78sq6u4ww7",
+    name: "FortitudeGrantsDAO (v0.9.3)",
+    interfaces: ["FIP116", "FIP115"],
+    deploy_height: 2876,
+    code_hash: "d97eddba59d68909ba13c8b73ce262ad073aec53df13c8aa8954ffa3b0e9593b",
+    code_size: 57915,
+    verified: false,
+    description: "Active v0.9.3 FIP-116 Grants DAO with PoP-verified participant registration, capped quorum math, and milestone snapshots.",
+  },
+  {
     address: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
-    name: "FortitudeGrantsDAO",
+    name: "FortitudeGrantsDAO (Genesis v0.8.10)",
     interfaces: ["FIP116", "FIP115"],
     deploy_height: 0,
     code_hash: "8c10769e32a51930e443cc0526b289a072450fdba99e3709cd58f8d792b2340c",
     code_size: 65273,
     verified: false,
-    description: "FIP-116 30M FORT 20-year Grants DAO treasury, reputation governance, and Pool 4 sponsorship registry.",
+    description: "Historical genesis FIP-116 Grants DAO contract (superseded by v0.9.3 deployment).",
   },
   {
     address: "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
