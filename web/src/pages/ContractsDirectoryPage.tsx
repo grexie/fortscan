@@ -153,25 +153,28 @@ export const ContractsDirectoryPage: React.FC = () => {
                   const shielded = isShieldedContract(c.interfaces || []);
                   return (
                     <tr key={c.address}>
-                      <td>
-                        <Link
-                          to={netPath(`/contract/${c.address}`)}
-                          className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
-                        >
-                          {c.name || "Unnamed Contract"}
+                      <td className="max-w-[200px] sm:max-w-[250px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <Link
+                            to={netPath(`/contract/${c.address}`)}
+                            title={c.name || "Unnamed Contract"}
+                            className="truncate font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-white dark:hover:text-[#C4B5FD]"
+                          >
+                            {c.name || "Unnamed Contract"}
+                          </Link>
                           {c.symbol ? (
-                            <span className="ml-1.5 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
+                            <span className="shrink-0 font-mono text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                               ({c.symbol})
                             </span>
                           ) : null}
-                        </Link>
+                        </div>
                         {c.description && (
-                          <div className="mt-0.5 max-w-xs truncate text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
+                          <div className="mt-0.5 truncate text-[11.5px] text-[#71717A] dark:text-[#8B949E]">
                             {c.description}
                           </div>
                         )}
                       </td>
-                      <td>
+                      <td className="whitespace-nowrap">
                         <HashText value={c.address} to={`/contract/${c.address}`} start={12} end={6} />
                       </td>
                       <td>
@@ -187,10 +190,10 @@ export const ContractsDirectoryPage: React.FC = () => {
                           )}
                         </div>
                       </td>
-                      <td>
+                      <td className="whitespace-nowrap">
                         <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
                       </td>
-                      <td className="font-mono tabular-nums">
+                      <td className="whitespace-nowrap font-mono tabular-nums">
                         {c.deploy_height > 0 ? (
                           <Link to={netPath(`/block/${c.deploy_height}`)} className="fs-link">
                             {c.deploy_height.toLocaleString()}
@@ -199,13 +202,13 @@ export const ContractsDirectoryPage: React.FC = () => {
                           "-"
                         )}
                       </td>
-                      <td>
+                      <td className="whitespace-nowrap">
                         {c.verified ? (
-                          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#198754] dark:text-[#56D39A]">
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Verified
+                          <span className="inline-flex whitespace-nowrap items-center gap-1 text-[12px] font-medium text-[#198754] dark:text-[#56D39A]">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> Verified
                           </span>
                         ) : (
-                          <Link to={netPath(`/verify?address=${c.address}`)} className="fs-link text-[12px]">
+                          <Link to={netPath(`/verify?address=${c.address}`)} className="fs-link whitespace-nowrap text-[12px]">
                             Verify
                           </Link>
                         )}

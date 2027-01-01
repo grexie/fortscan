@@ -37,23 +37,23 @@
 
   /* Restrained, clean metadata labels */
   .fs-pill-shielded {
-    @apply inline-flex items-center gap-1 rounded border border-[#CFE7D9] bg-[#EEF7F2] px-2 py-0.5 text-[11px] font-medium text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7];
+    @apply inline-flex whitespace-nowrap items-center gap-1 rounded border border-[#CFE7D9] bg-[#EEF7F2] px-2 py-0.5 text-[11px] font-medium text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7];
   }
 
   .fs-pill-scoped {
-    @apply inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#3F3F46] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#D4D4D8];
+    @apply inline-flex whitespace-nowrap items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#3F3F46] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#D4D4D8];
   }
 
   .fs-pill-certified {
-    @apply inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#111113] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#E4E4E7];
+    @apply inline-flex whitespace-nowrap items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#111113] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#E4E4E7];
   }
 
   .fs-pill-muted {
-    @apply inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#A1A1AA];
+    @apply inline-flex whitespace-nowrap items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#A1A1AA];
   }
 
   .fs-badge-value {
-    @apply inline-flex items-center rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-1 font-mono text-[11px] font-medium text-[#111113] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#E4E4E7];
+    @apply inline-flex whitespace-nowrap items-center rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-1 font-mono text-[11px] font-medium text-[#111113] dark:border-[#2A2E38] dark:bg-[#1C1F26] dark:text-[#E4E4E7];
   }
 
   .fs-input {

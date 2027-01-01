@@ -383,19 +383,6 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     verified: false,
     description: "Immutable FIP-101 vesting contract: 8.0M FORT (350K Block-0 + 7.65M 10y linear) for Grexie core development.",
   },
-  {
-    address: "fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0",
-    name: "Shielded USD (sUSD)",
-    symbol: "sUSD",
-    decimals: 6,
-    interfaces: ["FRC165", "FRC34"],
-    deploy_height: 3434,
-    deploy_tx: "09faf3e5583abd774d247b7dda626168eeb201426a19a4abe7e4e8947383ded4",
-    code_hash: "8958ec4795ac8033800da3df7e4491f745f3263778c19168823ddad6177a2e43",
-    code_size: 38504,
-    verified: false,
-    description: "Reference FIP-114 Level 2 shielded FRC-34 token with escrow adapter (FortSwap RI).",
-  },
 ];
 
 /**

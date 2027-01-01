@@ -197,9 +197,8 @@ describe("@fortscan/standards ABI integrity & standard mapping (FORTSCAN-002, FO
     );
     expect(NETWORKS[4134].protocolVersion).toBe(18);
 
-    const susd = findKnownContract("fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0");
-    expect(susd?.symbol).toBe("sUSD");
-    expect(susd?.decimals).toBe(6);
+    // All seeded Maranaia v0.9.5 known contracts must be live Block-0 genesis contracts (no stale pre-reset entries)
+    expect(findKnownContract("fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0")).toBeUndefined();
 
     // Maranaia uses 0d cliff; Mainnet MUST use 30d cliff (NOT 0d cliff!)
     const adv4314 = findKnownContract("fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g", 4314);

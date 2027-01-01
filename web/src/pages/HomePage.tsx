@@ -509,20 +509,23 @@ export const HomePage: React.FC = () => {
                     const shielded = isShieldedContract(c.interfaces);
                     return (
                       <tr key={c.address}>
-                        <td className="whitespace-nowrap">
-                          <Link
-                            to={netPath(`/contract/${c.address}`)}
-                            className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
-                          >
-                            {c.name}
-                          </Link>
-                          {c.symbol && (
-                            <span className="ml-1.5 font-mono text-[11.5px] text-[#71717A]">
-                              ({c.symbol})
-                            </span>
-                          )}
+                        <td className="max-w-[200px] sm:max-w-[240px]">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <Link
+                              to={netPath(`/contract/${c.address}`)}
+                              title={c.name}
+                              className="truncate font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
+                            >
+                              {c.name}
+                            </Link>
+                            {c.symbol && (
+                              <span className="shrink-0 font-mono text-[11.5px] text-[#71717A]">
+                                ({c.symbol})
+                              </span>
+                            )}
+                          </div>
                         </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           <HashText
                             value={c.address}
                             to={netPath(`/contract/${c.address}`)}
@@ -540,10 +543,10 @@ export const HomePage: React.FC = () => {
                               ))}
                           </div>
                         </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           <PrivacyBadge kind={shielded ? "shielded" : "scoped"} />
                         </td>
-                        <td className="font-mono text-[12.5px] tabular-nums">
+                        <td className="whitespace-nowrap font-mono text-[12.5px] tabular-nums">
                           {c.deploy_height === 0 ? (
                             <span className="text-[#71717A]">Genesis (#0)</span>
                           ) : (
@@ -552,13 +555,13 @@ export const HomePage: React.FC = () => {
                             </Link>
                           )}
                         </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           {c.verified ? (
-                            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#157347] dark:text-[#6EE7B7]">
-                              <CheckCircle2 className="h-3.5 w-3.5" /> Verified
+                            <span className="inline-flex whitespace-nowrap items-center gap-1 text-[12px] font-medium text-[#157347] dark:text-[#6EE7B7]">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> Verified
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                            <span className="inline-flex whitespace-nowrap items-center gap-1 text-[12px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
                               On-Chain
                             </span>
                           )}
