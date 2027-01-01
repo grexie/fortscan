@@ -40,8 +40,16 @@ Parameters:
   VerifierAuthToken:
     Type: String
     NoEcho: true
-    MinLength: 16
-    Description: Shared bearer token authenticating fortscan.grexie.com -> fortscan-verifier.
+    MinLength: 32
+    Description: Shared bearer token (>= 32 bytes) authenticating fortscan.grexie.com -> fortscan-verifier.
+  VerifierAlbIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$'
+    Description: >
+      IPv4 CIDR allowed to reach the fortscan-verifier ALB over HTTPS 443. Defaults to 0.0.0.0/0
+      to preserve live Solid Hosted / Cloudflare edge connectivity (verifier enforces constant-time
+      >= 32-byte Bearer auth on POST /verify); restrict to pinned egress CIDR or prefix list when available.
   SourcesS3Bucket:
     Type: String
     Description: S3 bucket storing verified contract source archives under sources/*.
@@ -60,8 +68,8 @@ Parameters:
     MinValue: 1
   VerifierMaxCount:
     Type: Number
-    Default: 2
-    MinValue: 1
+    Default: 3
+    MinValue: 2
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -169,7 +177,8 @@ Resources:
                 Action:
                   - s3:DeleteObject
                 Resource:
-                  - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/deploy-intents/*'
+                  - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/4314/*/bundle-*-*.json'
+                  - !Sub 'arn:aws:s3:::${SourcesS3Bucket}/sources/4134/*/bundle-*-*.json'
 
   VerifierEc2InstanceRole:
     Type: AWS::IAM::Role
@@ -214,10 +223,14 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupName: !Sub '${AWS::StackName}-verifier-alb-sg'
-      GroupDescription: HTTPS ingress strictly from Cloudflare IPv4 edge ranges to fortscan-verifier ALB
+      GroupDescription: HTTPS 443 ingress (parameterized VerifierAlbIngressCidr) to fortscan-verifier ALB
       VpcId: !Ref VpcId
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+        # Restrict VerifierAlbIngressCidr to Solid Hosted egress CIDR / Cloudflare prefix list when static IPs are pinned.
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VerifierAlbIngressCidr
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 8787
@@ -313,6 +326,7 @@ Resources:
             ECS_ENABLE_TASK_IAM_ROLE=true
             ECS_ENABLE_TASK_IAM_ROLE_NETWORK_HOST=false
             EOF
+            echo ECS_AWSVPC_BLOCK_IMDS=true >> /etc/ecs/ecs.config
             echo "user.max_user_namespaces = 15000" > /etc/sysctl.d/99-fortscan-bwrap.conf
             sysctl --system
             # Allow unprivileged Bubblewrap user-namespace sandboxing (clone/unshare/mount/pivot_root)
@@ -607,7 +621,7 @@ Resources:
           Field: instanceId
       DeploymentConfiguration:
         MaximumPercent: 200
-        MinimumHealthyPercent: 100
+        MinimumHealthyPercent: 50
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true

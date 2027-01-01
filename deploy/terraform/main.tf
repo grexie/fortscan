@@ -373,10 +373,13 @@ resource "aws_iam_role_policy" "fortscan_verifier" {
         Resource = "${aws_s3_bucket.sources.arn}/sources/*"
       },
       {
-        Sid      = "FortscanVerifierDeployIntentsDelete"
+        Sid      = "FortscanVerifierStagingBundleDelete"
         Effect   = "Allow"
         Action   = ["s3:DeleteObject"]
-        Resource = "${aws_s3_bucket.sources.arn}/sources/deploy-intents/*"
+        Resource = [
+          "${aws_s3_bucket.sources.arn}/sources/4314/*/bundle-*-*.json",
+          "${aws_s3_bucket.sources.arn}/sources/4134/*/bundle-*-*.json"
+        ]
       }
     ]
   })

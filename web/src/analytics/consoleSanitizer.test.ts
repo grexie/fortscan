@@ -4,6 +4,7 @@ import {
   installConsoleSanitizer,
   redactSensitiveText,
   sanitizeConsoleArg,
+  WRAPPED_CONSOLE_METHODS,
 } from "./consoleSanitizer";
 
 describe("early-boot console PII sanitizer & diagnostic formatting", () => {
@@ -117,5 +118,64 @@ describe("early-boot console PII sanitizer & diagnostic formatting", () => {
       password: "[redacted]",
       method: "fort_getBlock",
     });
+  });
+
+  it("PRIVACY-001: wraps all console methods and scrubs fs_live_, gc_, gma_, sh_live_, BIP-39 phrases, and private keys", () => {
+    const captured: Array<{ method: string; args: unknown[] }> = [];
+    const fakeConsole: Record<string, (...args: unknown[]) => void> = {};
+    for (const m of WRAPPED_CONSOLE_METHODS) {
+      fakeConsole[m] = (...args: unknown[]) => captured.push({ method: m, args });
+    }
+
+    const restore = installConsoleSanitizer(fakeConsole as unknown as Console);
+
+    const bip39_12 =
+      "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    const bip39_24 =
+      "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+    const pemKey =
+      "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIExampleSecretBytes1234567890\n-----END EC PRIVATE KEY-----";
+    const secrets = [
+      "fs_live_9999abcdef",
+      "gc_prod_secret_8888",
+      "gma_agent_tok_7777",
+      "sh_live_hosting_6666",
+      "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+      "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs",
+      bip39_12,
+      bip39_24,
+      pemKey,
+    ];
+
+    for (const m of WRAPPED_CONSOLE_METHODS) {
+      if (m === "assert") {
+        fakeConsole[m](false, `leak ${secrets.join(" ")}`, { privateKey: "my_raw_pk_value" });
+      } else {
+        fakeConsole[m](`leak ${secrets.join(" ")}`, { privateKey: "my_raw_pk_value" });
+      }
+    }
+
+    expect(captured).toHaveLength(WRAPPED_CONSOLE_METHODS.length);
+    const dumped = JSON.stringify(captured);
+    for (const leaked of [
+      "fs_live_9999abcdef",
+      "gc_prod_secret_8888",
+      "gma_agent_tok_7777",
+      "sh_live_hosting_6666",
+      "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+      "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs",
+      "abandon ability able",
+      "legal winner thank",
+      "MHcCAQEEIExampleSecretBytes1234567890",
+      "my_raw_pk_value",
+    ]) {
+      expect(dumped).not.toContain(leaked);
+    }
+
+    // Normal lowercase diagnostic message is NOT falsely redacted as BIP-39
+    const normalLog = "failed to fetch the latest block status from rpc server with invalid timeout response";
+    expect(redactSensitiveText(normalLog)).toBe(normalLog);
+
+    restore();
   });
 });

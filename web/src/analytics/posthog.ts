@@ -11,7 +11,21 @@ export { redactSensitiveText, sanitizePathname, sanitizeUrlString };
 export const POSTHOG_DEFAULTS_DATE = "2026-08-30" as const;
 export const REPLAY_BLOCK_SELECTOR =
   '.ph-no-capture, [data-ph-no-capture], [data-pii], input[type="file"], canvas[data-qr], [data-qr]';
-export const REPLAY_MASK_TEXT_SELECTOR = ".ph-mask, [data-pii-text]";
+export const REPLAY_MASK_TEXT_SELECTOR = "*";
+
+const AUTH_SENSITIVE_ROUTE_RE =
+  /^\/(?:(?:mainnet|testnet-maranaia)\/)?(?:oauth\/authorize|developers|api)(?:\/|$)/i;
+
+export function isAuthOrSensitiveRoute(pathname?: string): boolean {
+  const raw =
+    pathname !== undefined
+      ? pathname
+      : typeof window !== "undefined" && window.location
+        ? window.location.pathname
+        : "";
+  const clean = raw.split("?")[0]?.split("#")[0] ?? "";
+  return AUTH_SENSITIVE_ROUTE_RE.test(clean);
+}
 
 const REDACTED = "[redacted]";
 
@@ -286,7 +300,9 @@ export function buildPostHogInitOptions(
     api_host: host,
     ...(uiHost ? { ui_host: uiHost } : {}),
     defaults: POSTHOG_DEFAULTS_DATE,
+    disable_external_dependency_loading: true,
     disable_session_recording: true,
+    enable_recording_console_log: false,
     disable_surveys: true,
     capture_performance: { web_vitals: true },
     person_profiles: "identified_only",
@@ -300,10 +316,11 @@ export function buildPostHogInitOptions(
       recordHeaders: false,
       recordBody: false,
       recordCrossOriginIframes: false,
+      recordConsoleLogs: false,
       maskCapturedNetworkRequestFn: sanitizeCapturedNetworkRequest,
       maskTextFn: (text: string) => redactSensitiveText(text),
       maskAttributeFn: (name: string, value: string) => sanitizeReplayAttribute(name, value),
-    },
+    } as PostHogConfig["session_recording"] & { recordConsoleLogs: false },
     before_send: sanitizePostHogEvent,
   };
 }
@@ -317,12 +334,47 @@ export function resetPostHogForTests(): void {
   activeProjectToken = null;
 }
 
+/**
+ * Enforces route-level replay suppression on SPA navigations (`PRIVACY-001`, `FORTSCAN-005`).
+ * Entering `/oauth/authorize`, `/developers`, or `/api` immediately stops any active recording
+ * and keeps `enable_recording_console_log` and `disable_session_recording` locked down.
+ */
+export function enforceRouteReplayPolicy(
+  pathname?: string,
+  client: PostHogClientLike | null = initialized ? activeClient : null,
+): void {
+  if (!client) return;
+  if (isAuthOrSensitiveRoute(pathname)) {
+    client.set_config?.({
+      disable_session_recording: true,
+      enable_recording_console_log: false,
+    });
+    client.stopSessionRecording?.();
+  }
+}
+
 export function createSupportReplayBridge(
   getClient: () => PostHogClientLike | null = () => (initialized ? activeClient : null),
+  getPathname: () => string = () =>
+    typeof window !== "undefined" && window.location ? window.location.pathname : "",
 ): GrexieSupportReplayBridge {
   const bridge: GrexieSupportReplayBridge = {
     optInSessionReplay(): SupportReplayStatus {
       const client = getClient();
+      // PRIVACY-001 / FORTSCAN-005: Session replay is strictly forbidden on auth/developer routes
+      if (isAuthOrSensitiveRoute(getPathname())) {
+        client?.set_config?.({
+          disable_session_recording: true,
+          enable_recording_console_log: false,
+        });
+        client?.stopSessionRecording?.();
+        return {
+          supported: false,
+          active: false,
+          sessionId: null,
+          replayUrl: null,
+        };
+      }
       if (!client) {
         return {
           supported: false,
@@ -331,7 +383,8 @@ export function createSupportReplayBridge(
           replayUrl: null,
         };
       }
-      client.set_config?.({ enable_recording_console_log: true });
+      // PRIVACY-001: NEVER enable PostHog console log recording (`rrweb/console@1` bypass)
+      client.set_config?.({ enable_recording_console_log: false });
       client.startSessionRecording?.({
         sampling: true,
         linked_flag: true,
@@ -359,20 +412,26 @@ export function createSupportReplayBridge(
     },
     optOutSessionReplay(): void {
       const client = getClient();
-      client?.set_config?.({ enable_recording_console_log: false });
+      client?.set_config?.({
+        disable_session_recording: true,
+        enable_recording_console_log: false,
+      });
       client?.stopSessionRecording?.();
     },
     isSessionReplayActive(): boolean {
+      if (isAuthOrSensitiveRoute(getPathname())) return false;
       const client = getClient();
       return Boolean(client?.sessionRecordingStarted?.());
     },
     getSessionId(): string | null {
+      if (isAuthOrSensitiveRoute(getPathname())) return null;
       const client = getClient();
       if (!client) return null;
       const sid = client.get_session_id?.() ?? "";
       return sid.trim() ? sid.trim() : null;
     },
     getReplayUrl(): string | null {
+      if (isAuthOrSensitiveRoute(getPathname())) return null;
       const client = getClient();
       if (!client) return null;
       if (typeof client.get_session_replay_url === "function") {
@@ -395,17 +454,30 @@ export function createSupportReplayBridge(
 export function installSupportReplayBridge(
   targetWindow: Record<string, unknown> | undefined =
     typeof window !== "undefined" ? (window as unknown as Record<string, unknown>) : undefined,
-  bridge: GrexieSupportReplayBridge = createSupportReplayBridge(),
-): GrexieSupportReplayBridge {
+  bridge?: GrexieSupportReplayBridge,
+  pathname?: string,
+): GrexieSupportReplayBridge | null {
+  // PRIVACY-001 / FORTSCAN-005: Never expose silent support replay activation bridge on auth routes
+  if (isAuthOrSensitiveRoute(pathname)) {
+    return null;
+  }
+  const resolvedBridge =
+    bridge ??
+    createSupportReplayBridge(
+      () => (initialized ? activeClient : null),
+      pathname !== undefined
+        ? () => pathname
+        : () => (typeof window !== "undefined" && window.location ? window.location.pathname : ""),
+    );
   if (targetWindow && !("__grexieSupportReplay" in targetWindow)) {
     Object.defineProperty(targetWindow, "__grexieSupportReplay", {
-      value: Object.freeze(bridge),
+      value: Object.freeze(resolvedBridge),
       writable: false,
       configurable: false,
       enumerable: true,
     });
   }
-  return bridge;
+  return resolvedBridge;
 }
 
 export function initPostHog(options?: {
@@ -413,9 +485,17 @@ export function initPostHog(options?: {
   doc?: PostHogMetaDocument | null;
   env?: PostHogEnvSource;
   targetWindow?: Record<string, unknown>;
+  pathname?: string;
   warn?: (message: string) => void;
 }): boolean {
-  installSupportReplayBridge(options?.targetWindow);
+  const currentPathname =
+    options?.pathname !== undefined
+      ? options.pathname
+      : typeof window !== "undefined" && window.location
+        ? window.location.pathname
+        : "";
+
+  installSupportReplayBridge(options?.targetWindow, undefined, currentPathname);
 
   if (initialized) {
     return false;
@@ -440,5 +520,8 @@ export function initPostHog(options?: {
   client.init(resolved.token, buildPostHogInitOptions(resolved.host, resolved.uiHost));
   activeClient = client;
   initialized = true;
+  if (isAuthOrSensitiveRoute(currentPathname)) {
+    enforceRouteReplayPolicy(currentPathname, client);
+  }
   return true;
 }

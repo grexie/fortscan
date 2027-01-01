@@ -72,8 +72,8 @@ RUN set -eu; \
       fs.writeFileSync("/app/forc-bin-map.json", JSON.stringify(map, null, 2) + "\n"); \
     '
 
-COPY package.json tsconfig.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY dist ./dist
 
 ENV HOST=0.0.0.0

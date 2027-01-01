@@ -12,6 +12,7 @@ import { bech32m } from "@scure/base";
 import { describe, expect, it } from "vitest";
 import {
   batchPutWithClient,
+  BoundedLruMap,
   createIndexer,
   dedupeByKeys,
   deployRankKey,
@@ -797,6 +798,13 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
           if (p === "/status") return { finalized_height: 20, genesis_hash: genesis } as T;
           if (p.startsWith("/block/1")) return { block_hash: blk1Hash } as T;
           if (p.startsWith("/blocks?")) return { blocks: blocks20 } as T;
+          if (p === "/finality/latest") {
+            return makeSignedFinalityCert({
+              height: 20,
+              genesisHashHex: genesis,
+              baseTs: 1798620020000,
+            }) as T;
+          }
           throw new Error(`unexpected ${p}`);
         }
         if (p === "/status") return { finalized_height: 5, genesis_hash: genesis } as T;
@@ -834,6 +842,198 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     certTsOverride = 1798620099000;
     await expect(indexer.catchUp()).rejects.toThrow(/PQ-001.*height \(4\) != \/status tip \(5\)/);
     expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+  });
+
+  it("FORTSCAN-001: rejects cross-genesis FinalityCertificate replay with older/equal timestamp and ignores inflated unsigned block.header.timestamp_ms", async () => {
+    const ddb = new MockDdb();
+    const genesisA = "aa".repeat(32);
+    const genesisB = "bb".repeat(32);
+    const blk1A = "01".padStart(64, "0");
+    const blk1B = "f1".padStart(64, "0");
+    const T_CERT = 1798620050000;
+
+    // 1. Index block 1 with wildly inflated UNSIGNED block.header.timestamp_ms, but verified cert has T_CERT
+    const blk1 = makeBlock(1, { hash: blk1A, withTx: true });
+    blk1.header.timestamp_ms = 9_999_999_999_999; // forged/inflated unsigned header timestamp!
+    const blk2 = makeBlock(2, { hash: "02".padStart(64, "0"), parentHash: blk1A, withTx: false });
+    blk2.header.timestamp_ms = 9_999_999_999_999;
+
+    let phase: "genesisA_noCert" | "genesisA_withCert" | "replayOldGenesisB" | "replayEqualGenesisB" | "validNewerGenesisB" =
+      "genesisA_noCert";
+
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      allowChainResetPurge: true,
+      resetConfirmPolls: 1,
+      trustedValidators: TEST_ROSTER,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (phase === "genesisA_noCert") {
+          if (p === "/status") return { finalized_height: 1, genesis_hash: genesisA } as T;
+          if (p.startsWith("/block/1")) return { block_hash: blk1A } as T;
+          if (p.startsWith("/blocks?")) return { blocks: [blk1] } as T;
+          if (p === "/finality/latest") throw new Error("unavailable");
+          throw new Error(`unexpected ${p}`);
+        }
+        if (phase === "genesisA_withCert") {
+          if (p === "/status") return { finalized_height: 2, genesis_hash: genesisA } as T;
+          if (p.startsWith("/block/1")) return { block_hash: blk1A } as T;
+          if (p.startsWith("/blocks?")) return { blocks: [blk2] } as T;
+          if (p === "/finality/latest") {
+            return makeSignedFinalityCert({ height: 2, genesisHashHex: genesisA, baseTs: T_CERT }) as T;
+          }
+          throw new Error(`unexpected ${p}`);
+        }
+        if (phase === "replayOldGenesisB" || phase === "replayEqualGenesisB") {
+          const ts = phase === "replayOldGenesisB" ? T_CERT - 10_000 : T_CERT;
+          if (p === "/status") return { finalized_height: 5, genesis_hash: genesisB } as T;
+          if (p.startsWith("/block/1")) return { block_hash: blk1B } as T;
+          if (p === "/finality/latest") {
+            return makeSignedFinalityCert({ height: 5, genesisHashHex: genesisB, baseTs: ts }) as T;
+          }
+          throw new Error(`unexpected ${p}`);
+        }
+        // validNewerGenesisB: strictly newer timestamp T_CERT + 5000
+        if (p === "/status") return { finalized_height: 1, genesis_hash: genesisB } as T;
+        if (p.startsWith("/block/1")) return { block_hash: blk1B } as T;
+        if (p === "/finality/latest") {
+          return makeSignedFinalityCert({ height: 1, genesisHashHex: genesisB, baseTs: T_CERT + 5_000 }) as T;
+        }
+        if (p.startsWith("/blocks?")) {
+          return { blocks: [makeBlock(1, { hash: blk1B, withTx: false })] } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    // Without a verified FinalityCertificate, inflated unsigned block.header.timestamp_ms MUST NOT advance cursor watermark
+    expect(await indexer.catchUp()).toBe(1);
+    expect((await indexer.loadCursor()).last_certified_timestamp_ms).toBe(0);
+
+    // With a verified FinalityCertificate, cursor advances strictly to verified T_CERT (NOT 9_999_999_999_999)
+    phase = "genesisA_withCert";
+    expect(await indexer.catchUp()).toBe(2);
+    expect((await indexer.loadCursor()).last_certified_timestamp_ms).toBe(T_CERT);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+
+    // Cross-genesis replay with OLDER validator-signed timestamp MUST fail closed with zero deletes!
+    phase = "replayOldGenesisB";
+    await expect(indexer.catchUp()).rejects.toThrow(/FORTSCAN-001/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+    expect((await indexer.loadCursor()).genesis_hash).toBe(genesisA);
+
+    // Cross-genesis replay with EQUAL validator-signed timestamp MUST also fail closed!
+    phase = "replayEqualGenesisB";
+    await expect(indexer.catchUp()).rejects.toThrow(/FORTSCAN-001/);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size).toBe(1);
+    expect((await indexer.loadCursor()).genesis_hash).toBe(genesisA);
+
+    // Strictly newer validator-signed timestamp on testnet 4314 succeeds cleanly
+    phase = "validNewerGenesisB";
+    expect(await indexer.catchUp()).toBe(1);
+    expect((await indexer.loadCursor()).genesis_hash).toBe(genesisB);
+    expect((await indexer.loadCursor()).last_certified_timestamp_ms).toBe(T_CERT + 5_000);
+    expect(ddb.tables.get("fortscan_4314_commitments")?.size ?? 0).toBe(0);
+  });
+
+  it("FORTSCAN-004: runs LIVE-007 reconcile off serializedQueue with in-flight dedupe, capped retries, and bounded LRU caches", async () => {
+    // 1. BoundedLruMap enforces maxEntries and evicts LRU entries
+    const lru = new BoundedLruMap<string, number>(2);
+    lru.set("a", 1);
+    lru.set("b", 2);
+    expect(lru.get("a")).toBe(1); // touch "a" -> "b" is LRU
+    lru.set("c", 3);
+    expect(lru.size).toBe(2);
+    expect(lru.has("b")).toBe(false);
+    expect(lru.get("a")).toBe(1);
+    expect(lru.get("c")).toBe(3);
+
+    // 2. reconcileMissingContractCode runs off serializedQueue and deduplicates via reconcileInFlight
+    const ddb = new MockDdb();
+    const genesis = "cc".repeat(32);
+    const addrSlow = "fort1hveklswu3t5e2c7turd78kc5wtfzx87tvdup5symsh34fy63gknshwa7u0";
+    const addrFail = "fort1taf6v4s2jua7mvvxd6t2z63aeqf2juz08p6g9jxuauqtcftma9zqyygypy";
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_meta",
+        Item: { key: "indexer_cursor", height: 1, block_hash: "01".padStart(64, "0"), genesis_hash: genesis },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: { address: addrSlow, code_size: 0, deploy_height: 1, interfaces: [], verified: false },
+      })
+    );
+    await ddb.send(
+      new PutCommand({
+        TableName: "fortscan_4314_contracts",
+        Item: { address: addrFail, code_size: 0, deploy_height: 1, interfaces: [], verified: false },
+      })
+    );
+
+    let releaseReconcile!: () => void;
+    const reconcileGate = new Promise<void>((resolve) => {
+      releaseReconcile = resolve;
+    });
+    let reconcileStarted!: () => void;
+    const reconcileStartedP = new Promise<void>((resolve) => {
+      reconcileStarted = resolve;
+    });
+
+    let slowCalls = 0;
+    let failCalls = 0;
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      codeFetchRetryDelaysMs: [],
+      maxCacheEntries: 4,
+      maxReconcileFailuresPerContract: 2,
+      rpcFetch: async <T>(p: string): Promise<T> => {
+        if (p.includes(addrSlow)) {
+          slowCalls++;
+          reconcileStarted();
+          await reconcileGate;
+          return { has_code: true, code_hash: "ab".repeat(32), code_size: 512 } as T;
+        }
+        if (p.includes(addrFail)) {
+          failCalls++;
+          return { has_code: false, code_hash: null, code_size: 0 } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    // Launch two overlapping reconcile passes -> must deduplicate via reconcileInFlight
+    const p1 = indexer.reconcileMissingContractCode();
+    const p2 = indexer.reconcileMissingContractCode();
+    expect(p1).toBe(p2);
+    await reconcileStartedP;
+
+    // While reconcile is blocked mid-flight, handleLiveBlock MUST complete immediately without starving!
+    const liveBlk2 = makeBlock(2, { hash: "02".padStart(64, "0"), parentHash: "01".padStart(64, "0"), withTx: false });
+    const liveRes = await indexer.handleLiveBlock(liveBlk2);
+    expect(liveRes.indexed).toBe(true);
+    expect((await indexer.loadCursor()).height).toBe(2);
+
+    releaseReconcile();
+    const [sum1, sum2] = await Promise.all([p1, p2]);
+    expect(sum1).toEqual({ scanned: 2, missing: 2, repaired: 1, failed: 1 });
+    expect(sum2).toEqual(sum1);
+    expect(slowCalls).toBe(1);
+    expect(failCalls).toBe(1);
+
+    // Second pass retries addrFail once more (hitting maxReconcileFailuresPerContract=2)
+    await indexer.reconcileMissingContractCode();
+    expect(failCalls).toBe(2);
+
+    // Third pass MUST skip RPC for addrFail because failure cap (2) was reached!
+    await indexer.reconcileMissingContractCode();
+    expect(failCalls).toBe(2);
   });
 
   it("LIVE-007: retries transient missing /code/{addr} during deploy and populates code_hash + code_size on contracts and directory", async () => {

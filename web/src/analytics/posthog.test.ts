@@ -4,7 +4,10 @@ import { describe, expect, it } from "vitest";
 import type { CapturedNetworkRequest, CaptureResult, PostHogConfig } from "posthog-js";
 import {
   buildPostHogInitOptions,
+  createSupportReplayBridge,
+  enforceRouteReplayPolicy,
   initPostHog,
+  isAuthOrSensitiveRoute,
   POSTHOG_DEFAULTS_DATE,
   REPLAY_BLOCK_SELECTOR,
   REPLAY_MASK_TEXT_SELECTOR,
@@ -104,7 +107,9 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
       api_host: "https://proxy.example",
       ui_host: "https://ui.example",
       defaults: POSTHOG_DEFAULTS_DATE,
+      disable_external_dependency_loading: true,
       disable_session_recording: true,
+      enable_recording_console_log: false,
       disable_surveys: true,
       capture_performance: { web_vitals: true },
       person_profiles: "identified_only",
@@ -115,12 +120,14 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
       session_recording: {
         maskAllInputs: true,
         blockSelector: REPLAY_BLOCK_SELECTOR,
-        maskTextSelector: REPLAY_MASK_TEXT_SELECTOR,
+        maskTextSelector: "*",
         recordHeaders: false,
         recordBody: false,
         recordCrossOriginIframes: false,
+        recordConsoleLogs: false,
       },
     });
+    expect(REPLAY_MASK_TEXT_SELECTOR).toBe("*");
     expect(typeof calls[0].config?.session_recording?.maskCapturedNetworkRequestFn).toBe(
       "function",
     );
@@ -285,13 +292,17 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
     expect(offlineBridge.isSessionReplayActive()).toBe(false);
     expect(offlineBridge.getSessionId()).toBeNull();
 
-    // 2. Configured bridge delegates opt-in & opt-out cleanly without touching keys/storage
+    // 2. Configured bridge delegates opt-in & opt-out cleanly without enabling console log recording (`PRIVACY-001`)
     resetPostHogForTests();
     let recordingActive = false;
     let startOverride: unknown = null;
     let stopCalls = 0;
+    const setConfigCalls: Array<Record<string, unknown>> = [];
     const mockClient: PostHogClientLike = {
       init() {},
+      set_config(cfg) {
+        setConfigCalls.push(cfg);
+      },
       startSessionRecording(override) {
         startOverride = override;
         recordingActive = true;
@@ -313,12 +324,16 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
           "posthog-host": "https://p.grexie.com",
         }),
         targetWindow: configuredWindow,
+        pathname: "/testnet-maranaia/blocks",
       }),
     ).toBe(true);
 
     const bridge = configuredWindow.__grexieSupportReplay as GrexieSupportReplayBridge;
     expect(bridge.isSessionReplayActive()).toBe(false);
     const optInRes = bridge.optInSessionReplay();
+    // MUST NEVER enable rrweb/console@1 recording!
+    expect(setConfigCalls.every((c) => c.enable_recording_console_log !== true)).toBe(true);
+    expect(setConfigCalls).toContainEqual({ enable_recording_console_log: false });
     expect(startOverride).toEqual({
       sampling: true,
       linked_flag: true,
@@ -336,6 +351,89 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
     bridge.optOutSessionReplay();
     expect(stopCalls).toBe(1);
     expect(bridge.isSessionReplayActive()).toBe(false);
+
+    // 2b. PRIVACY-001 / FORTSCAN-005: Auth routes (/oauth/authorize, /developers, /*/developers) completely disable replay & omit silent bridge!
+    for (const authRoute of [
+      "/oauth/authorize",
+      "/oauth/authorize?client_id=test",
+      "/developers",
+      "/testnet-maranaia/developers",
+      "/mainnet/developers",
+      "/api",
+    ]) {
+      expect(isAuthOrSensitiveRoute(authRoute)).toBe(true);
+      resetPostHogForTests();
+      const authWindow: Record<string, unknown> = {};
+      let authStartCalls = 0;
+      let authStopCalls = 0;
+      const authClient: PostHogClientLike = {
+        init() {},
+        set_config() {},
+        startSessionRecording() {
+          authStartCalls += 1;
+        },
+        stopSessionRecording() {
+          authStopCalls += 1;
+        },
+        sessionRecordingStarted: () => false,
+      };
+      initPostHog({
+        client: authClient,
+        doc: mockMetaDoc({
+          "posthog-token": "runtime_tok",
+          "posthog-host": "https://p.grexie.com",
+        }),
+        targetWindow: authWindow,
+        pathname: authRoute,
+      });
+      expect("__grexieSupportReplay" in authWindow).toBe(false);
+      expect(authStartCalls).toBe(0);
+      expect(authStopCalls).toBeGreaterThanOrEqual(1);
+
+      // Even if a bridge was installed on a public route before SPA navigation to an auth route, optIn MUST refuse!
+      let currentPath = "/testnet-maranaia/blocks";
+      const navBridge = createSupportReplayBridge(
+        () => authClient,
+        () => currentPath,
+      );
+      currentPath = authRoute;
+      expect(navBridge.optInSessionReplay()).toEqual({
+        supported: false,
+        active: false,
+        sessionId: null,
+        replayUrl: null,
+      });
+      expect(authStartCalls).toBe(0);
+    }
+
+    // SPA route guard stops any active recording upon navigating into /oauth/authorize or /developers
+    let guardStopCalls = 0;
+    const guardClient: PostHogClientLike = {
+      init() {},
+      set_config() {},
+      stopSessionRecording() {
+        guardStopCalls += 1;
+      },
+    };
+    enforceRouteReplayPolicy("/testnet-maranaia/blocks", guardClient);
+    expect(guardStopCalls).toBe(0);
+    enforceRouteReplayPolicy("/oauth/authorize", guardClient);
+    expect(guardStopCalls).toBe(1);
+    enforceRouteReplayPolicy("/developers", guardClient);
+    expect(guardStopCalls).toBe(2);
+
+    // FORTSCAN-005: Zero remote <script> tags in web/index.html (hello.grexie.com/support.js removed);
+    // Support is a plain external link in Layout.tsx
+    const indexHtml = fs.readFileSync(path.resolve(import.meta.dirname, "../../index.html"), "utf8");
+    expect(indexHtml).not.toContain("hello.grexie.com/support.js");
+    expect(indexHtml).not.toMatch(/<script\b[^>]*\bsrc=["']https?:\/\//i);
+    const layoutTsx = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../components/Layout.tsx"),
+      "utf8",
+    );
+    expect(layoutTsx).toContain(
+      '<a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer"',
+    );
 
     // 3. Replay network scrubber sanitizes isInitial URLs and strips headers/bodies
     const scrubbedNet = sanitizeCapturedNetworkRequest({

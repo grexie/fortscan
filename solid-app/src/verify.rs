@@ -120,12 +120,18 @@ fn non_empty(opt: Option<&str>) -> Option<&str> {
 }
 
 pub fn is_valid_fort_address(addr: &str) -> bool {
-    addr.starts_with("fort1")
-        && addr.len() >= 40
-        && addr.len() <= 96
-        && addr
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    let Some(rest) = addr.strip_prefix("fort1") else {
+        return false;
+    };
+    // Strict lowercase Bech32m charset (`qpzry9x8gf2tvdw0s3jn54khce6mua7l`), 50..=90 chars after `fort1`,
+    // rejecting `/`, `?`, `#`, `.`, `%`, uppercase, whitespace, and control bytes (`FORTSCAN-003`).
+    (50..=90).contains(&rest.len())
+        && rest.bytes().all(|b| {
+            matches!(
+                b,
+                b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z'
+            )
+        })
 }
 
 /// Loads raw JSON bytes of a verified contract source bundle:
@@ -228,27 +234,48 @@ fn mark_bundle_unverified_stale(
     raw
 }
 
-/// Cross-checks a loaded verified source bundle against live on-chain `/code/{addr}` so stale
-/// bundles after proxy upgrades or chain resets — OR when RPC is unreachable — fail CLOSED
+/// Cross-checks a loaded verified source bundle against live on-chain `/code/{addr}` (via bounded
+/// LRU cache keyed by `(address, code_hash)` to prevent S3/RPC amplification, `FORTSCAN-004`) so
+/// stale bundles after proxy upgrades or chain resets — OR when RPC is unreachable — fail CLOSED
 /// (`FORTSCAN-001`, `FORTSCAN-016`).
-pub fn load_verified_source_checked(
+///
+/// Returns `Ok(Some((bytes, true)))` when the bundle cryptographically matches the live on-chain
+/// `code_hash` (eligible for `Cache-Control: public, max-age=300, immutable`), `Ok(Some((bytes, false)))`
+/// when marked stale/unverified, or `Ok(None)` when no bundle exists.
+pub fn load_verified_source_checked_with_status(
     chain_id: u64,
     addr_raw: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    let Some(raw) = load_verified_source_raw(chain_id, addr_raw)? else {
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let addr = addr_raw.trim().to_ascii_lowercase();
+    if !is_valid_fort_address(&addr) || !vfs::is_safe_rel_path(&addr) {
+        return Err("invalid fort1 contract address".to_string());
+    }
+
+    let t_now = crate::now_ms();
+    let live_hash_opt = fetch_onchain_code_hash_cached(chain_id, &addr);
+
+    if let Some(Some(ref live_hash)) = live_hash_opt {
+        let bundle_cache_key = format!("verified_src:{chain_id}:{addr}:{live_hash}");
+        if let Some(hit) = cache::get(&bundle_cache_key, t_now) {
+            return Ok(Some((hit.body, true)));
+        }
+    }
+
+    let Some(raw) = load_verified_source_raw(chain_id, &addr)? else {
         return Ok(None);
     };
-    let addr = addr_raw.trim().to_ascii_lowercase();
-    let Some(code_meta) = fetch_onchain_code_meta(chain_id, &addr) else {
+
+    let Some(live_code_opt) = live_hash_opt else {
         // Fail CLOSED when live on-chain RPC code check is unavailable (`FORTSCAN-001`, `FORTSCAN-016`)
-        return Ok(Some(mark_bundle_unverified_stale(raw, None, None)));
+        return Ok(Some((mark_bundle_unverified_stale(raw, None, None), false)));
     };
 
-    let onchain_hash = code_meta
-        .code_hash
-        .as_deref()
-        .or(code_meta.code_sha256.as_deref())
-        .and_then(clean_hex_hash);
+    let Some(onchain_hash) = live_code_opt else {
+        return Ok(Some((
+            mark_bundle_unverified_stale(raw, Some(false), None),
+            false,
+        )));
+    };
 
     #[derive(Deserialize)]
     struct BundleHashView {
@@ -266,21 +293,34 @@ pub fn load_verified_source_checked(
                 .and_then(clean_hex_hash)
         });
 
-    // Fail CLOSED whenever either on-chain or bundle code_hash is missing/malformed (`FORTSCAN-001`, `FORTSCAN-016`)
-    let stale = !code_meta.has_code
-        || match (onchain_hash.as_deref(), bundle_hash.as_deref()) {
-            (Some(ch), Some(bh)) => ch != bh,
-            _ => true,
-        };
-    if !stale {
-        return Ok(Some(raw));
+    if bundle_hash.as_deref() == Some(onchain_hash.as_str()) {
+        let bundle_cache_key = format!("verified_src:{chain_id}:{addr}:{onchain_hash}");
+        cache::put(cache::CachedEntry {
+            key: bundle_cache_key,
+            status: 200,
+            content_type: "application/json; charset=utf-8".to_string(),
+            cache_control: "public, max-age=300, immutable".to_string(),
+            body: raw.clone(),
+            expires_at_ms: t_now.saturating_add(300_000),
+        });
+        return Ok(Some((raw, true)));
     }
 
-    Ok(Some(mark_bundle_unverified_stale(
-        raw,
-        Some(code_meta.has_code),
-        onchain_hash,
+    Ok(Some((
+        mark_bundle_unverified_stale(raw, Some(true), Some(onchain_hash)),
+        false,
     )))
+}
+
+/// Cross-checks a loaded verified source bundle against live on-chain `/code/{addr}` so stale
+/// bundles after proxy upgrades or chain resets — OR when RPC is unreachable — fail CLOSED
+/// (`FORTSCAN-001`, `FORTSCAN-016`).
+pub fn load_verified_source_checked(
+    chain_id: u64,
+    addr_raw: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    load_verified_source_checked_with_status(chain_id, addr_raw)
+        .map(|opt| opt.map(|(bytes, _)| bytes))
 }
 
 #[derive(Deserialize)]
@@ -452,6 +492,9 @@ pub fn fetch_onchain_code_meta_checked(
     chain_id: u64,
     addr: &str,
 ) -> Result<OnchainCodeMeta, String> {
+    if !is_valid_fort_address(addr) {
+        return Err("invalid fort1... contract address".to_string());
+    }
     let path = format!("/code/{addr}");
     let bytes = rpc_fetch_bytes(chain_id, &path)?;
     serde_json::from_slice::<OnchainCodeMeta>(&bytes)
@@ -476,22 +519,27 @@ fn fetch_onchain_code_info(chain_id: u64, addr: &str) -> Option<(String, Option<
 }
 
 /// Cached live on-chain `code_hash` lookup for directory/contract verification reconciliation
-/// (`EXPLORER-003`): returns `Some(Some(hash))` when deployed, `Some(None)` when no code exists
-/// on-chain, and `None` when Archive RPC is temporarily unreachable (fail-closed).
-fn fetch_onchain_code_hash_cached(chain_id: u64, addr: &str) -> Option<Option<String>> {
-    let cache_key = format!("live_code_hash:{chain_id}:{addr}");
+/// and verified source reads (`EXPLORER-003`, `FORTSCAN-004`): returns `Some(Some(hash))` when
+/// deployed, `Some(None)` when no code exists on-chain, and `None` when Archive RPC is
+/// temporarily unreachable or `addr` is invalid (fail-closed).
+pub fn fetch_onchain_code_hash_cached(chain_id: u64, addr: &str) -> Option<Option<String>> {
+    let clean = addr.trim().to_ascii_lowercase();
+    if !is_valid_fort_address(&clean) {
+        return None;
+    }
+    let cache_key = format!("live_code_hash:{chain_id}:{clean}");
     let t_now = crate::now_ms();
     if let Some(hit) = cache::get(&cache_key, t_now) {
         if let Ok(s) = std::str::from_utf8(&hit.body) {
             if s == "NONE" {
                 return Some(None);
             }
-            if let Some(clean) = clean_hex_hash(s) {
-                return Some(Some(clean));
+            if let Some(ch) = clean_hex_hash(s) {
+                return Some(Some(ch));
             }
         }
     }
-    let meta = fetch_onchain_code_meta(chain_id, addr)?;
+    let meta = fetch_onchain_code_meta(chain_id, &clean)?;
     let resolved = if meta.has_code {
         meta.code_hash
             .as_deref()
@@ -511,7 +559,7 @@ fn fetch_onchain_code_hash_cached(chain_id: u64, addr: &str) -> Option<Option<St
         content_type: "text/plain".to_string(),
         cache_control: "no-store".to_string(),
         body,
-        expires_at_ms: t_now.saturating_add(30_000),
+        expires_at_ms: t_now.saturating_add(5_000),
     });
     Some(resolved)
 }
@@ -2557,6 +2605,7 @@ mod tests {
     #[test]
     fn load_verified_source_checked_fails_closed_when_hash_missing_or_rpc_unavailable() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache::clear();
         vfs::mock_vfs::clear();
         std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST");
         std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST");
@@ -2600,6 +2649,7 @@ mod tests {
         assert_eq!(parsed["onchain_matched"], json!(false));
 
         // 2. When live RPC `/code/{addr}` is unavailable (503), MUST fail CLOSED (`verified: false`)!
+        cache::clear();
         http_client::mock_http::set_handler(move |_, url, _, _| {
             if url.contains("test-sources-bucket.s3.") {
                 return Ok((
@@ -2812,6 +2862,47 @@ mod tests {
 
         assert_eq!(items[2]["verified"], json!(false));
         assert_eq!(items[2]["stale_verification"], json!(true));
+
+        cache::clear();
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn fortscan_003_rejects_rpc_path_and_query_smuggling_in_address_without_http_call() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache::clear();
+        http_client::mock_http::set_handler(|_, _, _, _| {
+            panic!("invalid address must be rejected before any outbound RPC/S3/DDB HTTP call");
+        });
+
+        let valid = "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877";
+        assert!(is_valid_fort_address(valid));
+        assert!(!is_valid_fort_address(
+            "FORT1TPSWKU9FXX297338FFWUH025PA4EE0YH5QKDS9SC7LWT4RD4C3CQ58W877"
+        ));
+        assert!(fetch_onchain_code_meta_checked(
+            4314,
+            "FORT1TPSWKU9FXX297338FFWUH025PA4EE0YH5QKDS9SC7LWT4RD4C3CQ58W877"
+        )
+        .is_err());
+
+        for smuggled in [
+            "../status",
+            "fort1abc?x=1",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877?x=1",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877#frag",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877/../../status",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877%2fstatus",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877.",
+            "fort1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ] {
+            assert!(!is_valid_fort_address(smuggled), "must reject `{smuggled}`");
+            assert!(fetch_onchain_code_meta_checked(4314, smuggled).is_err());
+            assert!(fetch_onchain_code_meta(4314, smuggled).is_none());
+            assert!(fetch_onchain_code_hash_cached(4314, smuggled).is_none());
+            assert!(load_verified_source_checked(4314, smuggled).is_err());
+        }
+        assert_eq!(http_client::mock_http::call_count(), 0);
 
         cache::clear();
         http_client::mock_http::clear_handler();

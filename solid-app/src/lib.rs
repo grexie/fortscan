@@ -51,7 +51,35 @@ const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 #[cfg(target_arch = "wasm32")]
 const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' https://p.grexie.com https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+pub fn is_auth_csp_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    let sub = trimmed
+        .strip_prefix("mainnet/")
+        .or_else(|| trimmed.strip_prefix("testnet-maranaia/"))
+        .unwrap_or(trimmed);
+    sub == "oauth/authorize"
+        || sub.starts_with("oauth/authorize/")
+        || sub == "developers"
+        || sub.starts_with("developers/")
+        || sub == "api"
+        || sub.starts_with("api/")
+}
+
+/// Resolves the Content-Security-Policy header for `path`. Auth/developer routes (`/oauth/authorize`,
+/// `/developers`, `/api`) ALWAYS enforce strict `DEFAULT_CSP` (`script-src 'self'`), never allowing
+/// an env override to weaken script isolation (`FORTSCAN-005`).
+pub fn resolve_csp_for_path(path: &str, env_override: Option<&str>) -> String {
+    if is_auth_csp_path(path) {
+        return DEFAULT_CSP.to_string();
+    }
+    env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_CSP.to_string())
+}
 
 fn escape_html_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -240,9 +268,20 @@ fn supply_route_chain_id(trimmed_path: &str) -> Option<u64> {
     }
 }
 
-/// Server-side renders live FIP-104 Certified Supply metrics directly into `<div id="root">`
-/// (plus `<title>` and `<meta name="description">`) so crawlers, AI agents, and first paint see
-/// exact consensus-grounded supply numbers immediately before React mounts via `createRoot`.
+/// Checks whether an RPC `/supply` JSON payload passes SSR pre-hydration sanity gates:
+/// `certified == true && invariants_ok == true && chain_id == expected` (`FORTSCAN-003`).
+/// Note: cryptographic ML-DSA-65 finality certificate verification still runs client-side in the browser.
+pub fn is_valid_ssr_supply_snapshot(s: &Value, expected_chain_id: u64) -> bool {
+    let certified = s.get("certified").and_then(Value::as_bool).unwrap_or(false);
+    let invariants_ok = s.get("invariants_ok").and_then(Value::as_bool).unwrap_or(false);
+    let resp_chain_id = s.get("chain_id").and_then(Value::as_u64);
+    certified && invariants_ok && resp_chain_id == Some(expected_chain_id)
+}
+
+/// Server-side renders pre-hydration RPC supply snapshot metrics into `<div id="root">`
+/// (plus `<title>` and `<meta name="description">`) ONLY when `certified == true &&
+/// invariants_ok == true && chain_id == expected`, and labels them honestly as an RPC
+/// snapshot pending client-side ML-DSA-65 finality certificate verification (`FORTSCAN-003`).
 pub fn render_supply_ssr_html(
     base_html: &[u8],
     chain_id: u64,
@@ -263,7 +302,9 @@ pub fn render_supply_ssr_html(
         None
     };
 
-    let (page_title, meta_desc, ssr_body) = if let Some(s) = supply_json {
+    let valid_supply = supply_json.filter(|s| is_valid_ssr_supply_snapshot(s, chain_id));
+
+    let (page_title, meta_desc, ssr_body) = if let Some(s) = valid_supply {
         let snap = s.get("snapshot").unwrap_or(s);
         let height = s
             .get("finalized_height")
@@ -357,10 +398,10 @@ pub fn render_supply_ssr_html(
         let burns_str = format_fort_u128(total_burns);
 
         let title = format!(
-            "FIP-104 Certified Supply ({circ_str} FORT Circulating) — Fortscan ({net_name})"
+            "RPC Supply Snapshot ({circ_str} FORT Circulating) — Fortscan ({net_name})"
         );
         let desc = format!(
-            "Live Fortitude (FORT) supply on {net_name} (Chain {chain_id}, Block #{height}): {circ_str} FORT vested circulating ({}), {claimed_str} FORT claimed on-chain, {unclaimed_str} FORT unclaimed vested, {locked_str} FORT time-locked unvested, {unminted_str} FORT unminted rewards, {burns_str} FORT burned, 100,000,000 FORT hard cap.",
+            "Pre-hydration RPC supply snapshot on {net_name} (Chain {chain_id}, Block #{height}; verifying ML-DSA-65 finality certificate in browser): {circ_str} FORT vested circulating ({}), {claimed_str} FORT claimed on-chain, {unclaimed_str} FORT unclaimed vested, {locked_str} FORT time-locked unvested, {unminted_str} FORT unminted rewards, {burns_str} FORT burned, 100,000,000 FORT hard cap.",
             format_cap_pct(circulating_vested)
         );
         let testnet_note = if chain_id == 4314 {
@@ -380,8 +421,8 @@ pub fn render_supply_ssr_html(
         let body = format!(
             "<main class=\"mx-auto max-w-6xl space-y-5 px-4 py-6\" data-ssr=\"fortscan-supply\">\
             <header class=\"border-b border-[#E5E5E0] pb-4 dark:border-[#262932]\">\
-              <h1 class=\"text-[22px] font-bold\">FIP-104 Certified Supply — {net_name} (Chain {chain_id})</h1>\
-              <p class=\"mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">Live consensus-certified Fortitude (FORT) supply at Block #{height} (certified: {certified}, invariants OK: {invariants_ok}). {schedule_note}. Hard cap: 100,000,000 FORT (burns never reopen issuance capacity).</p>\
+              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) — {net_name} (Chain {chain_id})</h1>\
+              <p class=\"mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">Pre-hydration Fortitude (FORT) RPC supply snapshot at Block #{height} (RPC flags: certified={certified}, invariants_ok={invariants_ok}; browser performs ML-DSA-65 quorum verification). {schedule_note}. Hard cap: 100,000,000 FORT (burns never reopen issuance capacity).</p>\
             </header>\
             <section class=\"grid grid-cols-1 gap-4 md:grid-cols-3\">\
               <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
@@ -401,7 +442,7 @@ pub fn render_supply_ssr_html(
               </div>\
             </section>\
             <section class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
-              <h2 class=\"text-[14px] font-semibold\">Consensus Supply Snapshot (Block #{height})</h2>\
+              <h2 class=\"text-[14px] font-semibold\">RPC Supply Snapshot (Block #{height} — verifying ML-DSA-65 finality certificate in browser...)</h2>\
               <dl class=\"mt-3 grid grid-cols-1 gap-2 text-[13px] md:grid-cols-2\">\
                 <div><dt class=\"text-[#71717A]\">Vested Circulating Supply (Net of Burns)</dt><dd class=\"font-mono font-semibold\">{circ_str} FORT ({circ_pct} of 100M cap)</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Claimed On-Chain Circulating</dt><dd class=\"font-mono\">{claimed_str} FORT ({claimed_pct})</dd></div>\
@@ -434,18 +475,18 @@ pub fn render_supply_ssr_html(
         );
         (title, desc, body)
     } else {
-        let title = format!("FIP-104 Certified Supply — Fortscan ({net_name})");
+        let title = format!("RPC Supply Snapshot — Fortscan ({net_name})");
         let desc = format!(
             "Fortitude (FORT) monetary policy for {net_name} (Chain {chain_id}): fixed 100,000,000 FORT max supply cap (60M Permissionless Network Rewards, 30M Fortitude Grants DAO, 10M Grexie Development Treasury)."
         );
         let status_line = if chain_id == 4134 {
             "Fortitude Mainnet (Chain 4134) is not yet live; live testnet supply is available on Maranaia Testnet (Chain 4314) at https://fortscan.grexie.com/supply."
         } else {
-            "Live RPC supply snapshot is temporarily unavailable; loading interactive explorer view."
+            "No valid certified RPC supply snapshot is currently available; verifying ML-DSA-65 finality certificate in browser."
         };
         let body = format!(
             "<main class=\"mx-auto max-w-6xl space-y-4 px-4 py-6\" data-ssr=\"fortscan-supply\">\
-              <h1 class=\"text-[22px] font-bold\">FIP-104 Certified Supply — {net_name} (Chain {chain_id})</h1>\
+              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) — {net_name} (Chain {chain_id})</h1>\
               <p class=\"text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">{status_line}</p>\
               <p class=\"text-[13px]\">Max Supply Cap (FIP-100): <strong>100,000,000 FORT</strong> (60% Permissionless Rewards / 30% Fortitude Grants DAO / 10% Grexie Development Treasury).</p>\
             </main>",
@@ -491,6 +532,7 @@ pub fn render_index_html() -> Vec<u8> {
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static CURRENT_META: RefCell<Option<(AuthContext, RateLimitStatus)>> = const { RefCell::new(None) };
+    static CURRENT_PATH: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Strictly validates the request `Origin` against the allowlisted Honeypot wallet origin
@@ -675,13 +717,25 @@ pub fn handle_public_oauth_client_get(client_id: &str, client_ip: &str) -> (u16,
     )
 }
 
-/// Shared verified-source lookup backing BOTH `/api/v1/sources/:addr` and `/api/v1/contracts/:addr/source` (`FORTSCAN-005`).
-pub fn handle_verified_source_get(chain_id: u64, addr: &str) -> Result<Vec<u8>, (u16, String)> {
-    match verify::load_verified_source_checked(chain_id, addr) {
-        Ok(Some(raw_bytes)) => Ok(raw_bytes),
+/// Shared verified-source lookup backing BOTH `/api/v1/sources/:addr` and `/api/v1/contracts/:addr/source`
+/// (`FORTSCAN-005`, `FORTSCAN-004`). Returns `(bytes, cache_control)` where matched verified bundles
+/// receive `public, max-age=300, immutable` from the `(address, code_hash)` bounded cache and stale /
+/// unverified responses receive `no-store`.
+pub fn handle_verified_source_get_with_cache(
+    chain_id: u64,
+    addr: &str,
+) -> Result<(Vec<u8>, &'static str), (u16, String)> {
+    match verify::load_verified_source_checked_with_status(chain_id, addr) {
+        Ok(Some((raw_bytes, true))) => Ok((raw_bytes, "public, max-age=300, immutable")),
+        Ok(Some((raw_bytes, false))) => Ok((raw_bytes, "no-store")),
         Ok(None) => Err((404, "verified source not found".to_string())),
         Err(e) => Err((400, e)),
     }
+}
+
+/// Shared verified-source lookup backing BOTH `/api/v1/sources/:addr` and `/api/v1/contracts/:addr/source` (`FORTSCAN-005`).
+pub fn handle_verified_source_get(chain_id: u64, addr: &str) -> Result<Vec<u8>, (u16, String)> {
+    handle_verified_source_get_with_cache(chain_id, addr).map(|(bytes, _)| bytes)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -701,6 +755,7 @@ impl wasi::exports::http::incoming_handler::Guest for FortscanServer {
             Some((p, q)) => (p, q),
             None => (raw_path.as_str(), ""),
         };
+        CURRENT_PATH.with(|p| *p.borrow_mut() = path.to_string());
         let host_hdr = resolve_request_host(&request);
         let public_origin = oauth::resolve_public_origin(host_hdr.as_deref());
         let rp_id = passkey::resolve_rp_id(host_hdr.as_deref());
@@ -2716,12 +2771,12 @@ fn handle_api_v1(
         path.strip_prefix("/api/v1/contracts/")
             .and_then(|r| r.strip_suffix("/source"))
     }) {
-        match handle_verified_source_get(chain_id, addr) {
-            Ok(raw_bytes) => send_bytes(
+        match handle_verified_source_get_with_cache(chain_id, addr) {
+            Ok((raw_bytes, cc)) => send_bytes(
                 out,
                 200,
                 "application/json; charset=utf-8",
-                "public, max-age=30, stale-while-revalidate=300",
+                cc,
                 &raw_bytes,
                 false,
                 None,
@@ -2991,16 +3046,25 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
             return;
         }
         let supply_opt = rpc_fetch_json(chain_id, "/supply").ok();
+        let valid_snapshot = supply_opt
+            .as_ref()
+            .is_some_and(|s| is_valid_ssr_supply_snapshot(s, chain_id));
         let html = render_supply_ssr_html(&render_index_html(), chain_id, supply_opt.as_ref(), Some(now));
-        let cc = "public, max-age=5, stale-while-revalidate=15";
-        cache::put(cache::CachedEntry {
-            key: cache_key,
-            status: 200,
-            content_type: "text/html; charset=utf-8".to_string(),
-            cache_control: cc.to_string(),
-            body: html.clone(),
-            expires_at_ms: now.saturating_add(5_000),
-        });
+        let cc = if valid_snapshot {
+            "public, max-age=5, stale-while-revalidate=15"
+        } else {
+            "no-store"
+        };
+        if valid_snapshot {
+            cache::put(cache::CachedEntry {
+                key: cache_key,
+                status: 200,
+                content_type: "text/html; charset=utf-8".to_string(),
+                cache_control: cc.to_string(),
+                body: html.clone(),
+                expires_at_ms: now.saturating_add(5_000),
+            });
+        }
         send_bytes(out, 200, "text/html; charset=utf-8", cc, &html, is_head, None);
         return;
     }
@@ -3084,10 +3148,8 @@ fn read_incoming_body(request: &IncomingRequest, max_bytes: usize) -> Result<Vec
 
 #[cfg(target_arch = "wasm32")]
 fn security_headers(headers: &Fields, content_type: &str, cache_control: &str, body_len: usize) {
-    let csp = std::env::var("CONTENT_SECURITY_POLICY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CSP.to_string());
+    let env_csp = std::env::var("CONTENT_SECURITY_POLICY").ok();
+    let csp = CURRENT_PATH.with(|p| resolve_csp_for_path(&p.borrow(), env_csp.as_deref()));
     let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[body_len.to_string().into_bytes()]);
     let _ = headers.set(&"cache-control".to_string(), &[cache_control.as_bytes().to_vec()]);
@@ -3557,6 +3619,7 @@ mod tests {
         let _g = crate::dynamodb::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        cache::clear();
         vfs::mock_vfs::clear();
         std::env::set_var("AWS_ACCESS_KEY_ID", "AKIA_TEST");
         std::env::set_var("AWS_SECRET_ACCESS_KEY", "SECRET_TEST");
@@ -3591,11 +3654,22 @@ mod tests {
             ))
         });
 
-        let raw = handle_verified_source_get(4314, addr).expect("verified bundle resolved");
+        let (raw, cc) =
+            handle_verified_source_get_with_cache(4314, addr).expect("verified bundle resolved");
+        assert_eq!(cc, "public, max-age=300, immutable");
         let parsed: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(parsed["verified"], json!(true));
         assert_eq!(parsed["address"], json!(addr));
 
+        // FORTSCAN-004: Repeat read MUST hit bounded (address, code_hash) LRU cache with 0 extra HTTP calls!
+        let calls_after_first = http_client::mock_http::call_count();
+        let (raw2, cc2) =
+            handle_verified_source_get_with_cache(4314, addr).expect("cached bundle resolved");
+        assert_eq!(cc2, "public, max-age=300, immutable");
+        assert_eq!(raw2, raw);
+        assert_eq!(http_client::mock_http::call_count(), calls_after_first);
+
+        cache::clear();
         std::env::remove_var("SOURCES_S3_BUCKET");
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
@@ -3604,25 +3678,30 @@ mod tests {
 
     #[test]
     fn posthog_csp_allows_only_managed_proxy_without_unsafe_inline_or_script_blob() {
-        let directives: std::collections::BTreeMap<&str, &str> = DEFAULT_CSP
-            .split(';')
-            .filter_map(|part| {
-                let p = part.trim();
-                p.split_once(' ').map(|(k, v)| (k.trim(), v.trim()))
-            })
-            .collect();
+        let parse_csp = |raw: &str| -> std::collections::BTreeMap<String, String> {
+            raw.split(';')
+                .filter_map(|part| {
+                    let p = part.trim();
+                    p.split_once(' ')
+                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect()
+        };
 
+        let directives = parse_csp(DEFAULT_CSP);
+
+        // FORTSCAN-005: Strict `script-src 'self'` — zero third-origin scripts (neither p.grexie.com nor hello.grexie.com)
         let script_src = directives.get("script-src").expect("script-src directive");
-        assert!(script_src.contains("'self'"));
-        assert!(script_src.contains("https://p.grexie.com"));
-        assert!(script_src.contains("https://hello.grexie.com"));
+        assert_eq!(script_src, "'self'");
+        assert!(!script_src.contains("https://p.grexie.com"));
+        assert!(!script_src.contains("https://hello.grexie.com"));
         assert!(!script_src.contains("us-assets.i.posthog.com"));
         assert!(!script_src.contains("us.i.posthog.com"));
         assert!(!script_src.contains("'unsafe-inline'"));
         assert!(!script_src.contains("blob:"));
 
         let style_src = directives.get("style-src").expect("style-src directive");
-        assert!(style_src.contains("https://hello.grexie.com"));
+        assert!(!style_src.contains("https://hello.grexie.com"));
 
         let worker_src = directives.get("worker-src").expect("worker-src directive");
         assert!(worker_src.contains("'self'"));
@@ -3630,11 +3709,30 @@ mod tests {
 
         let connect_src = directives.get("connect-src").expect("connect-src directive");
         assert!(connect_src.contains("https://p.grexie.com"));
-        assert!(connect_src.contains("https://hello.grexie.com"));
-        assert!(connect_src.contains("wss://hello.grexie.com"));
+        assert!(!connect_src.contains("https://hello.grexie.com"));
+        assert!(!connect_src.contains("wss://hello.grexie.com"));
         assert!(!connect_src.contains("us-assets.i.posthog.com"));
         assert!(!connect_src.contains("us.i.posthog.com"));
         assert!(!connect_src.contains("blob:"));
+
+        // FORTSCAN-005: Auth routes (/oauth/authorize, /developers, /*/developers) enforce strict `script-src 'self'`
+        // even if CONTENT_SECURITY_POLICY env override attempts to relax script-src!
+        let relaxed_env = Some("default-src 'self'; script-src 'self' https://evil.example");
+        for auth_path in [
+            "/oauth/authorize",
+            "/developers",
+            "/testnet-maranaia/developers",
+            "/mainnet/developers",
+            "/api",
+        ] {
+            let resolved = resolve_csp_for_path(auth_path, relaxed_env);
+            let auth_dirs = parse_csp(&resolved);
+            assert_eq!(
+                auth_dirs.get("script-src").map(String::as_str),
+                Some("'self'"),
+                "auth path `{auth_path}` must strictly enforce script-src 'self'"
+            );
+        }
     }
 
     #[test]
@@ -3690,6 +3788,8 @@ mod tests {
         let rendered = render_supply_ssr_html(tpl, 4314, Some(&sample), None);
         let html = String::from_utf8(rendered).unwrap();
         assert!(html.contains("data-ssr=\"fortscan-supply\""));
+        assert!(html.contains("RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...)"));
+        assert!(!html.contains("FIP-104 Certified Supply"));
         assert!(html.contains("Block #793"));
         assert!(html.contains("100,000,000 FORT"));
         assert!(html.contains("1,000,000 FORT")); // claimed on-chain
@@ -3698,5 +3798,17 @@ mod tests {
         assert!(html.contains("60,000,000 FORT")); // unminted rewards
         assert!(html.contains("Grexie Development Treasury (10-yr)"));
         assert!(html.contains("0x8334887dd996715b78461be8d3a702ec65e1abf3bcae85e44d4afa1133b36bd1"));
+
+        // FORTSCAN-003: Uncertified, broken-invariant, or mismatched chain_id snapshots MUST NOT render numbers
+        for bad in [
+            json!({ "chain_id": 4314, "height": 793, "certified": false, "invariants_ok": true, "supply_root": "0xdeadbeef" }),
+            json!({ "chain_id": 4314, "height": 793, "certified": true, "invariants_ok": false, "supply_root": "0xdeadbeef" }),
+            json!({ "chain_id": 9999, "height": 793, "certified": true, "invariants_ok": true, "supply_root": "0xdeadbeef" }),
+        ] {
+            let bad_html = String::from_utf8(render_supply_ssr_html(tpl, 4314, Some(&bad), None)).unwrap();
+            assert!(!bad_html.contains("0xdeadbeef"));
+            assert!(!bad_html.contains("FIP-104 Certified Supply"));
+            assert!(bad_html.contains("RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...)"));
+        }
     }
 }

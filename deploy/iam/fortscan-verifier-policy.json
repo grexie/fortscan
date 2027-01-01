@@ -28,12 +28,15 @@
       "Resource": "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/*"
     },
     {
-      "Sid": "FortscanVerifierDeployIntentsDelete",
+      "Sid": "FortscanVerifierStagingBundleDelete",
       "Effect": "Allow",
       "Action": [
         "s3:DeleteObject"
       ],
-      "Resource": "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/deploy-intents/*"
+      "Resource": [
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/4314/*/bundle-*-*.json",
+        "arn:aws:s3:::grexie-fortscan-sources-<ACCOUNT_ID>-<AWS_REGION>/sources/4134/*/bundle-*-*.json"
+      ]
     }
   ]
 }

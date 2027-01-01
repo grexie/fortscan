@@ -1963,42 +1963,52 @@ pub fn handle_jsonrpc_with_session(
                         Ok(chain_id) => {
                             if let Some(addr_raw) = tool_args.get("address").and_then(|v| v.as_str()) {
                                 let addr_clean = addr_raw.trim().to_ascii_lowercase();
-                                let no_code = verify::fetch_onchain_code_meta(chain_id, &addr_clean)
-                                    .is_some_and(|m| !m.has_code);
-                                if no_code {
+                                if !verify::is_valid_fort_address(&addr_clean) {
                                     finish_err(
-                                        format!(
-                                            "no deployed contract code found on-chain at {addr_clean} on chain {chain_id}"
-                                        ),
+                                        "invalid fort1... contract address".to_string(),
                                         &mut is_error,
                                         &mut err_message,
                                     )
                                 } else {
-                                    let include_files = tool_args
-                                        .get("include_files")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(true);
-                                    match verify::load_verified_source_checked(chain_id, &addr_clean) {
-                                        Ok(Some(raw_bundle)) => {
-                                            if include_files {
-                                                serialize_raw_tool_ok(req_id, &raw_bundle)
-                                            } else {
-                                                match verify::strip_files_from_raw_bundle(&raw_bundle) {
-                                                    Ok(summary_bytes) => {
-                                                        serialize_raw_tool_ok(req_id, &summary_bytes)
-                                                    }
-                                                    Err(e) => finish_err(e, &mut is_error, &mut err_message),
-                                                }
-                                            }
-                                        }
-                                        Ok(None) => finish_err(
+                                    let no_code = matches!(
+                                        verify::fetch_onchain_code_hash_cached(chain_id, &addr_clean),
+                                        Some(None)
+                                    );
+                                    if no_code {
+                                        finish_err(
                                             format!(
-                                                "no verified source found for {addr_clean} on chain {chain_id}"
+                                                "no deployed contract code found on-chain at {addr_clean} on chain {chain_id}"
                                             ),
                                             &mut is_error,
                                             &mut err_message,
-                                        ),
-                                        Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                                        )
+                                    } else {
+                                        let include_files = tool_args
+                                            .get("include_files")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(true);
+                                        match verify::load_verified_source_checked(chain_id, &addr_clean) {
+                                            Ok(Some(raw_bundle)) => {
+                                                if include_files {
+                                                    serialize_raw_tool_ok(req_id, &raw_bundle)
+                                                } else {
+                                                    match verify::strip_files_from_raw_bundle(&raw_bundle) {
+                                                        Ok(summary_bytes) => {
+                                                            serialize_raw_tool_ok(req_id, &summary_bytes)
+                                                        }
+                                                        Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => finish_err(
+                                                format!(
+                                                    "no verified source found for {addr_clean} on chain {chain_id}"
+                                                ),
+                                                &mut is_error,
+                                                &mut err_message,
+                                            ),
+                                            Err(e) => finish_err(e, &mut is_error, &mut err_message),
+                                        }
                                     }
                                 }
                             } else {
@@ -2597,6 +2607,55 @@ mod tests {
 
         std::env::remove_var("POSTHOG_PROJECT_TOKEN");
         std::env::remove_var("POSTHOG_MCP_HOST");
+        http_client::mock_http::clear_handler();
+    }
+
+    #[test]
+    fn fortscan_003_mcp_get_verified_source_rejects_smuggled_addresses_without_http_calls() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::cache::clear();
+        http_client::mock_http::set_handler(|_, _, _, _| {
+            panic!("smuggled MCP address must be rejected before outbound HTTP");
+        });
+        let auth = test_mcp_auth();
+
+        for bad_addr in [
+            "../status",
+            "fort1abc?x=1",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877?height=1",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877#frag",
+            "fort1tpswku9fxx297338ffwuh025pa4ee0yh5qkds9sc7lwt4rd4c3cq58w877%2f..%2fstatus",
+        ] {
+            let req = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "fortscan_get_verified_source",
+                    "arguments": {
+                        "chain_id": 4314,
+                        "address": bad_addr
+                    }
+                }
+            }))
+            .unwrap();
+            let (st, resp) = handle_jsonrpc(&req, &auth, "https://fortscan.grexie.com");
+            assert_eq!(st, 200);
+            let parsed: Value = serde_json::from_slice(&resp.unwrap()).unwrap();
+            assert_eq!(parsed["result"]["isError"], json!(true), "expected MCP error for `{bad_addr}`");
+            assert!(
+                parsed["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("invalid fort1"),
+                "unexpected error text for `{bad_addr}`: {parsed}"
+            );
+        }
+        assert_eq!(http_client::mock_http::call_count(), 0);
+
+        crate::cache::clear();
         http_client::mock_http::clear_handler();
     }
 }

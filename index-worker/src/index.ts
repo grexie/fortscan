@@ -337,7 +337,86 @@ const MAX_NAME_LEN = 64;
 const MAX_SYMBOL_LEN = 16;
 const EMPTY_BLOCK_FLUSH_INTERVAL = 50;
 const DEFAULT_CODE_FETCH_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 1500];
+const MAX_CODE_FETCH_RETRIES = 4;
 const RECONCILE_MISSING_CODE_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_CONTRACT_CACHE_ENTRIES = 2_000;
+const DEFAULT_MAX_RECONCILE_FAILURES_PER_CONTRACT = 5;
+const DEFAULT_RECONCILE_MAX_REPAIRS_PER_PASS = 25;
+const DEFAULT_RECONCILE_MAX_PAGES_PER_PASS = 20;
+const DEFAULT_RPC_TIMEOUT_MS = 5_000;
+
+export class BoundedLruMap<K, V> {
+  private readonly map = new Map<K, V>();
+  readonly maxEntries: number;
+
+  constructor(maxEntries: number) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  has(key: K): boolean {
+    return this.map.has(key);
+  }
+
+  get(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined;
+    const val = this.map.get(key)!;
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) {
+        this.map.delete(oldest);
+      }
+    }
+    this.map.set(key, value);
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+class BoundedLruSet<K> {
+  private readonly map: BoundedLruMap<K, true>;
+
+  constructor(maxEntries: number) {
+    this.map = new BoundedLruMap<K, true>(maxEntries);
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  has(key: K): boolean {
+    return this.map.get(key) !== undefined;
+  }
+
+  add(key: K): void {
+    this.map.set(key, true);
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
 
 const defaultDdb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: AWS_REGION }), {
   marshallOptions: { removeUndefinedValues: true },
@@ -435,6 +514,14 @@ export interface IndexerConfig {
   resetConfirmPolls?: number;
   /** Pinned trusted validator `fort1...` roster for cryptographic ML-DSA-65 finality verification (`EXPLORER-010`). */
   trustedValidators?: readonly string[];
+  /** Bounded LRU cap for in-memory contract caches (`FORTSCAN-004`, default 2000). */
+  maxCacheEntries?: number;
+  /** Max consecutive failed LIVE-007 repair attempts per contract before pausing retries (`FORTSCAN-004`, default 5). */
+  maxReconcileFailuresPerContract?: number;
+  /** Max LIVE-007 repair attempts executed per background reconcile pass (`FORTSCAN-004`, default 25). */
+  reconcileMaxRepairsPerPass?: number;
+  /** Max DynamoDB scan pages read per background reconcile pass (`FORTSCAN-004`, default 20). */
+  reconcileMaxPagesPerPass?: number;
 }
 
 export function hasValidContractCode(code: unknown): code is { code_hash: string; code_size: number } {
@@ -540,18 +627,39 @@ function u256LeHexToBigInt(hex64: string): bigint {
 export function createIndexer(cfg: IndexerConfig) {
   const tbl = (suffix: string) => `${cfg.tablePrefix}_${cfg.chainId}_${suffix}`;
   const retryDelay = cfg.retryBaseDelayMs ?? 150;
-  const codeRetryDelays: readonly number[] =
+  const rawCodeRetryDelays: readonly number[] =
     cfg.codeFetchRetryDelaysMs ?? (retryDelay === 0 ? [0, 0, 0, 0] : DEFAULT_CODE_FETCH_RETRY_DELAYS_MS);
+  const codeRetryDelays: readonly number[] = rawCodeRetryDelays.slice(0, MAX_CODE_FETCH_RETRIES);
   const enableTagActivityIndex =
     cfg.enableTagActivityIndex ??
     (process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX === "1" ||
       process.env.FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX?.toLowerCase() === "true");
-  const contractInterfacesCache = new Map<string, string[]>();
-  const contractCodeVerifiedCache = new Set<string>();
+  const maxCacheEntries = Math.max(1, Math.floor(cfg.maxCacheEntries ?? DEFAULT_MAX_CONTRACT_CACHE_ENTRIES));
+  const maxReconcileFailures = Math.max(
+    1,
+    Math.floor(cfg.maxReconcileFailuresPerContract ?? DEFAULT_MAX_RECONCILE_FAILURES_PER_CONTRACT)
+  );
+  const reconcileMaxRepairsPerPass = Math.max(
+    1,
+    Math.floor(cfg.reconcileMaxRepairsPerPass ?? DEFAULT_RECONCILE_MAX_REPAIRS_PER_PASS)
+  );
+  const reconcileMaxPagesPerPass = Math.max(
+    1,
+    Math.floor(cfg.reconcileMaxPagesPerPass ?? DEFAULT_RECONCILE_MAX_PAGES_PER_PASS)
+  );
+  const contractInterfacesCache = new BoundedLruMap<string, string[]>(maxCacheEntries);
+  const contractCodeVerifiedCache = new BoundedLruSet<string>(maxCacheEntries);
+  const reconcileFailureCounts = new BoundedLruMap<string, number>(maxCacheEntries);
   let cursorState: IndexerCursor | null = null;
   let emptyBlocksSincePersist = 0;
   let serializedQueue: Promise<void> = Promise.resolve();
   let catchUpInFlight: Promise<number> | null = null;
+  let reconcileInFlight: Promise<{
+    scanned: number;
+    missing: number;
+    repaired: number;
+    failed: number;
+  }> | null = null;
 
   async function fetchCodeOnce(addrLower: string, deployHeight?: number): Promise<any> {
     const encoded = encodeURIComponent(addrLower);
@@ -808,8 +916,15 @@ export function createIndexer(cfg: IndexerConfig) {
   async function repairContractCodeRecord(item: Record<string, unknown>): Promise<boolean> {
     const addrLower = String(item.address || "").trim().toLowerCase();
     if (!addrLower) return false;
+    const priorFailures = reconcileFailureCounts.get(addrLower) ?? 0;
+    if (priorFailures >= maxReconcileFailures) {
+      return false;
+    }
     const code = await fetchCodeWithRetry(addrLower);
-    if (!code) return false;
+    if (!code) {
+      reconcileFailureCounts.set(addrLower, priorFailures + 1);
+      return false;
+    }
 
     await cfg.ddb.send(
       new UpdateCommand({
@@ -850,27 +965,37 @@ export function createIndexer(cfg: IndexerConfig) {
       }
     }
 
+    reconcileFailureCounts.delete(addrLower);
     contractCodeVerifiedCache.add(addrLower);
     return true;
   }
 
   /**
-   * Scans `contracts` and repairs any row with missing `code_hash` or `code_size === 0` (`LIVE-007`).
+   * Scans `contracts` in a bounded background task (OFF `serializedQueue`, deduplicated via
+   * `reconcileInFlight`, capped pages & repairs per pass, capped per-contract retries) and repairs
+   * rows with missing `code_hash` or `code_size === 0` without starving live block indexing (`LIVE-007`, `FORTSCAN-004`).
    */
-  async function reconcileMissingContractCode(): Promise<{
+  function reconcileMissingContractCode(): Promise<{
     scanned: number;
     missing: number;
     repaired: number;
     failed: number;
   }> {
-    return enqueue(async () => {
+    if (reconcileInFlight) return reconcileInFlight;
+    reconcileInFlight = (async () => {
       let scanned = 0;
       let missing = 0;
       let repaired = 0;
       let failed = 0;
+      let pages = 0;
+      let attempted = 0;
       let exclusiveStartKey: Record<string, unknown> | undefined;
 
       do {
+        if (pages >= reconcileMaxPagesPerPass || attempted >= reconcileMaxRepairsPerPass) {
+          break;
+        }
+        pages++;
         const scanResp = await cfg.ddb.send(
           new ScanCommand({
             TableName: tbl("contracts"),
@@ -880,14 +1005,21 @@ export function createIndexer(cfg: IndexerConfig) {
         );
         const items: Record<string, unknown>[] = scanResp?.Items || [];
         for (const item of items) {
+          if (attempted >= reconcileMaxRepairsPerPass) break;
           scanned++;
           const addrLower = String(item.address || "").trim().toLowerCase();
           if (!addrLower) continue;
           if (!hasMissingContractCode(item)) {
             contractCodeVerifiedCache.add(addrLower);
+            reconcileFailureCounts.delete(addrLower);
             continue;
           }
           missing++;
+          if ((reconcileFailureCounts.get(addrLower) ?? 0) >= maxReconcileFailures) {
+            failed++;
+            continue;
+          }
+          attempted++;
           try {
             const ok = await repairContractCodeRecord(item);
             if (ok) {
@@ -897,6 +1029,8 @@ export function createIndexer(cfg: IndexerConfig) {
               failed++;
             }
           } catch (err: any) {
+            const prev = reconcileFailureCounts.get(addrLower) ?? 0;
+            reconcileFailureCounts.set(addrLower, prev + 1);
             failed++;
             console.warn(
               `[index-worker] LIVE-007 reconcile repair error for ${addrLower}:`,
@@ -908,7 +1042,10 @@ export function createIndexer(cfg: IndexerConfig) {
       } while (exclusiveStartKey);
 
       return { scanned, missing, repaired, failed };
+    })().finally(() => {
+      reconcileInFlight = null;
     });
+    return reconcileInFlight;
   }
 
   async function getContractInterfaces(addr: string): Promise<string[]> {
@@ -1069,6 +1206,12 @@ export function createIndexer(cfg: IndexerConfig) {
     cur: IndexerCursor,
     liveBlock1Hash: string
   ): Promise<{ minTimestampMs: number; maxTimestampMs: number }> {
+    // Defense-in-depth: automatic genesis resets are unconditionally disabled on Mainnet 4134 (`EXPLORER-008`, `FORTSCAN-001`)
+    if (cfg.chainId === 4134) {
+      throw new Error(
+        `EXPLORER-008: refusing automatic destructive DynamoDB purge on Mainnet chain 4134`
+      );
+    }
     let rawCert: any;
     try {
       rawCert = await cfg.rpcFetch<any>("/finality/latest");
@@ -1089,15 +1232,22 @@ export function createIndexer(cfg: IndexerConfig) {
         `PQ-001: /finality/latest height (${res.height}) != /status tip (${tip}); refusing destructive purge`
       );
     }
+    // FORTSCAN-001: NEVER skip strictly monotonic validator-signed timestamp check on cross-genesis resets!
+    // Every reset (same-genesis OR different genesis_hash) MUST carry a strictly newer certified timestamp.
+    const lastTs = cur.last_certified_timestamp_ms ?? 0;
+    if (res.minTimestampMs <= lastTs) {
+      throw new Error(
+        `FORTSCAN-001 / PQ-001: reset certificate timestamp (${res.minTimestampMs}) is not strictly newer than last certified cursor timestamp (${lastTs}); refusing destructive purge`
+      );
+    }
     const isGenesisReset = Boolean(cur.genesis_hash && expectedGenesis !== cur.genesis_hash);
     if (!isGenesisReset) {
       const hasConflictingBlock1 = Boolean(
         cur.indexed_block1_hash && liveBlock1Hash && liveBlock1Hash !== cur.indexed_block1_hash
       );
-      const lastTs = cur.last_certified_timestamp_ms ?? 0;
-      if (!hasConflictingBlock1 || res.minTimestampMs <= lastTs) {
+      if (!hasConflictingBlock1) {
         throw new Error(
-          `PQ-001: reset certificate timestamp (${res.minTimestampMs}) is not strictly newer than indexed cursor timestamp (${lastTs}) with a conflicting block #1 hash; refusing destructive purge`
+          `PQ-001: reset certificate lacks a conflicting block #1 hash; refusing destructive purge`
         );
       }
     }
@@ -1220,6 +1370,7 @@ export function createIndexer(cfg: IndexerConfig) {
       );
       contractInterfacesCache.clear();
       contractCodeVerifiedCache.clear();
+      reconcileFailureCounts.clear();
       await purgeStaleTablesOnReset();
       cur = {
         height: 0,
@@ -1493,16 +1644,14 @@ export function createIndexer(cfg: IndexerConfig) {
       height === 1 && blockHash
         ? blockHash
         : block1Hash || cur.indexed_block1_hash;
-    const blockTsMs = Number(block?.header?.timestamp_ms ?? 0);
-    const nextCertifiedTs = Number.isSafeInteger(blockTsMs) && blockTsMs > 0
-      ? Math.max(cur.last_certified_timestamp_ms ?? 0, blockTsMs)
-      : (cur.last_certified_timestamp_ms ?? 0);
+    // FORTSCAN-001: NEVER advance `last_certified_timestamp_ms` from unsigned `block.header.timestamp_ms`;
+    // it MUST advance exclusively from cryptographically verified ML-DSA-65 `FinalityCertificate` fields.
     const nextCursor: IndexerCursor = {
       height,
       block_hash: blockHash,
       genesis_hash: genesisHash || cur.genesis_hash,
       indexed_block1_hash: resolvedBlock1,
-      last_certified_timestamp_ms: nextCertifiedTs,
+      last_certified_timestamp_ms: cur.last_certified_timestamp_ms ?? 0,
     };
 
     if (writes > 0) {
@@ -1527,6 +1676,36 @@ export function createIndexer(cfg: IndexerConfig) {
       () => undefined
     );
     return p;
+  }
+
+  /**
+   * Advances `last_certified_timestamp_ms` strictly from a cryptographically verified
+   * ML-DSA-65 `/finality/latest` quorum certificate (`FORTSCAN-001`). Unsigned block headers
+   * are never trusted to advance this anti-replay watermark.
+   */
+  async function syncCertifiedTimestamp(genesisHash: string, tip: number): Promise<void> {
+    if (tip < 1 || trustedValidators.length === 0) return;
+    try {
+      const rawCert = await cfg.rpcFetch<any>("/finality/latest");
+      const res = verifyFinalityCertificateQuorum(
+        rawCert,
+        cfg.chainId,
+        genesisHash,
+        trustedValidators
+      );
+      if (res.height > tip) return;
+      const cur = await loadCursor();
+      const prevTs = cur.last_certified_timestamp_ms ?? 0;
+      if (res.minTimestampMs > prevTs) {
+        await persistCursor({
+          ...cur,
+          genesis_hash: genesisHash || cur.genesis_hash,
+          last_certified_timestamp_ms: res.minTimestampMs,
+        });
+      }
+    } catch {
+      // Best-effort during normal catchUp; reset verification fails closed in verifyFinalityCertificateForReset.
+    }
   }
 
   async function catchUp(): Promise<number> {
@@ -1569,6 +1748,7 @@ export function createIndexer(cfg: IndexerConfig) {
           }
         }
       }
+      await syncCertifiedTimestamp(genesisHash, tip);
       return curH;
     }).finally(() => {
       catchUpInFlight = null;
@@ -1608,7 +1788,11 @@ async function defaultRpcFetch<T>(rpcPath: string, init?: RequestInit): Promise<
     ...(init?.body ? { "content-type": "application/json" } : {}),
     ...(RPC_API_KEY ? { "x-api-key": RPC_API_KEY } : {}),
   };
-  const res = await fetch(`${RPC_HTTP}${rpcPath}`, { ...init, headers });
+  const res = await fetch(`${RPC_HTTP}${rpcPath}`, {
+    ...init,
+    headers,
+    signal: init?.signal ?? AbortSignal.timeout(DEFAULT_RPC_TIMEOUT_MS),
+  });
   if (!res.ok) throw new Error(`RPC ${rpcPath} HTTP ${res.status}`);
   return (await res.json()) as T;
 }
@@ -1696,8 +1880,10 @@ if (isMain) {
   defaultIndexer
     .catchUp()
     .catch((err) => console.warn("[index-worker] initial catchUp warning:", err.message))
-    .then(() =>
-      defaultIndexer
+    .finally(() => {
+      startWsLoop();
+      // Run initial LIVE-007 reconcile asynchronously in the background so WS ingestion starts immediately
+      void defaultIndexer
         .reconcileMissingContractCode()
         .then((r) => {
           if (r.missing > 0) {
@@ -1706,7 +1892,6 @@ if (isMain) {
             );
           }
         })
-        .catch((err) => console.warn("[index-worker] initial code reconcile warning:", err.message))
-    )
-    .finally(() => startWsLoop());
+        .catch((err) => console.warn("[index-worker] initial code reconcile warning:", err.message));
+    });
 }

@@ -343,6 +343,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 <li><Link to={netPath("/developers")} className="hover:text-[#111113] dark:hover:text-white">API and MCP Docs</Link></li>
                 <li><a href="https://github.com/grexie/fortscan" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortscan GitHub</a></li>
                 <li><a href="https://github.com/grexie/fortitude" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortitude GitHub</a></li>
+                <li><a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#111113] dark:hover:text-white">Support</a></li>
               </ul>
             </div>
           </div>

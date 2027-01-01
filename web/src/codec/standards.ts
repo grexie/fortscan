@@ -867,6 +867,22 @@ export function normalizeVerifiedAbi(
     if (entry.signature !== undefined && entry.signature !== null && typeof entry.signature !== "string") {
       continue;
     }
+    if (entry.kind !== undefined && entry.kind !== null && typeof entry.kind !== "string") {
+      continue;
+    }
+    if (entry.type !== undefined && entry.type !== null && typeof entry.type !== "string") {
+      continue;
+    }
+    if (entry.mutability !== undefined && entry.mutability !== null && typeof entry.mutability !== "string") {
+      continue;
+    }
+    if (
+      entry.stateMutability !== undefined &&
+      entry.stateMutability !== null &&
+      typeof entry.stateMutability !== "string"
+    ) {
+      continue;
+    }
     if (entry.inputs !== undefined && !Array.isArray(entry.inputs)) {
       continue;
     }
@@ -874,8 +890,19 @@ export function normalizeVerifiedAbi(
       continue;
     }
 
-    const kindRaw = typeof entry.kind === "string" ? entry.kind : typeof entry.type === "string" ? entry.type : "function";
-    const kind = kindRaw.toLowerCase();
+    // FORTSCAN-006: Align with solid-app validator — reject conflicting `kind` (forc ABI) vs `type` (Solidity ABI)
+    const kindOpt =
+      typeof entry.kind === "string" && entry.kind.trim() !== ""
+        ? entry.kind.trim().toLowerCase()
+        : undefined;
+    const typeOpt =
+      typeof entry.type === "string" && entry.type.trim() !== ""
+        ? entry.type.trim().toLowerCase()
+        : undefined;
+    if (kindOpt && typeOpt && kindOpt !== typeOpt) {
+      continue;
+    }
+    const kind = kindOpt ?? typeOpt ?? "function";
     const name = typeof entry.name === "string" ? entry.name.trim() : "";
     if (!name || name === "init" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
     if (
@@ -888,13 +915,18 @@ export function normalizeVerifiedAbi(
       continue;
     }
 
-    const rawMut = (
-      typeof entry.mutability === "string"
-        ? entry.mutability
-        : typeof entry.stateMutability === "string"
-          ? entry.stateMutability
-          : "nonpayable"
-    ).toLowerCase();
+    const mutOpt =
+      typeof entry.mutability === "string" && entry.mutability.trim() !== ""
+        ? entry.mutability.trim().toLowerCase()
+        : undefined;
+    const stateMutOpt =
+      typeof entry.stateMutability === "string" && entry.stateMutability.trim() !== ""
+        ? entry.stateMutability.trim().toLowerCase()
+        : undefined;
+    if (mutOpt && stateMutOpt && mutOpt !== stateMutOpt) {
+      continue;
+    }
+    const rawMut = mutOpt ?? stateMutOpt ?? "nonpayable";
     let mutability: AbiMethod["mutability"];
     if (kind === "shielded_function" || rawMut === "shielded") {
       mutability = "shielded";
@@ -915,6 +947,11 @@ export function normalizeVerifiedAbi(
         break;
       }
       const isPriv = inp.private === true;
+      // FORTSCAN-006: Non-shielded functions MUST NOT mark inputs as `private: true`
+      if (isPriv && mutability !== "shielded") {
+        invalidIo = true;
+        break;
+      }
       const canonTy = isPriv ? canonicalizeType(inp.type) : parseCanonicalFip4Type(inp.type);
       if (!canonTy) {
         invalidIo = true;
@@ -974,10 +1011,14 @@ export function normalizeVerifiedAbi(
       sig = isShielded && !hasExplicitProofArg ? expectedWithProof : expectedDirect;
     }
 
-    // FORTSCAN-002: cryptographically verify declared ABI selector against SHA3-256(canonical_sig)
+    // FORTSCAN-002 / FORTSCAN-006: strictly verify declared ABI selector against SHA3-256(canonical_sig)
     const computedSelector = fip4SelectorHex(sig);
-    if (entry.selector) {
-      const declaredSelector = `0x${entry.selector.trim().replace(/^0x/i, "").toLowerCase()}`;
+    if (entry.selector !== undefined && entry.selector !== null) {
+      const rawSel = entry.selector.trim();
+      if (!/^(?:0x)?[0-9a-fA-F]{8}$/.test(rawSel)) {
+        continue;
+      }
+      const declaredSelector = `0x${rawSel.replace(/^0x/i, "").toLowerCase()}`;
       if (declaredSelector !== computedSelector) {
         // Reject spoofed/poisoned ABI entry whose selector disagrees with its signature
         continue;

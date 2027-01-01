@@ -17,55 +17,122 @@ const ALLOWED_QUERY_PARAMS = new Set([
 const SENSITIVE_PATH_SEGMENT_PATTERNS: RegExp[] = [
   /^0x[0-9a-fA-F]{16,}$/,
   /^fort1[a-z0-9]{20,}$/,
-  /^forts[123]:[A-Za-z0-9_-]+$/,
+  /^forts(?:k|[123]):[A-Za-z0-9_-]+$/,
   /^[0-9a-fA-F]{64}$/,
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
-  /^(?:dep_|bun_|fcid_|fac_|fs_(?:live|tmp|mcp|sess)_|cb_|ph[a-z]_)[A-Za-z0-9_-]+$/,
+  /^(?:dep_|bun_|fcid_|fac_|fs_(?:live|tmp|mcp|sess)_|gc_|gma_|sh_(?:live|test|tmp)_|cb_|ph[a-z]_)[A-Za-z0-9_-]+$/,
 ];
 
 const SENSITIVE_OBJECT_KEY_RE =
-  /^(?:password|passwd|pwd|secret|api_?key|x[-_]api[-_]key|token|access_?token|refresh_?token|id_?token|auth|authorization|sig|signature|private_?key|signing_?key|viewing_?key|viewing_?dk|spend_?key|spend_?sk|seed(?:_?phrase)?|mnemonic|passkey|credential|credentials|client_?secret|callback_?secret|cookie|set[-_]cookie|jwt|bearer|caller_?tag(?:_?hex)?|callerTag|rawHex|compiledWasmBase64|compiled_wasm_base64)$/i;
+  /^(?:password|passwd|pwd|secret|api_?key|x[-_]api[-_]key|token|access_?token|refresh_?token|id_?token|auth|authorization|sig|signature|private_?key|priv_?key|privkey|secret_?key|signing_?key|viewing_?key|viewing_?dk|spend_?key|spend_?sk|seed(?:_?phrase)?|recovery_?phrase|mnemonic|bip39|passkey|credential|credentials|client_?secret|callback_?secret|cookie|set[-_]cookie|jwt|bearer|caller_?tag(?:_?hex)?|callerTag|rawHex|compiledWasmBase64|compiled_wasm_base64)$/i;
+
+// Words guaranteed NOT to appear in the official BIP-39 English 2048-word list, used to avoid
+// false positives on normal lowercase diagnostic sentences while scrubbing bare 12..24-word seeds.
+const NON_BIP39_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "not",
+  "are",
+  "was",
+  "were",
+  "been",
+  "has",
+  "had",
+  "have",
+  "does",
+  "did",
+  "will",
+  "would",
+  "could",
+  "should",
+  "into",
+  "your",
+  "their",
+  "failed",
+  "invalid",
+  "missing",
+  "request",
+  "response",
+  "status",
+  "timeout",
+  "server",
+  "client",
+  "contract",
+  "http",
+  "json",
+  "null",
+  "false",
+  "undefined",
+  "cannot",
+]);
+
+const BIP39_CANDIDATE_RE =
+  /(?:^|(?<=[\s"'`(\[{:=,]))([a-z]{3,8}(?:\s+[a-z]{3,8}){11,})(?=$|[\s"'`)\]}.,;!?])/g;
+
+function scrubBip39Phrases(input: string): string {
+  return input.replace(BIP39_CANDIDATE_RE, (match) => {
+    const words = match.trim().split(/\s+/);
+    if (words.length < 12) return match;
+    if (words.some((w) => NON_BIP39_STOPWORDS.has(w))) return match;
+    return REDACTED;
+  });
+}
 
 function scrubRawStringsBeforeUrl(input: string): string {
-  return input
-    .replace(/forts[123]:[A-Za-z0-9_-]{8,}/g, REDACTED)
-    .replace(/fort1[a-z0-9]{20,}/g, REDACTED)
-    .replace(/0x[0-9a-fA-F]{16,}/g, REDACTED)
-    .replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])/g, REDACTED)
-    .replace(/\bwc:[^\s"']+/g, REDACTED)
-    .replace(/\bph[a-z]_[A-Za-z0-9_-]{12,}/g, REDACTED)
-    .replace(/\b(?:fs_(?:live|tmp|mcp|sess)|cb)_[A-Za-z0-9_-]{6,}/g, REDACTED)
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${REDACTED}`)
-    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, REDACTED)
-    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, REDACTED)
-    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, REDACTED)
-    .replace(
-      /\b(?:\d{4}[-\s]?){3}\d{1,7}\b|\b\d{13,19}\b/g,
-      (m) => {
-        const digits = m.replace(/\D/g, "");
-        return digits.length >= 13 && digits.length <= 19 ? REDACTED : m;
-      },
-    )
-    .replace(
-      /(?<![0-9.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![0-9.])/g,
-      REDACTED,
-    )
-    .replace(/\[[0-9a-fA-F:.]*:[0-9a-fA-F:.]*\]/g, `[${REDACTED}]`)
-    .replace(
-      /(?<![A-Za-z0-9:])(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{0,4}(?![A-Za-z0-9:])/g,
-      REDACTED,
-    )
-    .replace(
-      /(?<![A-Za-z0-9:])::(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{0,4}(?![A-Za-z0-9:])/g,
-      REDACTED,
-    )
-    .replace(
-      /(?:^|(?<=[\s:=("']))(?:\+\d[\d\s().-]{7,}\d|(?:\(\d{3}\)|\d{3})[-.]\d{3}[-.]\d{4})(?=$|[\s,;)"'])/g,
-      (m) => {
-        const digits = m.replace(/\D/g, "");
-        return digits.length >= 8 && digits.length <= 15 ? REDACTED : m;
-      },
-    );
+  return scrubBip39Phrases(
+    input
+      .replace(
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi,
+        REDACTED,
+      )
+      .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/gi, REDACTED)
+      .replace(/\bAGE-SECRET-KEY-[A-Z0-9]{20,}\b/g, REDACTED)
+      .replace(/\bnsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}\b/g, REDACTED)
+      .replace(/forts(?:k|[123]):[A-Za-z0-9_-]{8,}/g, REDACTED)
+      .replace(/fort1[a-z0-9]{20,}/g, REDACTED)
+      .replace(/0x[0-9a-fA-F]{16,}/g, REDACTED)
+      .replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])/g, REDACTED)
+      .replace(/\bwc:[^\s"']+/g, REDACTED)
+      .replace(/\bph[a-z]_[A-Za-z0-9_-]{12,}/g, REDACTED)
+      .replace(/\b(?:fs_(?:live|tmp|mcp|sess)|sh_(?:live|test|tmp)|gc|gma|cb)_[A-Za-z0-9_-]{4,}/g, REDACTED)
+      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED)
+      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${REDACTED}`)
+      .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, REDACTED)
+      .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, REDACTED)
+      .replace(/\b\d{3}-\d{2}-\d{4}\b/g, REDACTED)
+      .replace(
+        /\b(?:\d{4}[-\s]?){3}\d{1,7}\b|\b\d{13,19}\b/g,
+        (m) => {
+          const digits = m.replace(/\D/g, "");
+          return digits.length >= 13 && digits.length <= 19 ? REDACTED : m;
+        },
+      )
+      .replace(
+        /(?<![0-9.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![0-9.])/g,
+        REDACTED,
+      )
+      .replace(/\[[0-9a-fA-F:.]*:[0-9a-fA-F:.]*\]/g, `[${REDACTED}]`)
+      .replace(
+        /(?<![A-Za-z0-9:])(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{0,4}(?![A-Za-z0-9:])/g,
+        REDACTED,
+      )
+      .replace(
+        /(?<![A-Za-z0-9:])::(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{0,4}(?![A-Za-z0-9:])/g,
+        REDACTED,
+      )
+      .replace(
+        /(?:^|(?<=[\s:=("']))(?:\+\d[\d\s().-]{7,}\d|(?:\(\d{3}\)|\d{3})[-.]\d{3}[-.]\d{4})(?=$|[\s,;)"'])/g,
+        (m) => {
+          const digits = m.replace(/\D/g, "");
+          return digits.length >= 8 && digits.length <= 15 ? REDACTED : m;
+        },
+      ),
+  );
 }
 
 export function sanitizePathname(pathname: string): string {
@@ -135,7 +202,7 @@ export function sanitizeUrlString(raw: string): string {
 }
 
 const KV_SECRET_RE =
-  /((?:^|[\s,{;(]))(["']?)(password|passwd|pwd|secret|api_?key|x[-_]api[-_]key|token|access_?token|refresh_?token|id_?token|auth|authorization|sig|signature|private_?key|signing_?key|viewing_?key|viewing_?dk|spend_?key|spend_?sk|seed(?:_?phrase)?|mnemonic|passkey|credential|credentials|client_?secret|callback_?secret|cookie|set[-_]cookie|jwt|bearer)\2(\s*[:=]\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|[^\s,;)}\]&]+)/gi;
+  /((?:^|[\s,{;(]))(["']?)(password|passwd|pwd|secret|api_?key|x[-_]api[-_]key|token|access_?token|refresh_?token|id_?token|auth|authorization|sig|signature|private_?key|priv_?key|privkey|secret_?key|signing_?key|viewing_?key|viewing_?dk|spend_?key|spend_?sk|seed(?:_?phrase)?|recovery_?phrase|mnemonic|bip39|passkey|credential|credentials|client_?secret|callback_?secret|cookie|set[-_]cookie|jwt|bearer)\2(\s*[:=]\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|[^\s,;)}\]&]+)/gi;
 
 export function redactSensitiveText(input: string): string {
   if (!input) return input;
@@ -243,9 +310,44 @@ export function sanitizeConsoleArg(
   return out;
 }
 
-type ConsoleMethodName = "log" | "info" | "debug" | "warn" | "error";
+type ConsoleMethodName =
+  | "log"
+  | "info"
+  | "debug"
+  | "warn"
+  | "error"
+  | "trace"
+  | "dir"
+  | "dirxml"
+  | "table"
+  | "group"
+  | "groupCollapsed"
+  | "assert"
+  | "count"
+  | "countReset"
+  | "time"
+  | "timeLog"
+  | "timeEnd";
 
-const CONSOLE_METHODS: ConsoleMethodName[] = ["log", "info", "debug", "warn", "error"];
+export const WRAPPED_CONSOLE_METHODS: readonly ConsoleMethodName[] = [
+  "log",
+  "info",
+  "debug",
+  "warn",
+  "error",
+  "trace",
+  "dir",
+  "dirxml",
+  "table",
+  "group",
+  "groupCollapsed",
+  "assert",
+  "count",
+  "countReset",
+  "time",
+  "timeLog",
+  "timeEnd",
+];
 
 interface WrappedConsoleRecord {
   [CONSOLE_WRAPPED]?: {
@@ -262,21 +364,33 @@ export function installConsoleSanitizer(
   }
 
   const originals: Partial<Record<ConsoleMethodName, (...args: unknown[]) => void>> = {};
-  for (const method of CONSOLE_METHODS) {
+  for (const method of WRAPPED_CONSOLE_METHODS) {
     const orig = targetConsole[method];
     if (typeof orig !== "function") continue;
-    originals[method] = orig.bind(targetConsole);
-    targetConsole[method] = (...args: unknown[]) => {
-      const sanitizedArgs = args.map((arg) => sanitizeConsoleArg(arg));
-      originals[method]!(...sanitizedArgs);
-    };
+    originals[method] = (orig as (...args: unknown[]) => void).bind(targetConsole);
+    if (method === "assert") {
+      (targetConsole as unknown as Record<string, (...args: unknown[]) => void>)[method] = (
+        condition?: unknown,
+        ...rest: unknown[]
+      ) => {
+        const sanitizedRest = rest.map((arg) => sanitizeConsoleArg(arg));
+        originals[method]!(Boolean(condition), ...sanitizedRest);
+      };
+    } else {
+      (targetConsole as unknown as Record<string, (...args: unknown[]) => void>)[method] = (
+        ...args: unknown[]
+      ) => {
+        const sanitizedArgs = args.map((arg) => sanitizeConsoleArg(arg));
+        originals[method]!(...sanitizedArgs);
+      };
+    }
   }
 
   const restore = () => {
-    for (const method of CONSOLE_METHODS) {
+    for (const method of WRAPPED_CONSOLE_METHODS) {
       const orig = originals[method];
       if (orig) {
-        targetConsole[method] = orig;
+        (targetConsole as unknown as Record<string, (...args: unknown[]) => void>)[method] = orig;
       }
     }
     delete rec[CONSOLE_WRAPPED];

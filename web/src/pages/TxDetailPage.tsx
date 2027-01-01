@@ -451,7 +451,7 @@ export const TxDetailPage: React.FC = () => {
 
           <div className="fs-card p-4">
             <div className="mb-3 text-[13px] font-semibold text-[#111113] dark:text-white">
-              Output Commitments &amp; 1,268B EncryptedNotes ({shielded?.output_commitments.length ?? 0})
+              Output Commitments &amp; 1,813 B EncryptedNotes ({shielded?.output_commitments.length ?? 0})
             </div>
             <div className="space-y-2">
               {!shielded?.output_commitments.length ? (

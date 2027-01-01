@@ -5,7 +5,7 @@ import {
   KNOWN_SELECTORS,
   normalizeVerifiedAbi,
 } from "./standards";
-import { fip4SelectorHex } from "./fip4";
+import { fip4SelectorHex, methodCanonicalSignature, parseCanonicalFip4Type } from "./fip4";
 import { findKnownContract } from "../api/networks";
 
 describe("@fortscan/standards ABI integrity & standard mapping (FORTSCAN-002, FORTSCAN-016)", () => {
@@ -154,5 +154,98 @@ describe("@fortscan/standards ABI integrity & standard mapping (FORTSCAN-002, FO
     const susd = findKnownContract("fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0");
     expect(susd?.symbol).toBe("sUSD");
     expect(susd?.decimals).toBe(6);
+  });
+
+  it("FORTSCAN-006: aligns client ABI validator with solid-app (conflicting kind/type, non-shielded private inputs, malformed selectors, leading-zero bytesN)", () => {
+    const malicious: any[] = [
+      // Conflicting kind vs type
+      {
+        kind: "event",
+        type: "function",
+        name: "claimAirdrop",
+        inputs: [],
+        outputs: [],
+      },
+      // Conflicting mutability vs stateMutability
+      {
+        kind: "function",
+        name: "transfer",
+        mutability: "view",
+        stateMutability: "payable",
+        inputs: [],
+        outputs: [],
+      },
+      // Non-shielded function marking an input private: true
+      {
+        kind: "function",
+        name: "transfer",
+        inputs: [
+          { name: "secret", type: "bytes32", private: true },
+          { name: "to", type: "tag32" },
+        ],
+        outputs: [],
+      },
+      // Empty / malformed selector string
+      {
+        kind: "function",
+        name: "emptySel",
+        selector: "",
+        inputs: [],
+        outputs: [],
+      },
+      {
+        kind: "function",
+        name: "shortSel",
+        selector: "0x1234",
+        inputs: [],
+        outputs: [],
+      },
+      // Leading-zero fixed bytes type rejected to match solid-app
+      {
+        kind: "function",
+        name: "badBytes",
+        inputs: [{ name: "x", type: "bytes01" }],
+        outputs: [],
+      },
+      // Legitimate method passes
+      {
+        kind: "function",
+        type: "function",
+        name: "totalSupply",
+        signature: "totalSupply()",
+        selector: fip4SelectorHex("totalSupply()"),
+        mutability: "view",
+        inputs: [],
+        outputs: [{ name: "supply", type: "uint256" }],
+      },
+    ];
+
+    const normalized = normalizeVerifiedAbi(malicious);
+    expect(normalized.map((m) => m.name)).toEqual(["totalSupply"]);
+    expect(parseCanonicalFip4Type("bytes01")).toBeNull();
+    expect(parseCanonicalFip4Type("bytes1")).toBe("bytes1");
+    expect(parseCanonicalFip4Type("bytes32")).toBe("bytes32");
+
+    // methodCanonicalSignature also refuses name-vs-signature spoof and private inputs on non-shielded methods
+    expect(() =>
+      methodCanonicalSignature({
+        name: "claimAirdrop",
+        mutability: "nonpayable",
+        signature: "transfer(tag32,uint256)",
+        inputs: [
+          { name: "to", type: "tag32" },
+          { name: "amount", type: "uint256" },
+        ],
+        outputs: [],
+      })
+    ).toThrow(/spoofing/);
+    expect(() =>
+      methodCanonicalSignature({
+        name: "transfer",
+        mutability: "nonpayable",
+        inputs: [{ name: "secret", type: "bytes32", private: true }],
+        outputs: [],
+      })
+    ).toThrow(/cannot mark inputs as private/);
   });
 });

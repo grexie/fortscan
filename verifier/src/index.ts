@@ -19,7 +19,7 @@
 
 import http from "node:http";
 import fs from "node:fs/promises";
-import { createReadStream, readFileSync } from "node:fs";
+import { constants as fsConstants, createReadStream, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -37,6 +37,14 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const MIN_AUTH_TOKEN_BYTES = 32;
 const MAX_SOURCE_FILES = 64;
 const MAX_TOTAL_SOURCE_BYTES = 1_500_000;
+export const MAX_ARTIFACT_BYTES = 8 * 1024 * 1024; // 8 MiB per compiled output file (FORTSCAN-002)
+export const MAX_OUTDIR_BYTES = 16 * 1024 * 1024; // 16 MiB total cap across outDir (AWS-001)
+const MAX_OUTDIR_ENTRIES = 32;
+export const SANDBOX_TMPFS_BYTES = 32 * 1024 * 1024; // 32 MiB bounded /tmp inside bwrap
+export const SANDBOX_RLIMIT_AS_BYTES = 1024 * 1024 * 1024; // 1 GiB virtual memory limit
+export const SANDBOX_RLIMIT_FSIZE_BYTES = 16 * 1024 * 1024; // 16 MiB max single file write
+export const SANDBOX_RLIMIT_NPROC = 32;
+export const SANDBOX_RLIMIT_CPU_SECS = 30;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
 export const DEFAULT_FORC_VERSION = "v0.9.0";
 
@@ -80,9 +88,10 @@ export interface VerifierDeps {
   sourcesPrefix: string;
   forcBins: Record<string, string>;
   defaultForcVersion: string;
-  useBwrap: boolean;
   maxConcurrentCompiles: number;
   safePathEnv: string;
+  /** Optional override for prlimit binary path (defaults to `/usr/bin/prlimit` when present, else `ulimit` shell wrapper). */
+  prlimitBin?: string | null;
   fetchFn?: typeof fetch;
   execForcFn?: (
     bin: string,
@@ -387,10 +396,153 @@ export function buildScrubbedForcEnv(outDir: string, safePathEnv: string): NodeJ
   return {
     PATH: safePathEnv,
     HOME: outDir,
-    TMPDIR: outDir,
+    TMPDIR: "/tmp",
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
+    RAYON_NUM_THREADS: "1",
+    TOKIO_WORKER_THREADS: "1",
   };
+}
+
+/**
+ * Builds Bubblewrap (`bwrap --unshare-all`) arguments with bounded `/tmp` tmpfs and resource
+ * limits (`prlimit --as --fsize --nproc=32 --cpu` when available, falling back to POSIX `ulimit`
+ * inside `/bin/sh`) so compiler execution is unconditionally sandboxed (`AWS-001`).
+ */
+export function buildBwrapCommandArgs(opts: {
+  srcDir?: string;
+  outDir?: string;
+  forcBin: string;
+  forcArgs: string[];
+  prlimitBin?: string | null;
+}): string[] {
+  const bwrapArgs: string[] = [
+    "--unshare-all",
+    "--die-with-parent",
+    "--new-session",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind",
+    "/lib",
+    "/lib",
+    "--ro-bind-try",
+    "/lib64",
+    "/lib64",
+    "--ro-bind-try",
+    "/bin",
+    "/bin",
+    "--size",
+    String(SANDBOX_TMPFS_BYTES),
+    "--tmpfs",
+    "/tmp",
+  ];
+  if (opts.srcDir) {
+    bwrapArgs.push("--ro-bind", opts.srcDir, opts.srcDir);
+  }
+  if (opts.outDir) {
+    bwrapArgs.push("--bind", opts.outDir, opts.outDir);
+  }
+  bwrapArgs.push("--");
+
+  const resolvedPrlimit =
+    opts.prlimitBin !== undefined
+      ? opts.prlimitBin
+      : existsSync("/usr/bin/prlimit")
+        ? "/usr/bin/prlimit"
+        : null;
+
+  if (resolvedPrlimit) {
+    bwrapArgs.push(
+      resolvedPrlimit,
+      `--as=${SANDBOX_RLIMIT_AS_BYTES}`,
+      `--fsize=${SANDBOX_RLIMIT_FSIZE_BYTES}`,
+      `--nproc=${SANDBOX_RLIMIT_NPROC}`,
+      `--cpu=${SANDBOX_RLIMIT_CPU_SECS}`,
+      "--",
+      opts.forcBin,
+      ...opts.forcArgs
+    );
+  } else {
+    const asKb = Math.floor(SANDBOX_RLIMIT_AS_BYTES / 1024);
+    const fsizeBlocks = Math.floor(SANDBOX_RLIMIT_FSIZE_BYTES / 512);
+    const ulimitScript =
+      `ulimit -v ${asKb} 2>/dev/null || true; ` +
+      `ulimit -f ${fsizeBlocks} 2>/dev/null || true; ` +
+      `ulimit -u ${SANDBOX_RLIMIT_NPROC} 2>/dev/null || ulimit -p ${SANDBOX_RLIMIT_NPROC} 2>/dev/null || true; ` +
+      `ulimit -t ${SANDBOX_RLIMIT_CPU_SECS} 2>/dev/null || true; ` +
+      `exec "$@"`;
+    bwrapArgs.push("/bin/sh", "-c", ulimitScript, "_", opts.forcBin, ...opts.forcArgs);
+  }
+
+  return bwrapArgs;
+}
+
+/**
+ * Opens an artifact in `outDir` atomically with `O_RDONLY | O_NOFOLLOW` (blocking symlink escapes),
+ * verifies `fh.stat()` is a regular file within `maxBytes`, and reads bounded bytes directly from
+ * the verified file descriptor (`FORTSCAN-002`).
+ */
+export async function readVerifiedOutputFile(
+  filePath: string,
+  maxBytes = MAX_ARTIFACT_BYTES
+): Promise<Buffer> {
+  const fh = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error("Compiled output artifact is not a regular file");
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`Compiled output artifact exceeds ${maxBytes} byte limit`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(`Compiled output artifact exceeds ${maxBytes} byte limit`);
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Audits `outDir` after compilation using `lstat` (never following symlinks) to enforce bounded
+ * entry count, total disk footprint, and reject any symlink planted in `outDir` (`FORTSCAN-002`, `AWS-001`).
+ */
+export async function validateOutDirBounds(
+  outDir: string,
+  maxTotalBytes = MAX_OUTDIR_BYTES,
+  maxEntries = MAX_OUTDIR_ENTRIES
+): Promise<void> {
+  const entries = await fs.readdir(outDir);
+  if (entries.length > maxEntries) {
+    throw new Error("Compiler output directory exceeded entry limit");
+  }
+  let totalBytes = 0;
+  for (const name of entries) {
+    const full = path.join(outDir, name);
+    const st = await fs.lstat(full);
+    if (st.isSymbolicLink()) {
+      throw new Error("Symlink detected in compiler output directory");
+    }
+    if (st.isFile()) {
+      totalBytes += st.size;
+      if (totalBytes > maxTotalBytes) {
+        throw new Error("Compiler output directory exceeded total size limit");
+      }
+    }
+  }
 }
 
 class Semaphore {
@@ -643,44 +795,19 @@ export function createVerifyHandler(deps: VerifierDeps) {
       }
 
       try {
-        if (deps.useBwrap) {
-          const bwrapArgs = [
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind",
-            srcDir,
-            srcDir,
-            "--bind",
-            outDir,
-            outDir,
-            "--",
-            forcBin,
-            ...forcArgs,
-          ];
-          await execFn("bwrap", bwrapArgs, {
-            cwd: srcDir,
-            env: scrubbedEnv,
-            timeout: 30_000,
-            maxBuffer: 4 * 1024 * 1024,
-          });
-        } else {
-          await execFn(forcBin, forcArgs, {
-            cwd: srcDir,
-            env: scrubbedEnv,
-            timeout: 30_000,
-            maxBuffer: 4 * 1024 * 1024,
-          });
-        }
+        const bwrapArgs = buildBwrapCommandArgs({
+          srcDir,
+          outDir,
+          forcBin,
+          forcArgs,
+          prlimitBin: deps.prlimitBin,
+        });
+        await execFn("bwrap", bwrapArgs, {
+          cwd: srcDir,
+          env: scrubbedEnv,
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
       } catch (err: any) {
         return {
           status: 400,
@@ -691,7 +818,30 @@ export function createVerifyHandler(deps: VerifierDeps) {
         };
       }
 
-      const compiledBytes = await fs.readFile(outWasm);
+      try {
+        await validateOutDirBounds(outDir);
+      } catch {
+        return {
+          status: 500,
+          payload: {
+            verified: false,
+            error: "Compiler output directory failed safety validation (unexpected symlink or size limit exceeded).",
+          },
+        };
+      }
+
+      let compiledBytes: Buffer;
+      try {
+        compiledBytes = await readVerifiedOutputFile(outWasm);
+      } catch {
+        return {
+          status: 500,
+          payload: {
+            verified: false,
+            error: "Failed to read compiled bytecode artifact (must be a regular file within size limit).",
+          },
+        };
+      }
       const componentBytes = extractComponentBytes(compiledBytes);
       const compiledHash = crypto.createHash("sha3-256").update(componentBytes).digest("hex");
 
@@ -713,31 +863,55 @@ export function createVerifyHandler(deps: VerifierDeps) {
 
       let abi: unknown;
       try {
-        const rawAbi = await fs.readFile(outAbi, "utf8");
+        const rawAbi = (await readVerifiedOutputFile(outAbi)).toString("utf8");
         abi = JSON.parse(rawAbi);
-        if (!abi || (typeof abi !== "object")) {
-          throw new Error("ABI JSON must be an array or object");
+        if (!abi || typeof abi !== "object") {
+          throw new Error("invalid");
         }
-      } catch (err: any) {
+      } catch {
+        // FORTSCAN-002: NEVER reflect raw JSON.parse error messages (prevents file-content info-leak oracle)
         return {
           status: 500,
           payload: {
             verified: false,
-            error: `Failed to parse compiled ABI output: ${err?.message || "invalid JSON"}`,
+            error: "Failed to parse compiled ABI output: invalid or unreadable JSON artifact.",
           },
         };
       }
-      const layout =
-        storageTarget === "slots"
-          ? await fs
-              .readFile(outLayout, "utf8")
-              .then((s) => JSON.parse(s))
-              .catch(() => undefined)
-          : undefined;
-      const l2Circuits = await fs
-        .readFile(outCircuits, "utf8")
-        .then((s) => JSON.parse(s))
-        .catch(() => undefined);
+
+      let layout: unknown = undefined;
+      if (storageTarget === "slots") {
+        try {
+          const rawLayout = (await readVerifiedOutputFile(outLayout)).toString("utf8");
+          layout = JSON.parse(rawLayout);
+        } catch (err: any) {
+          if (err?.code !== "ENOENT") {
+            return {
+              status: 500,
+              payload: {
+                verified: false,
+                error: "Failed to read compiled layout output: invalid or unreadable JSON artifact.",
+              },
+            };
+          }
+        }
+      }
+
+      let l2Circuits: unknown = undefined;
+      try {
+        const rawCircuits = (await readVerifiedOutputFile(outCircuits)).toString("utf8");
+        l2Circuits = JSON.parse(rawCircuits);
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") {
+          return {
+            status: 500,
+            payload: {
+              verified: false,
+              error: "Failed to read compiled circuits output: invalid or unreadable JSON artifact.",
+            },
+          };
+        }
+      }
       const verifiedAt = new Date().toISOString();
       const rawVerifiedBy = String(body.verifiedBy ?? body.verified_by ?? "").trim().slice(0, 64);
       const verifiedBy = rawVerifiedBy || undefined;
@@ -922,7 +1096,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
         version: deps.defaultForcVersion,
         default_forc_version: deps.defaultForcVersion,
         supported_forc_versions: Object.keys(deps.forcBins),
-        sandbox: deps.useBwrap ? "bwrap" : "unsandboxed",
+        sandbox: "bwrap",
       });
     }
     if (req.method === "POST" && req.url === "/verify") {
@@ -1053,8 +1227,6 @@ if (isMain) {
     sourcesPrefix: (process.env.SOURCES_S3_PREFIX || "sources").replace(/^\/|\/$/g, ""),
     forcBins: parseForcBinMap(),
     defaultForcVersion: process.env.DEFAULT_FORC_VERSION || DEFAULT_FORC_VERSION,
-    // Default Bubblewrap sandboxing ON (fail-safe); opt-out only via explicit VERIFIER_ALLOW_UNSANDBOXED=1
-    useBwrap: process.env.VERIFIER_ALLOW_UNSANDBOXED !== "1",
     maxConcurrentCompiles: Number(process.env.MAX_CONCURRENT_COMPILES || "2"),
     safePathEnv: process.env.FORC_SAFE_PATH || "/usr/local/bin:/usr/bin:/bin",
     getVerifiedSourceFn: async (TableName, address) => {
@@ -1150,48 +1322,33 @@ if (isMain) {
 
   const server = createVerifierServer(AUTH_TOKEN, deps);
   (async () => {
-    if (deps.useBwrap) {
-      const defaultBin = deps.forcBins[deps.defaultForcVersion] || Object.values(deps.forcBins)[0];
-      try {
-        const res = await execFileAsync(
-          "bwrap",
-          [
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--",
-            defaultBin,
-            "--version",
-          ],
-          {
-            env: { PATH: deps.safePathEnv, LANG: "C.UTF-8" },
-            timeout: 10_000,
-          }
-        );
-        console.log(
-          `[fortscan-verifier] Bubblewrap sandbox self-test OK (${String(res.stdout || "").trim()})`
-        );
-      } catch (err: any) {
-        console.error(
-          `[fortscan-verifier] FATAL: Bubblewrap sandbox self-test failed; refusing to start unsandboxed:`,
-          err?.stderr || err?.message || err
-        );
-        process.exit(1);
-      }
+    // AWS-001: Bubblewrap sandboxing is unconditionally required; fail closed if self-test fails.
+    const defaultBin = deps.forcBins[deps.defaultForcVersion] || Object.values(deps.forcBins)[0];
+    try {
+      const res = await execFileAsync(
+        "bwrap",
+        buildBwrapCommandArgs({
+          forcBin: defaultBin,
+          forcArgs: ["--version"],
+          prlimitBin: deps.prlimitBin,
+        }),
+        {
+          env: { PATH: deps.safePathEnv, LANG: "C.UTF-8" },
+          timeout: 10_000,
+        }
+      );
+      console.log(
+        `[fortscan-verifier] Bubblewrap sandbox self-test OK (${String(res.stdout || "").trim()})`
+      );
+    } catch (err: any) {
+      console.error(
+        `[fortscan-verifier] FATAL: Bubblewrap sandbox self-test failed; refusing to start unsandboxed:`,
+        err?.stderr || err?.message || err
+      );
+      process.exit(1);
     }
     server.listen(PORT, HOST, () => {
-      console.log(
-        `[fortscan-verifier] Listening on ${HOST}:${PORT} (sandbox=${deps.useBwrap ? "bwrap" : "unsandboxed"})`
-      );
+      console.log(`[fortscan-verifier] Listening on ${HOST}:${PORT} (sandbox=bwrap)`);
     });
   })();
 }

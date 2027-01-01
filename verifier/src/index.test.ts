@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildBwrapCommandArgs,
   buildScrubbedForcEnv,
   computeConsensusCodeHash,
   computeReachableFiles,
@@ -12,8 +14,14 @@ import {
   extractAndValidateImports,
   extractComponentBytes,
   isSafeRelFile,
+  MAX_ARTIFACT_BYTES,
   parseForcBinMap,
   parseForcVersionOutput,
+  readVerifiedOutputFile,
+  SANDBOX_RLIMIT_AS_BYTES,
+  SANDBOX_RLIMIT_FSIZE_BYTES,
+  SANDBOX_RLIMIT_NPROC,
+  SANDBOX_TMPFS_BYTES,
   verifyBearerToken,
   type VerifierDeps,
 } from "./index.js";
@@ -49,7 +57,6 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       sourcesPrefix: "sources",
       forcBins: { "v0.8.7": "forc" },
       defaultForcVersion: "v0.8.7",
-      useBwrap: false,
       maxConcurrentCompiles: 2,
       safePathEnv: "/usr/bin:/bin",
     } satisfies VerifierDeps;
@@ -143,6 +150,8 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
 
   it("isolates srcDir from outDir, rejects invalid chainId, drops unreferenced files, and enforces immutability", async () => {
     const expectedHash = computeConsensusCodeHash(FAKE_WASM);
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
     let capturedEnv: NodeJS.ProcessEnv | undefined;
     let capturedSrcDir = "";
     let capturedOutDir = "";
@@ -163,7 +172,6 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       sourcesPrefix: "sources",
       forcBins: { "v0.8.7": "/usr/local/bin/forc" },
       defaultForcVersion: "v0.8.7",
-      useBwrap: false,
       maxConcurrentCompiles: 2,
       safePathEnv: "/usr/bin:/bin",
       fetchFn: (async () =>
@@ -176,7 +184,9 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
         if (simulateRaceSkipPrecheck) return undefined;
         return storedItems.get(address);
       },
-      execForcFn: async (_bin, args, opts) => {
+      execForcFn: async (bin, args, opts) => {
+        capturedBin = bin;
+        capturedArgs = args;
         capturedEnv = opts.env;
         capturedSrcDir = opts.cwd;
         const outWasm = args[args.indexOf("-o") + 1];
@@ -247,6 +257,9 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(ok.payload.verified).toBe(true);
     expect(ok.payload.verification_level).toBe("reproducible_source_match");
     expect(ok.payload.code_hash).toBe(expectedHash);
+    expect(capturedBin).toBe("bwrap");
+    expect(capturedArgs).toContain("--unshare-all");
+    expect(capturedArgs).toContain("--tmpfs");
     expect(capturedSrcDir).not.toBe(capturedOutDir);
     expect(capturedEnv?.AWS_ACCESS_KEY_ID).toBeUndefined();
     expect(Object.keys(publishedBundle.files)).toEqual(["src/Main.for"]);
@@ -359,7 +372,6 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       sourcesPrefix: "sources",
       forcBins: multiMap,
       defaultForcVersion: DEFAULT_FORC_VERSION,
-      useBwrap: false,
       maxConcurrentCompiles: 2,
       safePathEnv: "/usr/bin:/bin",
       fetchFn: (async () =>
@@ -480,7 +492,6 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       sourcesPrefix: "sources",
       forcBins: { "v0.9.0": "/usr/local/bin/forc" },
       defaultForcVersion: "v0.9.0",
-      useBwrap: false,
       maxConcurrentCompiles: 2,
       safePathEnv: "/usr/bin:/bin",
       fetchFn: (async () =>
@@ -516,7 +527,6 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       sourcesPrefix: "sources",
       forcBins: { "v0.9.0": "/usr/local/bin/forc" },
       defaultForcVersion: "v0.9.0",
-      useBwrap: false,
       maxConcurrentCompiles: 2,
       safePathEnv: "/usr/bin:/bin",
       fetchFn: (async () =>
@@ -563,7 +573,8 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(tfVars).toContain('!endswith(trimspace(arn), ":root")');
     expect(tfMain).toContain('attribute_name = "ttl_epoch_s"');
     expect(tfMain).not.toContain('arn:aws:iam::${local.account_id}:root');
-    expect(tfMain).toContain('/sources/deploy-intents/*');
+    expect(tfMain).toContain('prefix = "sources/deploy-intents/"');
+    expect(tfMain).toContain('/sources/4314/*/bundle-*-*.json');
     expect(tfMain).not.toMatch(/Action\s*=\s*\[[^\]]*s3:DeleteObject[^\]]*\][^}]*\/sources\/\*/);
 
     expect(provSh).toContain("ttl_epoch_s");
@@ -583,13 +594,18 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
       for (const st of parsed.Statement) {
         if (st.Action.includes("s3:DeleteObject")) {
           const resList = Array.isArray(st.Resource) ? st.Resource : [st.Resource];
-          expect(resList.every((r) => r.endsWith("/sources/deploy-intents/*"))).toBe(true);
+          expect(
+            resList.every(
+              (r) =>
+                r.endsWith("/sources/4314/*/bundle-*-*.json") ||
+                r.endsWith("/sources/4134/*/bundle-*-*.json")
+            )
+          ).toBe(true);
         }
       }
     }
 
-    // CAN-001 / CAN-005: CloudFormation ECS template MUST NOT set VERIFIER_ALLOW_UNSANDBOXED
-    // or AssignPublicIp: ENABLED, and EC2 verifier hosts MUST enforce IMDSv2 hop=1 + encrypted EBS.
+    // CAN-001 / CAN-005 / AWS-001 / AWS-004: CloudFormation ECS template hardening & verifier runtime checks
     const cfn = await fs.readFile(path.join(deployDir, "cloudformation-ecs.yaml"), "utf8");
     expect(cfn).not.toContain("VERIFIER_ALLOW_UNSANDBOXED");
     expect(cfn).not.toContain("AssignPublicIp: ENABLED");
@@ -597,6 +613,175 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(cfn).toContain("HttpTokens: required");
     expect(cfn).toContain("HttpPutResponseHopLimit: 1");
     expect(cfn).toContain("Encrypted: true");
+    expect(cfn).toContain("echo ECS_AWSVPC_BLOCK_IMDS=true >> /etc/ecs/ecs.config");
+    expect(cfn).toMatch(/VerifierAuthToken:[\s\S]*?MinLength:\s*32/);
+    expect(cfn).toContain("VerifierAlbIngressCidr:");
+    expect(cfn).toContain("MinimumHealthyPercent: 50");
+    expect(cfn).toContain("/sources/4314/*/bundle-*-*.json");
+    expect(cfn).not.toContain("/sources/deploy-intents/*");
+
+    // AWS-001: Residual VERIFIER_ALLOW_UNSANDBOXED escape hatch MUST NOT exist in verifier runtime
+    const verifierSrc = await fs.readFile(path.resolve(import.meta.dirname, "index.ts"), "utf8");
+    expect(verifierSrc).not.toContain("VERIFIER_ALLOW_UNSANDBOXED");
+
+    // FORTSCAN-006: Dockerfiles MUST use npm ci with committed package-lock.json
+    const verifierDockerfile = await fs.readFile(
+      path.resolve(import.meta.dirname, "../Dockerfile"),
+      "utf8"
+    );
+    const workerDockerfile = await fs.readFile(
+      path.resolve(import.meta.dirname, "../../index-worker/Dockerfile"),
+      "utf8"
+    );
+    expect(verifierDockerfile).toContain("COPY package.json package-lock.json");
+    expect(verifierDockerfile).toMatch(/RUN npm ci\b/);
+    expect(verifierDockerfile).not.toMatch(/RUN npm install\b/);
+    expect(workerDockerfile).toContain("COPY package.json package-lock.json");
+    expect(workerDockerfile).toMatch(/RUN npm ci\b/);
+    expect(workerDockerfile).not.toMatch(/RUN npm install\b/);
+    await expect(
+      fs.stat(path.resolve(import.meta.dirname, "../package-lock.json"))
+    ).resolves.toBeDefined();
+    await expect(
+      fs.stat(path.resolve(import.meta.dirname, "../../index-worker/package-lock.json"))
+    ).resolves.toBeDefined();
+  });
+
+  it("FORTSCAN-002 & AWS-001: blocks outDir symlink escapes, enforces bounded artifact reads, sanitizes JSON errors, and applies bwrap resource limits", async () => {
+    // 1. bwrap command includes --tmpfs --size and prlimit / ulimit resource caps
+    const prlimitCmd = buildBwrapCommandArgs({
+      srcDir: "/tmp/s",
+      outDir: "/tmp/o",
+      forcBin: "/usr/local/bin/forc",
+      forcArgs: ["build", "Main.for"],
+      prlimitBin: "/usr/bin/prlimit",
+    });
+    expect(prlimitCmd).toContain("--unshare-all");
+    expect(prlimitCmd).toContain("--size");
+    expect(prlimitCmd).toContain(String(SANDBOX_TMPFS_BYTES));
+    expect(prlimitCmd).toContain("--tmpfs");
+    expect(prlimitCmd).toContain(`/usr/bin/prlimit`);
+    expect(prlimitCmd).toContain(`--as=${SANDBOX_RLIMIT_AS_BYTES}`);
+    expect(prlimitCmd).toContain(`--fsize=${SANDBOX_RLIMIT_FSIZE_BYTES}`);
+    expect(prlimitCmd).toContain(`--nproc=${SANDBOX_RLIMIT_NPROC}`);
+
+    const ulimitCmd = buildBwrapCommandArgs({
+      srcDir: "/tmp/s",
+      outDir: "/tmp/o",
+      forcBin: "/usr/local/bin/forc",
+      forcArgs: ["build", "Main.for"],
+      prlimitBin: null,
+    });
+    expect(ulimitCmd).toContain("/bin/sh");
+    expect(ulimitCmd.some((a) => a.includes("ulimit -v") && a.includes("ulimit -f"))).toBe(true);
+
+    // 2. readVerifiedOutputFile rejects symlinks (O_NOFOLLOW) and oversized files
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "fortscan-symlink-test-"));
+    try {
+      const secretPath = path.join(tmpDir, "secret.txt");
+      const linkPath = path.join(tmpDir, "abi.json");
+      const bigPath = path.join(tmpDir, "big.bin");
+      await fs.writeFile(secretPath, "SECRET_SYMLINK_CANARY_999", "utf8");
+      await fs.symlink(secretPath, linkPath);
+      await fs.writeFile(bigPath, Buffer.alloc(128, 0x41));
+
+      await expect(readVerifiedOutputFile(linkPath)).rejects.toThrow();
+      await expect(readVerifiedOutputFile(bigPath, 64)).rejects.toThrow(/exceeds 64 byte limit/);
+      expect((await readVerifiedOutputFile(bigPath, 128)).length).toBe(128);
+      expect(MAX_ARTIFACT_BYTES).toBe(8 * 1024 * 1024);
+
+      // 3. End-to-end handleVerify: symlink planted as outAbi / outWasm / outLayout / outCircuits MUST fail 500 without leaking secret content!
+      const expectedHash = computeConsensusCodeHash(FAKE_WASM);
+      for (const target of ["abi", "wasm", "layout", "circuits"] as const) {
+        const handler = createVerifyHandler({
+          rpc4314: "https://rpc.testnet.example",
+          rpc4134: "https://rpc.mainnet.example",
+          tablePrefix: "fortscan",
+          sourcesBucket: "",
+          sourcesPrefix: "sources",
+          forcBins: { "v0.9.0": "/usr/local/bin/forc" },
+          defaultForcVersion: "v0.9.0",
+          maxConcurrentCompiles: 2,
+          safePathEnv: "/usr/bin:/bin",
+          fetchFn: (async () =>
+            new Response(JSON.stringify({ has_code: true, code_hash: expectedHash }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })) as typeof fetch,
+          getBinaryDigestFn: async () => ({ version: "v0.9.0", sha256: "9".repeat(64) }),
+          execForcFn: async (_bin, args) => {
+            const outWasm = args[args.indexOf("-o") + 1];
+            const outAbi = args[args.indexOf("--abi") + 1];
+            const outLayout = args[args.indexOf("--layout") + 1];
+            const outCircuits = args[args.indexOf("--circuits") + 1];
+            if (target === "wasm") {
+              await fs.symlink(secretPath, outWasm);
+            } else {
+              await fs.writeFile(outWasm, FAKE_WASM);
+            }
+            if (target === "abi") {
+              await fs.symlink(secretPath, outAbi);
+            } else {
+              await fs.writeFile(outAbi, "[]");
+            }
+            if (target === "layout") {
+              await fs.symlink(secretPath, outLayout);
+            }
+            if (target === "circuits") {
+              await fs.symlink(secretPath, outCircuits);
+            }
+            return { stdout: "", stderr: "" };
+          },
+        });
+        const res = await handler({
+          chainId: 4314,
+          address: VALID_ADDR,
+          entryFile: "src/Main.for",
+          files: { "src/Main.for": "contract Main {}" },
+        });
+        expect(res.status, `symlink target ${target} must fail 500`).toBe(500);
+        expect(JSON.stringify(res.payload)).not.toContain("SECRET_SYMLINK_CANARY_999");
+      }
+
+      // 4. Corrupt JSON in outAbi containing secret text MUST return static sanitized message (never reflecting err.message!)
+      const corruptHandler = createVerifyHandler({
+        rpc4314: "https://rpc.testnet.example",
+        rpc4134: "https://rpc.mainnet.example",
+        tablePrefix: "fortscan",
+        sourcesBucket: "",
+        sourcesPrefix: "sources",
+        forcBins: { "v0.9.0": "/usr/local/bin/forc" },
+        defaultForcVersion: "v0.9.0",
+        maxConcurrentCompiles: 2,
+        safePathEnv: "/usr/bin:/bin",
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ has_code: true, code_hash: expectedHash }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof fetch,
+        getBinaryDigestFn: async () => ({ version: "v0.9.0", sha256: "9".repeat(64) }),
+        execForcFn: async (_bin, args) => {
+          const outWasm = args[args.indexOf("-o") + 1];
+          const outAbi = args[args.indexOf("--abi") + 1];
+          await fs.writeFile(outWasm, FAKE_WASM);
+          await fs.writeFile(outAbi, "SECRET_JSON_CANARY_777_NOT_JSON");
+          return { stdout: "", stderr: "" };
+        },
+      });
+      const corruptRes = await corruptHandler({
+        chainId: 4314,
+        address: VALID_ADDR,
+        entryFile: "src/Main.for",
+        files: { "src/Main.for": "contract Main {}" },
+      });
+      expect(corruptRes.status).toBe(500);
+      expect(JSON.stringify(corruptRes.payload)).not.toContain("SECRET_JSON_CANARY_777");
+      expect(String(corruptRes.payload.error)).toBe(
+        "Failed to parse compiled ABI output: invalid or unreadable JSON artifact."
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("CAN-008: fortscan-solid-runtime IAM policy JSON, Terraform role policy, and shell scripts stay aligned with live least-privilege permissions", async () => {

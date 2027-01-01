@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { enforceRouteReplayPolicy } from "./analytics/posthog";
 import { AppProvider, useApp } from "./context/AppContext";
 import { Layout } from "./components/Layout";
 import { chainIdFromSlug, netPath as buildNetPath } from "./api/networks";
@@ -33,9 +34,18 @@ const LegacyNetworkRedirect: React.FC = () => {
   return <Navigate to={target} replace />;
 };
 
+const RouteReplayGuard: React.FC = () => {
+  const location = useLocation();
+  useEffect(() => {
+    enforceRouteReplayPolicy(location.pathname);
+  }, [location.pathname]);
+  return null;
+};
+
 export const App: React.FC = () => {
   return (
     <BrowserRouter>
+      <RouteReplayGuard />
       <AppProvider>
         <Layout>
           <Routes>

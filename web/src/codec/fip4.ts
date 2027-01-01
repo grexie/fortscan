@@ -81,7 +81,7 @@ const CANONICAL_FIP4_PRIMITIVES = new Set([
 
 function isValidCanonicalFip4Primitive(t: string): boolean {
   if (CANONICAL_FIP4_PRIMITIVES.has(t)) return true;
-  const m = t.match(/^bytes(\d+)$/);
+  const m = t.match(/^bytes([1-9]\d*)$/);
   if (m) {
     const n = Number(m[1]);
     return n >= 1 && n <= 32;
@@ -675,15 +675,34 @@ export interface AbiMethod {
 }
 
 export function methodCanonicalSignature(method: AbiMethod): string {
-  if (method.signature && method.signature.includes("(")) {
-    return canonicalizeSignature(method.signature);
+  const isShielded = method.mutability === "shielded";
+  if (!isShielded && method.inputs.some((i) => i.private === true)) {
+    throw new Error(`Non-shielded method "${method.name}" cannot mark inputs as private`);
   }
   const publicInputs = method.inputs.filter((i) => !i.private);
-  const types = publicInputs.map((i) => canonicalizeType(i.type));
-  if (method.mutability === "shielded" && types[types.length - 1] !== "bytes") {
-    types.push("bytes"); // Trailing FIP-114 L2 zkProof
+  const publicTypes = publicInputs.map((i) => {
+    const parsed = parseCanonicalFip4Type(i.type);
+    if (!parsed) throw new Error(`Invalid FIP-4 input type "${i.type}" on ${method.name}`);
+    return parsed;
+  });
+  const expectedDirect = `${method.name}(${publicTypes.join(",")})`;
+  const expectedWithProof = isShielded
+    ? `${method.name}(${[...publicTypes, "bytes"].join(",")})`
+    : expectedDirect;
+
+  if (method.signature && method.signature.trim() !== "") {
+    const canonSig = canonicalizeSignature(method.signature);
+    if (canonSig !== expectedDirect && !(isShielded && canonSig === expectedWithProof)) {
+      throw new Error(
+        `ABI signature spoofing detected for ${method.name}: declared "${canonSig}" does not match "${expectedDirect}"`
+      );
+    }
+    return canonSig;
   }
-  return `${method.name}(${types.join(",")})`;
+  const lastPublic = publicInputs.at(-1);
+  const hasExplicitProofArg =
+    lastPublic?.type === "bytes" && /proof/i.test(lastPublic.name || "");
+  return isShielded && !hasExplicitProofArg ? expectedWithProof : expectedDirect;
 }
 
 export function encodeMethodCall(
