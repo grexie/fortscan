@@ -7,7 +7,7 @@
  * come from `/api/v1/*` backed by the 10-table AWS DynamoDB index & `/sources` S3 VFS.
  */
 
-import { MARANAIA_KNOWN_CONTRACTS, NETWORKS, type ChainId } from "./networks";
+import { knownContractsForChain, NETWORKS, type ChainId } from "./networks";
 import type {
   BlockRpc,
   CodeInfoRpc,
@@ -29,7 +29,11 @@ import type {
   VerifiedSourceBundle,
 } from "./types";
 import type { FinalityCertificateJson } from "../crypto/verify";
-import { isValidFortAddress } from "../codec/fip4";
+import {
+  extractRawTag32FromTag40,
+  isValidFortAddress,
+  isValidTag40Format,
+} from "../codec/fip4";
 
 export class ApiError extends Error {
   constructor(
@@ -283,7 +287,7 @@ export const fortscanApi = {
       const cat = category.toUpperCase();
       // Only fall back to genesis-level (height 0) policy contracts when DynamoDB directory is empty
       // so stale pre-reset contracts never reappear after a testnet reset (`EXPLORER-003`).
-      const filtered = MARANAIA_KNOWN_CONTRACTS.filter(
+      const filtered = knownContractsForChain(chainId).filter(
         (c) =>
           c.deploy_height === 0 &&
           (cat === "ALL" || c.interfaces.some((i) => i.toUpperCase() === cat))
@@ -302,12 +306,10 @@ export const fortscanApi = {
     } catch {
       // Fall through to known fixtures
     }
-    if (chainId === 4314) {
-      const match = MARANAIA_KNOWN_CONTRACTS.find(
-        (c) => c.address.toLowerCase() === address.trim().toLowerCase()
-      );
-      if (match) return match;
-    }
+    const match = knownContractsForChain(chainId).find(
+      (c) => c.address.toLowerCase() === address.trim().toLowerCase()
+    );
+    if (match) return match;
     return null;
   },
 
@@ -355,11 +357,13 @@ export const fortscanApi = {
 
   async getTagActivity(
     chainId: ChainId,
-    tagHex: string,
+    tagHexOrBase36: string,
     limit = 50
   ): Promise<{ items: TagActivityRecord[]; nextCursor?: string; restrictedReason?: string }> {
     try {
-      const clean = tagHex.trim().replace(/^0x/i, "").toLowerCase();
+      const trimmed = tagHexOrBase36.trim();
+      const rawFromTag40 = /^ft1/i.test(trimmed) ? extractRawTag32FromTag40(trimmed) : null;
+      const clean = rawFromTag40 ?? trimmed.replace(/^0x/i, "").toLowerCase();
       return await fetchJson(
         withChain(`/api/v1/tags/${encodeURIComponent(clean)}/activity?limit=${limit}`, chainId)
       );
@@ -447,7 +451,7 @@ export const fortscanApi = {
     // 2. Bech32m fort1... contract / validator address
     if (isValidFortAddress(q)) {
       const addr = q.toLowerCase();
-      const known = MARANAIA_KNOWN_CONTRACTS.find((c) => c.address === addr);
+      const known = knownContractsForChain(chainId).find((c) => c.address === addr);
       hits.push({
         kind: "contract",
         id: addr,
@@ -457,6 +461,23 @@ export const fortscanApi = {
         badge: known?.interfaces.find((i) => i !== "FRC165") ?? "CONTRACT",
       });
       return hits;
+    }
+
+    // 2b. Contract-and-chain-bound ft1... Base36 tag40
+    if (/^ft1/i.test(q) && isValidTag40Format(q)) {
+      const canonTag40 = q.toLowerCase();
+      const rawHex = extractRawTag32FromTag40(canonTag40);
+      if (rawHex) {
+        hits.push({
+          kind: "tag32",
+          id: canonTag40,
+          title: `Caller tag40 ${canonTag40.slice(0, 14)}…${canonTag40.slice(-8)}`,
+          subtitle: `Raw tag 0x${rawHex.slice(0, 16)}…`,
+          route: `/tag/${canonTag40}`,
+          badge: "TAG40",
+        });
+        return hits;
+      }
     }
 
     // 3. 64-hex parallel probe (tx, block/hash, commitment, nullifier, tag32)
@@ -546,19 +567,17 @@ export const fortscanApi = {
     } catch {
       // ignore backend fallback
     }
-    if (chainId === 4314) {
-      for (const c of MARANAIA_KNOWN_CONTRACTS) {
-        const hay = `${c.name} ${c.symbol ?? ""} ${c.interfaces.join(" ")} ${c.address}`.toLowerCase();
-        if (hay.includes(qLower) && !hits.some((h) => h.id === c.address)) {
-          hits.push({
-            kind: "contract",
-            id: c.address,
-            title: `${c.name}${c.symbol ? ` (${c.symbol})` : ""}`,
-            subtitle: c.address,
-            route: `/contract/${c.address}`,
-            badge: c.interfaces.find((i) => i !== "FRC165") ?? "CONTRACT",
-          });
-        }
+    for (const c of knownContractsForChain(chainId)) {
+      const hay = `${c.name} ${c.symbol ?? ""} ${c.interfaces.join(" ")} ${c.address}`.toLowerCase();
+      if (hay.includes(qLower) && !hits.some((h) => h.id === c.address)) {
+        hits.push({
+          kind: "contract",
+          id: c.address,
+          title: `${c.name}${c.symbol ? ` (${c.symbol})` : ""}`,
+          subtitle: c.address,
+          route: `/contract/${c.address}`,
+          badge: c.interfaces.find((i) => i !== "FRC165") ?? "CONTRACT",
+        });
       }
     }
     return hits.slice(0, 12);

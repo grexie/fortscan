@@ -315,11 +315,11 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
   });
 
   it("maps each forc version strictly to its own distinct binary without aliasing and fails closed on binary mismatch (EXPLORER-001, R5-2)", async () => {
-    expect(DEFAULT_FORC_VERSION).toBe("v0.9.0");
+    expect(DEFAULT_FORC_VERSION).toBe("v0.9.4");
 
-    // Default config maps ONLY the default version (v0.9.0) — NEVER silently aliasing v0.8.3/v0.8.4/v0.8.7/v0.8.8/v0.8.9/v0.8.10/v0.8.11!
+    // Default config maps ONLY the default version (v0.9.4) — NEVER silently aliasing v0.8.3..v0.9.0!
     const defaultMap = parseForcBinMap({});
-    expect(defaultMap).toEqual({ "v0.9.0": "forc" });
+    expect(defaultMap).toEqual({ "v0.9.4": "forc" });
     expect(defaultMap["v0.8.3"]).toBeUndefined();
     expect(defaultMap["v0.8.4"]).toBeUndefined();
     expect(defaultMap["v0.8.7"]).toBeUndefined();
@@ -327,6 +327,18 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(defaultMap["v0.8.9"]).toBeUndefined();
     expect(defaultMap["v0.8.10"]).toBeUndefined();
     expect(defaultMap["v0.8.11"]).toBeUndefined();
+    expect(defaultMap["v0.9.0"]).toBeUndefined();
+
+    // Explicit per-version env vars add distinct binaries cleanly (including v0.9.4 + v0.9.0)
+    const v094Map = parseForcBinMap({
+      DEFAULT_FORC_VERSION: "v0.9.4",
+      FORC_BIN: "/usr/local/bin/forc-v0.9.4",
+      FORC_BIN_V0_9_0: "/usr/local/bin/forc-v0.9.0",
+    });
+    expect(v094Map).toEqual({
+      "v0.9.4": "/usr/local/bin/forc-v0.9.4",
+      "v0.9.0": "/usr/local/bin/forc-v0.9.0",
+    });
 
     // Explicit per-version env vars add distinct binaries cleanly
     const multiMap = parseForcBinMap({
@@ -361,7 +373,8 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(parseForcVersionOutput("forc 0.8.8")).toBe("v0.8.8");
     expect(parseForcVersionOutput("forc v0.8.9 (abcdef12 2026-12-30)")).toBe("v0.8.9");
     expect(parseForcVersionOutput("forc 0.8.9-rc.1")).toBe("v0.8.9-rc.1");
-    expect(parseForcVersionOutput("")).toBe("v0.9.0");
+    expect(parseForcVersionOutput("forc 0.9.4")).toBe("v0.9.4");
+    expect(parseForcVersionOutput("")).toBe("v0.9.4");
 
     const expectedHash = computeConsensusCodeHash(FAKE_WASM);
     const deps: VerifierDeps = {

@@ -6,14 +6,22 @@ import {
   computeMappingSlotKey,
   decodeFip4Value,
   decodeFortAddress,
+  decodeTag40Base36,
+  decodeTag40Base36Unchecked,
+  deriveTag40,
   encodeFip4Arg,
   encodeFortAddress,
   encodeMethodCall,
+  encodeTag40Base36,
   fip4SelectorHex,
+  formatTag40,
   formatUnits,
   frc165InterfaceIdHex,
   parseUnits,
   shellSingleQuoteEscape,
+  verifyTag40,
+  verifyTag40NonZero,
+  ZERO_TAG40_STR,
 } from "./fip4";
 import { buildSafeCurlCommand } from "../components/contract/ContractReadWriteTabs";
 
@@ -38,8 +46,31 @@ describe("@fortscan/codec FIP-4 & FIXTURES.json protocol parity", () => {
     expect(fip4SelectorHex("transferFrom(tag32,tag32,uint256)")).toBe("0xbfaf925b");
   });
 
-  it("matches FRC-165 XOR interface IDs for IFRC165 and IFRC20", () => {
+  it("matches v0.9.4 FRC-165 XOR interface IDs and tag40 selectors", () => {
     expect(frc165InterfaceIdHex(["supportsInterface(bytes4)"])).toBe("0x80ada41b");
+    expect(fip4SelectorHex("balanceOf(tag40)")).toBe("0x900a5b6b");
+    expect(fip4SelectorHex("transfer(tag40,uint256)")).toBe("0x0983a48d");
+    expect(fip4SelectorHex("approve(tag40,uint256)")).toBe("0x3ae532dd");
+    expect(fip4SelectorHex("allowance(tag40,tag40)")).toBe("0xc6a48dc1");
+    expect(fip4SelectorHex("transferFrom(tag40,tag40,uint256)")).toBe("0x62bc3bd8");
+    expect(fip4SelectorHex("transferAndCall(address,uint256,bytes)")).toBe("0x5c766278");
+    expect(fip4SelectorHex("onFRC20Received(bytes40,uint256,bytes)")).toBe("0xad537fe0");
+    // Canonical v0.9.4 IFRC20 interface ID (`0x4b0d7034`)
+    expect(
+      frc165InterfaceIdHex([
+        "name()",
+        "symbol()",
+        "decimals()",
+        "iconUrl()",
+        "totalSupply()",
+        "balanceOf(tag40)",
+        "transfer(tag40,uint256)",
+        "approve(tag40,uint256)",
+        "allowance(tag40,tag40)",
+        "transferFrom(tag40,tag40,uint256)",
+      ])
+    ).toBe("0x4b0d7034");
+    // Legacy tag32 IFRC20 interface ID still matches historical fixtures
     expect(
       frc165InterfaceIdHex([
         "name()",
@@ -54,6 +85,50 @@ describe("@fortscan/codec FIP-4 & FIXTURES.json protocol parity", () => {
         "transferFrom(tag32,tag32,uint256)",
       ])
     ).toBe("0xb03c3088");
+  });
+
+  it("matches v0.9.4 tag40 (ft1... Base36) vectors, ABI encoding/decoding, and mapping slot hashing", () => {
+    const dao4314 = "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h";
+    const daoAuth = "ft15ledawwp179ydqloi8l1nprfk57qidevxc26saraespm0die6yt0z32cn04b9l";
+    const advisory4314 = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+    const advisoryRaw = "789deb4f44f66363ffd4063cee76172af8a68f46cdf672572172db42616ca93b";
+    const advisoryTag40 = "ft1bpbohigc6fh1t8wd9njfrlaao6lpcky4k1w04xnlsmymqbb3pup75k0j7swsse";
+    const investor4314 = "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu";
+    const investorRaw = "6d252a3eae68c666ef4e0d242d326b4720c9da6554ca5f5caa881863d151513a";
+    const investorTag40 = "ft1al93qwhnh1bds8r2crxpxftq9h9lr4twirbslp6rp8t1z05wi4y338yk7ij8hc";
+
+    expect(formatTag40(advisoryRaw, 4314, advisory4314)).toBe(advisoryTag40);
+    expect(formatTag40(investorRaw, 4314, investor4314)).toBe(investorTag40);
+    const decodedAuth = decodeTag40Base36(daoAuth, 4314, dao4314);
+    expect(encodeTag40Base36(decodedAuth)).toBe(daoAuth);
+    expect(verifyTag40NonZero(decodedAuth, 4314, dao4314)).toBe(true);
+    expect(verifyTag40(decodedAuth, 4314, advisory4314)).toBe(false);
+    expect(verifyTag40(decodedAuth, 4134, dao4314)).toBe(false);
+
+    // Zero sentinel & overflow rejection
+    expect(encodeTag40Base36(deriveTag40(new Uint8Array(32), 4314, dao4314))).toBe(ZERO_TAG40_STR);
+    expect(() => decodeTag40Base36Unchecked(`ft1${"z".repeat(62)}`)).toThrow(/overflows 40 bytes/i);
+
+    // FIP-4 encode/decode for tag40 & bytes40
+    const encTag40 = encodeFip4Arg("tag40", daoAuth, false, { chainId: 4314, contractAddress: dao4314 });
+    expect(encTag40.length).toBe(40);
+    expect(decodeFip4Value("tag40", encTag40).formatted).toBe(daoAuth);
+    expect(() =>
+      encodeFip4Arg("tag40", advisoryTag40, false, { chainId: 4314, contractAddress: dao4314 })
+    ).toThrow(/checksum mismatch/i);
+    expect(() => encodeFip4Arg("tag40", dao4314)).toThrow(/ft1|burn/i);
+
+    const encBytes40 = encodeFip4Arg("bytes40", advisoryTag40, false, {
+      chainId: 4314,
+      contractAddress: advisory4314,
+    });
+    expect(encBytes40.length).toBe(40);
+    expect(decodeFip4Value("bytes40", encBytes40).formatted).toBe(`0x${bytesToHex(encBytes40)}`);
+
+    // Forlica mapping(tag40 => ...) hashes raw 32-byte tag (tag40[0..32])
+    expect(computeMappingSlotKey(1, advisoryTag40, "tag40")).toBe(
+      computeMappingSlotKey(1, `0x${advisoryRaw}`, "tag32")
+    );
   });
 
   it("round-trips Bech32m fort1... addresses pinned to FIP-4337 vectors in specs/FIXTURES.json", () => {

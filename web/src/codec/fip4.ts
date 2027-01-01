@@ -8,6 +8,16 @@
 
 import { keccak_256, sha3_256 } from "@noble/hashes/sha3";
 import { bech32m } from "@scure/base";
+import {
+  TAG40_BYTE_LEN,
+  decodeTag40Base36,
+  decodeTag40Base36Unchecked,
+  deriveTag40,
+  encodeTag40Base36,
+  verifyTag40,
+} from "./tag40";
+
+export * from "./tag40";
 
 export const FORT_HRP = "fort";
 export const FORT_DECIMALS = 18;
@@ -75,8 +85,10 @@ const CANONICAL_FIP4_PRIMITIVES = new Set([
   "int256",
   "string",
   "bytes",
+  "bytes40",
   "address",
   "tag32",
+  "tag40",
 ]);
 
 function isValidCanonicalFip4Primitive(t: string): boolean {
@@ -401,9 +413,13 @@ function parseBigIntInput(raw: string | number | bigint): bigint {
 export interface EncodeFip4Options {
   /**
    * Must ONLY be set true after verifying on-chain that a `fort1...` target is a deployed
-   * smart contract (`has_code === true`). User wallets MUST NEVER pass raw `fort1...` into `tag32`.
+   * smart contract (`has_code === true`). User wallets MUST NEVER pass raw `fort1...` into `tag32`/`tag40`.
    */
   allowContractAddressHashForTag32?: boolean;
+  /** Target chain ID for verifying `tag40` contract+chain checksums. */
+  chainId?: number | bigint;
+  /** Target contract `fort1...` address for verifying `tag40` contract+chain checksums. */
+  contractAddress?: string;
 }
 
 export function encodeFip4Arg(
@@ -511,6 +527,67 @@ export function encodeFip4Arg(
       const b = hexToBytes(s);
       if (b.length !== 32) {
         throw new Error(`tag32 requires a 32-byte (64-hex) contract-scoped tag (got ${b.length} bytes)`);
+      }
+      return b;
+    }
+    case "tag40": {
+      const hasContext = options?.chainId !== undefined && Boolean(options?.contractAddress);
+      if (value instanceof Uint8Array) {
+        if (value.length !== TAG40_BYTE_LEN) throw new Error("tag40 requires 40 bytes");
+        if (hasContext && !verifyTag40(value, options!.chainId!, options!.contractAddress!)) {
+          throw new Error("tag40 checksum mismatch for target contract and chain");
+        }
+        return value;
+      }
+      const s = String(value ?? "").trim();
+      if (/^ft1/i.test(s)) {
+        if (hasContext) {
+          return decodeTag40Base36(s, options!.chainId!, options!.contractAddress!);
+        }
+        const raw = decodeTag40Base36Unchecked(s);
+        let rawNonZero = 0;
+        let cksumNonZero = 0;
+        for (let i = 0; i < 32; i++) rawNonZero |= raw[i];
+        for (let i = 32; i < 40; i++) cksumNonZero |= raw[i];
+        if (rawNonZero === 0 && cksumNonZero !== 0) {
+          throw new Error("Malformed zero tag40 with non-zero checksum");
+        }
+        return raw;
+      }
+      if (s.toLowerCase().startsWith(`${FORT_HRP}1`)) {
+        if (options?.allowContractAddressHashForTag32 && hasContext) {
+          return deriveTag40(decodeFortAddress(s), options!.chainId!, options!.contractAddress!);
+        }
+        throw new Error(
+          "tag40 MUST be a contract-and-chain-bound 65-char ft1... Base36 tag (from Honeypot), NOT a user fort1... address. Passing a raw user fort1... address burns tokens permanently!"
+        );
+      }
+      const b = hexToBytes(s);
+      if (b.length === TAG40_BYTE_LEN) {
+        if (hasContext && !verifyTag40(b, options!.chainId!, options!.contractAddress!)) {
+          throw new Error("tag40 hex checksum mismatch for target contract and chain");
+        }
+        return b;
+      }
+      throw new Error(
+        `tag40 requires a 65-char ft1... Base36 tag (or 40-byte verified hex tag40, got ${b.length} bytes)`
+      );
+    }
+    case "bytes40": {
+      const hasContext = options?.chainId !== undefined && Boolean(options?.contractAddress);
+      if (value instanceof Uint8Array) {
+        if (value.length !== TAG40_BYTE_LEN) throw new Error("bytes40 requires 40 bytes");
+        return value;
+      }
+      const s = String(value ?? "").trim();
+      if (/^ft1/i.test(s)) {
+        return hasContext
+          ? decodeTag40Base36(s, options!.chainId!, options!.contractAddress!)
+          : decodeTag40Base36Unchecked(s);
+      }
+      const b = hexToBytes(s);
+      if (b.length !== TAG40_BYTE_LEN) {
+        throw new Error(`bytes40 requires 40 bytes or ft1... tag40 (got ${b.length} bytes)`);
       }
       return b;
     }
@@ -623,6 +700,24 @@ export function decodeFip4Value(
       if (offset + 32 > bytes.length) throw new Error(`Truncated ${type}`);
       const hex = bytesToHex(bytes.slice(offset, offset + 32), true);
       return { value: hex, formatted: hex, nextOffset: offset + 32 };
+    }
+    case "tag40": {
+      if (offset + TAG40_BYTE_LEN > bytes.length) throw new Error("Truncated tag40");
+      const slice = bytes.slice(offset, offset + TAG40_BYTE_LEN);
+      let rawNonZero = 0;
+      let cksumNonZero = 0;
+      for (let i = 0; i < 32; i++) rawNonZero |= slice[i];
+      for (let i = 32; i < 40; i++) cksumNonZero |= slice[i];
+      if (rawNonZero === 0 && cksumNonZero !== 0) {
+        throw new Error("Malformed zero tag40 with non-zero checksum");
+      }
+      const b36 = encodeTag40Base36(slice);
+      return { value: b36, formatted: b36, nextOffset: offset + TAG40_BYTE_LEN };
+    }
+    case "bytes40": {
+      if (offset + TAG40_BYTE_LEN > bytes.length) throw new Error("Truncated bytes40");
+      const hex = bytesToHex(bytes.slice(offset, offset + TAG40_BYTE_LEN), true);
+      return { value: hex, formatted: hex, nextOffset: offset + TAG40_BYTE_LEN };
     }
     case "address": {
       if (offset + 32 > bytes.length) throw new Error("Truncated address");
@@ -767,12 +862,13 @@ export function encodeSlotWordBe(slotIndex: bigint | number): Uint8Array {
 
 /**
  * Computes `mapping-slot(K, P) = keccak256(K || P)` per STORAGE-SLOTS.md.
- * `keyType`: `"tag32" | "fort1" | "bytes32" | "uint256"`.
+ * `keyType`: `"tag40" | "tag32" | "fort1" | "bytes32" | "uint256"`.
+ * Note: Forlica `mapping(tag40 => ...)` stores keys by their 32-byte raw tag (`tag40[0..32]`).
  */
 export function computeMappingSlotKey(
   parentSlotHexOrIndex: string | number | bigint,
   keyInput: string,
-  keyType: "tag32" | "fort1" | "bytes32" | "uint256" = "tag32"
+  keyType: "tag40" | "tag32" | "fort1" | "bytes32" | "uint256" = "tag40"
 ): string {
   let parentWord: Uint8Array;
   if (typeof parentSlotHexOrIndex === "string" && parentSlotHexOrIndex.trim().startsWith("0x")) {
@@ -784,12 +880,27 @@ export function computeMappingSlotKey(
   }
 
   let keyWord: Uint8Array;
+  const trimmedKey = keyInput.trim();
   if (keyType === "uint256") {
-    keyWord = encodeSlotWordBe(BigInt(keyInput.trim() || "0"));
-  } else if (keyType === "fort1" || keyInput.trim().toLowerCase().startsWith("fort1")) {
-    keyWord = decodeFortAddress(keyInput.trim());
+    keyWord = encodeSlotWordBe(BigInt(trimmedKey || "0"));
+  } else if (keyType === "tag40" || /^ft1/i.test(trimmedKey)) {
+    if (/^ft1/i.test(trimmedKey)) {
+      keyWord = decodeTag40Base36Unchecked(trimmedKey).slice(0, 32);
+    } else {
+      const raw = hexToBytes(trimmedKey);
+      if (raw.length === 40) {
+        keyWord = raw.slice(0, 32);
+      } else if (raw.length <= 32) {
+        keyWord = new Uint8Array(32);
+        keyWord.set(raw, 32 - raw.length);
+      } else {
+        throw new Error("tag40 mapping key must be ft1... Base36, 40-byte hex, or 32-byte raw hex");
+      }
+    }
+  } else if (keyType === "fort1" || trimmedKey.toLowerCase().startsWith("fort1")) {
+    keyWord = decodeFortAddress(trimmedKey);
   } else {
-    const raw = hexToBytes(keyInput.trim());
+    const raw = hexToBytes(trimmedKey);
     if (raw.length > 32) throw new Error("Mapping key exceeds 32 bytes");
     keyWord = new Uint8Array(32);
     keyWord.set(raw, 32 - raw.length);

@@ -46,7 +46,7 @@ export const SANDBOX_RLIMIT_FSIZE_BYTES = 16 * 1024 * 1024; // 16 MiB max single
 export const SANDBOX_RLIMIT_NPROC = 32;
 export const SANDBOX_RLIMIT_CPU_SECS = 30;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
-export const DEFAULT_FORC_VERSION = "v0.9.0";
+export const DEFAULT_FORC_VERSION = "v0.9.4";
 
 /**
  * Extracts normalized `vX.Y.Z` compiler version from `forc --version` stdout
@@ -1116,6 +1116,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
 }
 
 const PER_VERSION_BIN_ENV: ReadonlyArray<readonly [string, string]> = [
+  ["v0.9.4", "FORC_BIN_V0_9_4"],
   ["v0.9.0", "FORC_BIN_V0_9_0"],
   ["v0.8.11", "FORC_BIN_V0_8_11"],
   ["v0.8.10", "FORC_BIN_V0_8_10"],

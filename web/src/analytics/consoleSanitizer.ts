@@ -17,6 +17,7 @@ const ALLOWED_QUERY_PARAMS = new Set([
 const SENSITIVE_PATH_SEGMENT_PATTERNS: RegExp[] = [
   /^0x[0-9a-fA-F]{16,}$/,
   /^fort1[a-z0-9]{20,}$/,
+  /^ft1[0-9a-zA-Z]{62}$/,
   /^forts(?:k|[123]):[A-Za-z0-9_-]+$/,
   /^[0-9a-fA-F]{64}$/,
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
@@ -95,6 +96,7 @@ function scrubRawStringsBeforeUrl(input: string): string {
       .replace(/\bnsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}\b/g, REDACTED)
       .replace(/forts(?:k|[123]):[A-Za-z0-9_-]{8,}/g, REDACTED)
       .replace(/fort1[a-z0-9]{20,}/g, REDACTED)
+      .replace(/\bft1[0-9a-zA-Z]{62}\b/g, REDACTED)
       .replace(/0x[0-9a-fA-F]{16,}/g, REDACTED)
       .replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])/g, REDACTED)
       .replace(/\bwc:[^\s"']+/g, REDACTED)

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
 const MAX_COMPILED_ARTIFACT_BYTES: usize = 256 * 1024;
-const DEFAULT_FORC_VERSION: &str = "v0.9.0";
+const DEFAULT_FORC_VERSION: &str = "v0.9.4";
 
 fn now_iso_utc() -> String {
     let secs = db::now_epoch_s();
@@ -713,8 +713,10 @@ fn is_valid_canonical_fip4_primitive(t: &str) -> bool {
             | "int256"
             | "string"
             | "bytes"
+            | "bytes40"
             | "address"
             | "tag32"
+            | "tag40"
     ) {
         return true;
     }
@@ -2464,6 +2466,10 @@ mod tests {
         // 7. Valid function AND valid shielded_function (with implicit trailing ,bytes proof) pass
         let valid = br#"[{"name":"transfer","signature":"transfer(tag32,uint256)","selector":"0x3b1f033a","type":"function","inputs":[{"name":"to","type":"tag32"},{"name":"amount","type":"uint256"}]}]"#;
         assert!(validate_abi_json(valid, None, false).is_ok());
+
+        // 7b. v0.9.4 tag40 & bytes40 canonical signatures pass ABI selector verification
+        let valid_tag40 = br#"[{"name":"transfer","signature":"transfer(tag40,uint256)","selector":"0x0983a48d","type":"function","inputs":[{"name":"to","type":"tag40"},{"name":"amount","type":"uint256"}]},{"name":"onFRC20Received","signature":"onFRC20Received(bytes40,uint256,bytes)","selector":"0xad537fe0","type":"function","inputs":[{"name":"from","type":"bytes40"},{"name":"amount","type":"uint256"},{"name":"data","type":"bytes"}]}]"#;
+        assert!(validate_abi_json(valid_tag40, None, false).is_ok());
 
         let shielded_sig = "shieldedMint(bytes32,uint128,bytes)";
         let shielded_sel = fip4_selector_hex_for_sig(shielded_sig).unwrap();

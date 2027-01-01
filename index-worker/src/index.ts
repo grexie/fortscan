@@ -462,24 +462,68 @@ function selectorHex(sig: string): string {
   return Buffer.from(sha3_256(te.encode(sig)).slice(0, 4)).toString("hex");
 }
 
+const TAG40_DOMAIN = new TextEncoder().encode("fort:tag40:v1:");
+
+/**
+ * Derives the 40-byte contract-and-chain-bound `tag40` hex (`raw_tag32 || SHA3-256("fort:tag40:v1:" || u64le(chainId) || contract[32] || raw_tag[32])[0..8]`).
+ */
+export function deriveTag40Hex(rawTagHex: string, chainId: number, contractAddr: string): string {
+  const clean = rawTagHex.replace(/^0x/i, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(clean)) {
+    throw new Error(`rawTagHex must be 64 hex chars, got ${clean.length}`);
+  }
+  if (/^0+$/.test(clean)) {
+    return "00".repeat(40);
+  }
+  const rawBytes = Uint8Array.from(Buffer.from(clean, "hex"));
+  const contractBytes = decodeFortAddress(contractAddr);
+  const preimage = concatBytes(TAG40_DOMAIN, u64le(chainId), contractBytes, rawBytes);
+  const cksum = sha3_256(preimage).slice(0, 8);
+  return clean + Buffer.from(cksum).toString("hex");
+}
+
 const FRC_PROBES: Array<{ id: string; hex: string }> = [
   { id: "FRC165", hex: "80ada41b" },
-  { id: "FRC20", hex: "b03c3088" },
-  { id: "FRC721", hex: "7e275a3a" },
-  { id: "FRC1155", hex: "08726523" },
-  { id: "FRC4626", hex: "8f78cd9b" },
+  // Canonical v0.9.4 tag40 interface IDs
+  { id: "FRC20", hex: "4b0d7034" },
+  { id: "FRC20Push", hex: "5c766278" },
+  { id: "FRC20Receiver", hex: "ad537fe0" },
+  { id: "FRC721", hex: "a5c4de59" },
+  { id: "FRC721Push", hex: "58708dd5" },
+  { id: "FRC721Receiver", hex: "1394f8fe" },
+  { id: "FRC1155", hex: "00fa2733" },
+  { id: "FRC1155Push", hex: "a5459cbf" },
+  { id: "FRC1155Receiver", hex: "f2b481dc" },
+  { id: "FRC4626", hex: "a9c00f7e" },
   { id: "FRC34", hex: "8aca7b37" },
   { id: "FRC734", hex: "08239655" },
   { id: "FRC3455", hex: "3460c4e6" },
   { id: "FRC2634", hex: "ccd20671" },
+  { id: "FRC2634ScopedPermit", hex: "3d5937a6" },
   { id: "FRC4634", hex: "9d48c77a" },
   { id: "FRC134", hex: "235169ae" },
   { id: "FRC135", hex: "fcee43e3" },
+  { id: "FIP4337", hex: "42b0ce3b" },
+  { id: "FIP1967", hex: "2166221e" },
+  // Legacy pre-v0.9.4 tag32 interface IDs (deduplicated into canonical id)
+  { id: "FRC20", hex: "b03c3088" },
+  { id: "FRC721", hex: "7e275a3a" },
+  { id: "FRC1155", hex: "08726523" },
+  { id: "FRC4626", hex: "8f78cd9b" },
 ];
 
 const PUBLIC_HOLDER_STANDARDS = new Set(["FRC20", "FRC721", "FRC1155", "FRC4626"]);
 const NFT_STANDARDS = new Set(["FRC721", "FRC1155"]);
 
+// v0.9.4 tag40 selectors
+const SEL_TRANSFER_40 = `0x${selectorHex("transfer(tag40,uint256)")}`;
+const SEL_TRANSFER_FROM_40 = `0x${selectorHex("transferFrom(tag40,tag40,uint256)")}`;
+const SEL_MINT_2_40 = `0x${selectorHex("mint(tag40,uint256)")}`;
+const SEL_MINT_NFT_40 = `0x${selectorHex("mint(tag40,uint256,string)")}`;
+const SEL_SAFE_TRANSFER_721_40 = `0x${selectorHex("safeTransferFrom(tag40,tag40,uint256,bytes)")}`;
+const SEL_SAFE_TRANSFER_1155_40 = `0x${selectorHex("safeTransferFrom(tag40,tag40,uint256,uint256,bytes)")}`;
+
+// Legacy tag32 selectors (for historical blocks)
 const SEL_TRANSFER = `0x${selectorHex("transfer(tag32,uint256)")}`;
 const SEL_TRANSFER_FROM = `0x${selectorHex("transferFrom(tag32,tag32,uint256)")}`;
 const SEL_MINT_2 = `0x${selectorHex("mint(tag32,uint256)")}`;
@@ -745,6 +789,7 @@ export function createIndexer(cfg: IndexerConfig) {
     const interfaces: string[] = [];
 
     for (const probe of FRC_PROBES) {
+      if (interfaces.includes(probe.id)) continue;
       const out = await callContractRead(addrLower, `80ada41b${probe.hex}`);
       if (out && out.length > 0 && out[0] === 1) {
         interfaces.push(probe.id);
@@ -1081,8 +1126,19 @@ export function createIndexer(cfg: IndexerConfig) {
   ): Promise<Record<string, unknown> | null> {
     const tagClean = holderTag32Hex.replace(/^0x/i, "").toLowerCase();
     if (tagClean.length !== 64 || /^0+$/.test(tagClean)) return null;
-    const out = await callContractRead(contractAddr, `${selectorHex("balanceOf(tag32)")}${tagClean}`);
-    const bal = decodeU256Le(out);
+    // Prefer canonical v0.9.4 `balanceOf(tag40)` with contract+chain-bound 40B tag, falling back to legacy `balanceOf(tag32)`.
+    let bal: bigint | undefined;
+    try {
+      const tag40Hex = deriveTag40Hex(tagClean, cfg.chainId, contractAddr);
+      const out40 = await callContractRead(contractAddr, `${selectorHex("balanceOf(tag40)")}${tag40Hex}`);
+      bal = decodeU256Le(out40);
+    } catch {
+      bal = undefined;
+    }
+    if (bal === undefined) {
+      const out32 = await callContractRead(contractAddr, `${selectorHex("balanceOf(tag32)")}${tagClean}`);
+      bal = decodeU256Le(out32);
+    }
     if (bal === undefined) return null;
     const balStr = bal.toString();
     return {
@@ -1517,8 +1573,20 @@ export function createIndexer(cfg: IndexerConfig) {
             if (ifaces.some((std) => PUBLIC_HOLDER_STANDARDS.has(std))) {
               const candidateTags = new Set<string>();
               if (callerTag && !/^0+$/.test(callerTag)) candidateTags.add(callerTag);
-              // Extract tag32 participants from transfer / transferFrom / mint / safeTransferFrom
-              if (sel === SEL_TRANSFER && payloadHex.length >= 8 + 64) {
+              // Extract raw 32B participant tags from v0.9.4 tag40 (40B = 80 hex) and legacy tag32 (32B = 64 hex) calls
+              if (sel === SEL_TRANSFER_40 && payloadHex.length >= 8 + 80) {
+                candidateTags.add(payloadHex.slice(8, 72));
+              } else if (
+                (sel === SEL_TRANSFER_FROM_40 ||
+                  sel === SEL_SAFE_TRANSFER_721_40 ||
+                  sel === SEL_SAFE_TRANSFER_1155_40) &&
+                payloadHex.length >= 8 + 160
+              ) {
+                candidateTags.add(payloadHex.slice(8, 72));
+                candidateTags.add(payloadHex.slice(88, 152));
+              } else if ((sel === SEL_MINT_2_40 || sel === SEL_MINT_NFT_40) && payloadHex.length >= 8 + 80) {
+                candidateTags.add(payloadHex.slice(8, 72));
+              } else if (sel === SEL_TRANSFER && payloadHex.length >= 8 + 64) {
                 candidateTags.add(payloadHex.slice(8, 72));
               } else if (sel === SEL_TRANSFER_FROM && payloadHex.length >= 8 + 128) {
                 candidateTags.add(payloadHex.slice(8, 72));
@@ -1537,12 +1605,25 @@ export function createIndexer(cfg: IndexerConfig) {
               }
             }
 
-            // Populate nft_items for FRC-721 / FRC-1155 transfers & mints (EXPLORER-003)
+            // Populate nft_items for FRC-721 / FRC-1155 transfers & mints (EXPLORER-003, v0.9.4 tag40 + legacy tag32)
             if (ifaces.some((std) => NFT_STANDARDS.has(std))) {
               let tokenIdHex: string | null = null;
               let ownerTag: string | null = null;
               let supply = "1";
-              if (sel === SEL_TRANSFER_FROM && payloadHex.length >= 8 + 192) {
+              if (
+                (sel === SEL_TRANSFER_FROM_40 || sel === SEL_SAFE_TRANSFER_721_40) &&
+                payloadHex.length >= 8 + 160 + 64
+              ) {
+                ownerTag = payloadHex.slice(88, 152);
+                tokenIdHex = payloadHex.slice(168, 232);
+              } else if ((sel === SEL_MINT_2_40 || sel === SEL_MINT_NFT_40) && payloadHex.length >= 8 + 80 + 64) {
+                ownerTag = payloadHex.slice(8, 72);
+                tokenIdHex = payloadHex.slice(88, 152);
+              } else if (sel === SEL_SAFE_TRANSFER_1155_40 && payloadHex.length >= 8 + 160 + 128) {
+                ownerTag = payloadHex.slice(88, 152);
+                tokenIdHex = payloadHex.slice(168, 232);
+                supply = u256LeHexToBigInt(payloadHex.slice(232, 296)).toString();
+              } else if (sel === SEL_TRANSFER_FROM && payloadHex.length >= 8 + 192) {
                 ownerTag = payloadHex.slice(72, 136);
                 tokenIdHex = payloadHex.slice(136, 200);
               } else if ((sel === SEL_MINT_2 || sel === SEL_MINT_NFT) && payloadHex.length >= 8 + 128) {

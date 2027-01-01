@@ -17,6 +17,7 @@ import {
   dedupeByKeys,
   deployRankKey,
   deriveFortAddressFromPubkey,
+  deriveTag40Hex,
   sanitizeMetadataString,
   verifyFinalityCertificateQuorum,
   type DdbLike,
@@ -1355,5 +1356,88 @@ describe("index-worker reliability & security invariants (FORTSCAN-016, FORTSCAN
     expect(newDirRow?.code_size).toBe(65273);
     expect(newDirRow?.verified).toBe(true);
     expect(newDirRow?.name).toBe("PreVerifiedContract");
+  });
+
+  it("v0.9.4 tag40: derives contract+chain-bound tag40 hex, detects FRC20 (0x4b0d7034), and indexes transfer(tag40,uint256) holders via balanceOf(tag40)", async () => {
+    // Ground-truth v0.9.4 Maranaia 4314 GrexieAdvisoryPool admin tag40 checksum
+    const advPool = "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g";
+    const advRaw = "789deb4f44f66363ffd4063cee76172af8a68f46cdf672572172db42616ca93b";
+    const advTag40Hex = deriveTag40Hex(advRaw, 4314, advPool);
+    expect(advTag40Hex).toHaveLength(80);
+    expect(advTag40Hex.startsWith(advRaw)).toBe(true);
+    // Zero sentinel remains 40 zero bytes
+    expect(deriveTag40Hex("00".repeat(32), 4314, advPool)).toBe("00".repeat(40));
+
+    const ddb = new MockDdb();
+    const tokenAddr = "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9";
+    const callerRaw = "11".repeat(32);
+    const recipientRaw = "22".repeat(32);
+    const recipientTag40 = deriveTag40Hex(recipientRaw, 4314, tokenAddr);
+    const callerTag40 = deriveTag40Hex(callerRaw, 4314, tokenAddr);
+
+    // Pre-seed FRC20 contract detected via v0.9.4 IFRC20 interface ID 0x4b0d7034
+    const calledHexes: string[] = [];
+    const bal500 = Buffer.alloc(32);
+    bal500.writeBigUInt64LE(500n, 0);
+    const indexer = createIndexer({
+      chainId: 4314,
+      tablePrefix: "fortscan",
+      ddb,
+      retryBaseDelayMs: 0,
+      rpcFetch: async <T>(p: string, init?: RequestInit): Promise<T> => {
+        if (p.startsWith("/code/")) {
+          return { has_code: true, code_hash: "ab".repeat(32), code_size: 4096 } as T;
+        }
+        if (p === "/call") {
+          const body = JSON.parse(String(init?.body || "{}"));
+          const hex = String(body.data_hex || "").toLowerCase();
+          calledHexes.push(hex);
+          // supportsInterface(0x80ada41b) and supportsInterface(0x4b0d7034) -> true
+          if (hex === "80ada41b80ada41b" || hex === "80ada41b4b0d7034") {
+            return { output_hex: "01" } as T;
+          }
+          if (hex.startsWith("80ada41b")) return { output_hex: "00" } as T;
+          // balanceOf(tag40) selector = 0x900a5b6b + 40B tag40
+          if (hex === `900a5b6b${recipientTag40}` || hex === `900a5b6b${callerTag40}`) {
+            return { output_hex: bal500.toString("hex") } as T;
+          }
+          return { output_hex: "" } as T;
+        }
+        throw new Error(`unexpected ${p}`);
+      },
+    });
+
+    await indexer.detectAndIndexContract(tokenAddr, 50, "cc".repeat(32));
+    const cRow = ddb.tables
+      .get("fortscan_4314_contracts")
+      ?.get(JSON.stringify({ address: tokenAddr }));
+    expect(cRow?.interfaces).toEqual(["FRC165", "FRC20"]);
+
+    // transfer(tag40,uint256) selector = 0x0983a48d + 40B recipientTag40 + 32B amount
+    const transferBlock = {
+      header: { height: 51, parent_hash: "00".repeat(32), timestamp_ms: 1798794051000 },
+      block_hash: "51".padStart(64, "0"),
+      txs: [
+        {
+          kind: {
+            Shielded: {
+              output_commitments: [],
+              nullifiers: [],
+              payload: `0983a48d${recipientTag40}${bal500.toString("hex")}`,
+              caller_tag: callerRaw,
+              target_contract: tokenAddr,
+            },
+          },
+        },
+      ],
+      receipts: [{ tx_hash: "ee".repeat(32), success: true, fuel_consumed: 750 }],
+    };
+    await indexer.indexBlock(transferBlock);
+
+    expect(calledHexes).toContain(`900a5b6b${recipientTag40}`);
+    expect(calledHexes).toContain(`900a5b6b${callerTag40}`);
+    const holders = Array.from(ddb.tables.get("fortscan_4314_token_holders")?.values() || []);
+    const recipientHolder = holders.find((h) => h.holder_tag32 === recipientRaw);
+    expect(recipientHolder?.balance_u256).toBe("500");
   });
 });

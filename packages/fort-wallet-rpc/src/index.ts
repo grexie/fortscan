@@ -47,8 +47,10 @@ const CANONICAL_FIP4_PRIMITIVES = new Set([
   "int256",
   "string",
   "bytes",
+  "bytes40",
   "address",
   "tag32",
+  "tag40",
 ]);
 
 function isValidCanonicalFip4Primitive(t: string): boolean {
@@ -248,6 +250,34 @@ function bytesToHexPrefixed(bytes: Uint8Array): string {
   return out;
 }
 
+const TAG40_BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+function encodeTag40Base36Bytes(tag40: Uint8Array): string {
+  if (tag40.length !== 40) throw new Error(`tag40 must be 40 bytes (got ${tag40.length})`);
+  // Reject malformed zero sentinel `[0; 32] || nonzero`
+  let rawNonZero = 0;
+  for (let i = 0; i < 32; i++) rawNonZero |= tag40[i];
+  if (rawNonZero === 0) {
+    let cksumNonZero = 0;
+    for (let i = 32; i < 40; i++) cksumNonZero |= tag40[i];
+    if (cksumNonZero !== 0) {
+      throw new Error("Malformed zero tag40 with non-zero checksum");
+    }
+  }
+  const buf = new Uint8Array(tag40);
+  const digits = new Array<string>(62);
+  for (let pos = 61; pos >= 0; pos--) {
+    let rem = 0;
+    for (let i = 0; i < 40; i++) {
+      const acc = (rem << 8) | buf[i];
+      buf[i] = Math.floor(acc / 36);
+      rem = acc % 36;
+    }
+    digits[pos] = TAG40_BASE36_ALPHABET[rem];
+  }
+  return `ft1${digits.join("")}`;
+}
+
 function readUnsignedLe(bytes: Uint8Array, offset: number, byteLen: number): bigint {
   if (offset + byteLen > bytes.length) {
     throw new Error(`Truncated ${byteLen}-byte unsigned integer at offset ${offset}`);
@@ -371,6 +401,16 @@ function decodeFip4ArgAt(
       if (offset + 32 > bytes.length) throw new Error(`Truncated ${canonType}`);
       const h = bytesToHexPrefixed(bytes.subarray(offset, offset + 32));
       return { value: h, formatted: h, nextOffset: offset + 32 };
+    }
+    case "tag40": {
+      if (offset + 40 > bytes.length) throw new Error("Truncated tag40");
+      const b36 = encodeTag40Base36Bytes(bytes.subarray(offset, offset + 40));
+      return { value: b36, formatted: b36, nextOffset: offset + 40 };
+    }
+    case "bytes40": {
+      if (offset + 40 > bytes.length) throw new Error("Truncated bytes40");
+      const h = bytesToHexPrefixed(bytes.subarray(offset, offset + 40));
+      return { value: h, formatted: h, nextOffset: offset + 40 };
     }
     case "string": {
       const len = Number(readUnsignedLe(bytes, offset, 2));

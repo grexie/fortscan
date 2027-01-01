@@ -8,6 +8,7 @@ import {
   enforceRouteReplayPolicy,
   initPostHog,
   isAuthOrSensitiveRoute,
+  maybeLoadSupportWidget,
   POSTHOG_DEFAULTS_DATE,
   REPLAY_BLOCK_SELECTOR,
   REPLAY_MASK_TEXT_SELECTOR,
@@ -18,9 +19,11 @@ import {
   sanitizePostHogEvent,
   sanitizeReplayAttribute,
   sanitizeUrlString,
+  SUPPORT_WIDGET_SCRIPT_SRC,
   type GrexieSupportReplayBridge,
   type PostHogClientLike,
   type PostHogMetaDocument,
+  type SupportWidgetDocument,
 } from "./posthog";
 
 function mockMetaDoc(values: Record<string, string>): PostHogMetaDocument {
@@ -352,14 +355,18 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
     expect(stopCalls).toBe(1);
     expect(bridge.isSessionReplayActive()).toBe(false);
 
-    // 2b. PRIVACY-001 / FORTSCAN-005: Auth routes (/oauth/authorize, /developers, /*/developers) completely disable replay & omit silent bridge!
+    // 2b. PRIVACY-001 / FORTSCAN-005: Auth routes (/oauth/*, /developers/*, /*/developers, /api) completely disable replay, omit silent bridge, and forbid support.js!
     for (const authRoute of [
+      "/oauth",
       "/oauth/authorize",
       "/oauth/authorize?client_id=test",
+      "/oauth/callback",
       "/developers",
+      "/developers/keys",
       "/testnet-maranaia/developers",
       "/mainnet/developers",
       "/api",
+      "/api/v1/status",
     ]) {
       expect(isAuthOrSensitiveRoute(authRoute)).toBe(true);
       resetPostHogForTests();
@@ -404,6 +411,41 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
         replayUrl: null,
       });
       expect(authStartCalls).toBe(0);
+
+      // support.js MUST NOT load on /oauth/*, /developers/*, or /api/* routes!
+      const appendedAuth: Array<{ src: string; async: boolean }> = [];
+      const authDoc: SupportWidgetDocument = {
+        querySelector: () => null,
+        createElement: () => ({ src: "", async: false }),
+        head: {
+          appendChild(node) {
+            appendedAuth.push(node as { src: string; async: boolean });
+          },
+        },
+      };
+      expect(maybeLoadSupportWidget(authRoute, authDoc)).toBe(false);
+      expect(appendedAuth).toHaveLength(0);
+    }
+
+    // Public explorer routes DO load hello.grexie.com/support.js (once, idempotently) while keeping PostHog external scripts disabled
+    for (const pubRoute of ["/", "/testnet-maranaia", "/testnet-maranaia/blocks", "/testnet-maranaia/tx/0xabc"]) {
+      expect(isAuthOrSensitiveRoute(pubRoute)).toBe(false);
+      const appended: Array<{ src: string; async: boolean }> = [];
+      const pubDoc: SupportWidgetDocument = {
+        querySelector: (sel) =>
+          sel.includes(SUPPORT_WIDGET_SCRIPT_SRC) && appended.length > 0 ? appended[0] : null,
+        createElement: () => ({ src: "", async: false }),
+        head: {
+          appendChild(node) {
+            appended.push(node as { src: string; async: boolean });
+          },
+        },
+      };
+      expect(maybeLoadSupportWidget(pubRoute, pubDoc)).toBe(true);
+      expect(appended).toEqual([{ src: SUPPORT_WIDGET_SCRIPT_SRC, async: true }]);
+      // Calling again does not duplicate the script tag
+      expect(maybeLoadSupportWidget(pubRoute, pubDoc)).toBe(true);
+      expect(appended).toHaveLength(1);
     }
 
     // SPA route guard stops any active recording upon navigating into /oauth/authorize or /developers
@@ -422,8 +464,8 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
     enforceRouteReplayPolicy("/developers", guardClient);
     expect(guardStopCalls).toBe(2);
 
-    // FORTSCAN-005: Zero remote <script> tags in web/index.html (hello.grexie.com/support.js removed);
-    // Support is a plain external link in Layout.tsx
+    // FORTSCAN-005: Raw web/index.html stays free of unconditional remote <script> tags so /oauth/* & /developers/*
+    // never inherit support.js statically; public routes receive support.js via server injection + maybeLoadSupportWidget().
     const indexHtml = fs.readFileSync(path.resolve(import.meta.dirname, "../../index.html"), "utf8");
     expect(indexHtml).not.toContain("hello.grexie.com/support.js");
     expect(indexHtml).not.toMatch(/<script\b[^>]*\bsrc=["']https?:\/\//i);

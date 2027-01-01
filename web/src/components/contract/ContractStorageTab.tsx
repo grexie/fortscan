@@ -42,7 +42,7 @@ export const ContractStorageTab: React.FC<{
 
   const [mapSlotIndex, setMapSlotIndex] = useState("4");
   const [mapKeyInput, setMapKeyInput] = useState("");
-  const [mapKeyType, setMapKeyType] = useState<"tag32" | "fort1" | "bytes32" | "uint256">("tag32");
+  const [mapKeyType, setMapKeyType] = useState<"tag40" | "tag32" | "fort1" | "bytes32" | "uint256">("tag40");
   const [mapMode, setMapMode] = useState<"slots" | "legacy">("slots");
   const [derivedKey, setDerivedKey] = useState("");
 
@@ -258,7 +258,7 @@ export const ContractStorageTab: React.FC<{
       <div className="fs-card p-4 space-y-3.5">
         <div>
           <h3 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-            <code>tag32</code> / <code>fort1</code> Mapping Key Helper
+            <code>tag40</code> / <code>tag32</code> / <code>fort1</code> Mapping Key Helper
           </h3>
           <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#8B949E]">
             Compute <code>keccak256(K || P)</code> slots or legacy <code>b:&lt;tag32&gt;</code> keys.
@@ -295,6 +295,7 @@ export const ContractStorageTab: React.FC<{
                   onChange={(e) => setMapKeyType(e.target.value as any)}
                   className="fs-input"
                 >
+                  <option value="tag40">tag40 (ft1... Base36)</option>
                   <option value="tag32">tag32 (64-hex)</option>
                   <option value="fort1">fort1... address</option>
                   <option value="bytes32">bytes32</option>
@@ -309,7 +310,7 @@ export const ContractStorageTab: React.FC<{
               type="text"
               value={mapKeyInput}
               onChange={(e) => setMapKeyInput(e.target.value)}
-              placeholder="fort1... or 0x..."
+              placeholder="ft1..., fort1..., or 0x..."
               className="fs-input font-mono"
             />
           </div>

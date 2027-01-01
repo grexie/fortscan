@@ -31,6 +31,7 @@ export const PROTOCOL_VERSION_V13_080 = 13;
 export const PROTOCOL_VERSION_V14_083 = 14;
 export const PROTOCOL_VERSION_V15_088 = 15;
 export const PROTOCOL_VERSION_V16_089 = 16;
+export const PROTOCOL_VERSION_V17_090 = 17;
 
 export const MARANAIA_TRUSTED_VALIDATORS: readonly string[] = [
   "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",

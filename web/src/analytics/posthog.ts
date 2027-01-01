@@ -13,8 +13,10 @@ export const REPLAY_BLOCK_SELECTOR =
   '.ph-no-capture, [data-ph-no-capture], [data-pii], input[type="file"], canvas[data-qr], [data-qr]';
 export const REPLAY_MASK_TEXT_SELECTOR = "*";
 
+export const SUPPORT_WIDGET_SCRIPT_SRC = "https://hello.grexie.com/support.js" as const;
+
 const AUTH_SENSITIVE_ROUTE_RE =
-  /^\/(?:(?:mainnet|testnet-maranaia)\/)?(?:oauth\/authorize|developers|api)(?:\/|$)/i;
+  /^\/(?:(?:mainnet|testnet-maranaia)\/)?(?:oauth|developers|api)(?:\/|$)/i;
 
 export function isAuthOrSensitiveRoute(pathname?: string): boolean {
   const raw =
@@ -25,6 +27,47 @@ export function isAuthOrSensitiveRoute(pathname?: string): boolean {
         : "";
   const clean = raw.split("?")[0]?.split("#")[0] ?? "";
   return AUTH_SENSITIVE_ROUTE_RE.test(clean);
+}
+
+export interface SupportWidgetDocument {
+  querySelector(selector: string): unknown;
+  createElement(tag: "script"): {
+    src: string;
+    async: boolean;
+    defer?: boolean;
+  };
+  head?: {
+    appendChild(node: unknown): unknown;
+  } | null;
+}
+
+/**
+ * Loads `https://hello.grexie.com/support.js` ONLY on public explorer routes.
+ * Strictly refuses to load on auth/developer routes (`/oauth/*`, `/developers/*`, `/api/*`),
+ * matching the server-enforced `AUTH_CSP` (`script-src 'self'`).
+ */
+export function maybeLoadSupportWidget(
+  pathname?: string,
+  doc: SupportWidgetDocument | null | undefined =
+    typeof document !== "undefined" ? (document as unknown as SupportWidgetDocument) : null,
+): boolean {
+  if (isAuthOrSensitiveRoute(pathname)) {
+    return false;
+  }
+  if (!doc || typeof doc.querySelector !== "function") {
+    return false;
+  }
+  if (doc.querySelector(`script[src="${SUPPORT_WIDGET_SCRIPT_SRC}"]`)) {
+    return true;
+  }
+  if (typeof doc.createElement !== "function" || !doc.head || typeof doc.head.appendChild !== "function") {
+    return false;
+  }
+  const script = doc.createElement("script");
+  script.src = SUPPORT_WIDGET_SCRIPT_SRC;
+  script.async = true;
+  doc.head.appendChild(script);
+  return true;
 }
 
 const REDACTED = "[redacted]";

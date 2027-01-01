@@ -7,7 +7,15 @@ import { useApp } from "../context/AppContext";
 import { HashText } from "../components/CopyButton";
 import { PrivacyBadge } from "../components/PrivacyBadge";
 import { RelativeTime } from "../components/RelativeTime";
-import { formatUnits, normalizeHex } from "../codec/fip4";
+import {
+  decodeFip4Value,
+  formatTag40,
+  formatUnits,
+  hexToBytes,
+  isValidFortAddress,
+  normalizeHex,
+  splitTupleTypes,
+} from "../codec/fip4";
 import { lookupSelectorName } from "../codec/standards";
 import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import { honeypotClient, type EncryptedNoteWire } from "../wallet/client";
@@ -368,10 +376,28 @@ export const TxDetailPage: React.FC = () => {
                     ),
                   },
                   {
-                    label: "Caller Tag (tag32)",
+                    label: "Caller Tag (tag40)",
                     val:
                       callerTagHex && !/^0+$/.test(callerTagHex) ? (
-                        <HashText value={`0x${callerTagHex}`} to={`/tag/${callerTagHex}`} full />
+                        <div className="space-y-1">
+                          {targetContract && isValidFortAddress(targetContract) && /^[0-9a-f]{64}$/.test(callerTagHex) ? (
+                            (() => {
+                              const t40 = formatTag40(callerTagHex, chainId, targetContract);
+                              return (
+                                <>
+                                  <div>
+                                    <HashText value={t40} to={`/tag/${t40}`} full />
+                                  </div>
+                                  <div className="text-[11px] text-[#71717A] dark:text-[#8B949E]">
+                                    Raw 32B tag: <HashText value={`0x${callerTagHex}`} to={`/tag/${callerTagHex}`} start={10} end={6} />
+                                  </div>
+                                </>
+                              );
+                            })()
+                          ) : (
+                            <HashText value={`0x${callerTagHex}`} to={`/tag/${callerTagHex}`} full />
+                          )}
+                        </div>
                       ) : targetContract ? (
                         <span className="text-[#71717A]">None (anonymous Mode A contract call)</span>
                       ) : (
@@ -506,6 +532,48 @@ export const TxDetailPage: React.FC = () => {
               <HashText value={targetContract} to={`/contract/${targetContract}`} full />
             </div>
           )}
+          {methodSig && payloadHex.length > 8 && (() => {
+            try {
+              const open = methodSig.indexOf("(");
+              const close = methodSig.lastIndexOf(")");
+              if (open < 0 || close <= open + 1) return null;
+              const argTypes = splitTupleTypes(methodSig.slice(open + 1, close));
+              const argBytes = hexToBytes(payloadHex.slice(8));
+              const decodedArgs: Array<{ idx: number; type: string; formatted: string }> = [];
+              let offset = 0;
+              for (let i = 0; i < argTypes.length; i++) {
+                const res = decodeFip4Value(argTypes[i], argBytes, offset);
+                decodedArgs.push({ idx: i, type: argTypes[i], formatted: res.formatted });
+                offset = res.nextOffset;
+              }
+              if (offset !== argBytes.length || decodedArgs.length === 0) return null;
+              return (
+                <div>
+                  <div className="fs-label mb-1.5">Decoded FIP-4 Arguments</div>
+                  <div className="divide-y divide-[#ECECE7] rounded-md border border-[#E5E5E0] dark:divide-[#20242C] dark:border-[#242830]">
+                    {decodedArgs.map((a) => (
+                      <div key={a.idx} className="grid grid-cols-1 gap-1 px-3 py-2 text-[12px] sm:grid-cols-12">
+                        <div className="font-mono text-[#71717A] sm:col-span-3">
+                          arg{a.idx} ({a.type})
+                        </div>
+                        <div className="break-all font-mono text-[#111113] sm:col-span-9 dark:text-[#EAECEF]">
+                          {a.type === "tag40" ? (
+                            <HashText value={a.formatted} to={`/tag/${a.formatted}`} full />
+                          ) : a.type === "address" && isValidFortAddress(a.formatted) ? (
+                            <HashText value={a.formatted} to={`/contract/${a.formatted}`} full />
+                          ) : (
+                            a.formatted
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            } catch {
+              return null;
+            }
+          })()}
           <div>
             <div className="fs-label mb-1">Raw Payload ({payloadHex.length / 2} bytes)</div>
             <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-[#0F1117] p-3 font-mono text-[11.5px] text-[#E6EDF3]">

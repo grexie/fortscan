@@ -19,7 +19,7 @@ contract ExampleToken {
     string public symbol;
     u8 public decimals;
     uint256 public totalSupply;
-    mapping(tag32 => uint256) public balanceOf;
+    mapping(tag40 => uint256) public balanceOf;
 
     function init(string memory _name, string memory _symbol, u8 _decimals, uint256 _supply) external {
         name = _name;
@@ -35,7 +35,7 @@ export const VerifyPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { chainId, netPath } = useApp();
   const [address, setAddress] = useState(searchParams.get("address") || "");
-  const [forcVersion, setForcVersion] = useState("v0.9.0");
+  const [forcVersion, setForcVersion] = useState("v0.9.4");
   const [storageTarget, setStorageTarget] = useState<"slots" | "legacy">("slots");
   const [entryFile, setEntryFile] = useState("src/Main.for");
   const [initArgsHex, setInitArgsHex] = useState("");
@@ -152,6 +152,7 @@ export const VerifyPage: React.FC = () => {
               onChange={(e) => setForcVersion(e.target.value)}
               className="fs-input font-mono"
             >
+              <option value="v0.9.4">forc v0.9.4 (Protocol V17 / tag40 Base36, FIP-1967 DAO Proxy &amp; Hardened FRI)</option>
               <option value="v0.9.0">forc v0.9.0 (Protocol V17 / Hardened FRI &amp; FIP-118)</option>
               <option value="v0.8.11">forc v0.8.11 (Protocol V16 / &gt;100b Proven FRI)</option>
               <option value="v0.8.10">forc v0.8.10 (Protocol V16 / &gt;100b Proven FRI)</option>

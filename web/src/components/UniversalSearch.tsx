@@ -12,7 +12,7 @@ export const UniversalSearch: React.FC<{
   placeholder?: string;
 }> = ({
   variant = "hero",
-  placeholder = "Search by address, transaction hash, block, token, tag32, or commitment",
+  placeholder = "Search by address, transaction hash, block, token, tag40 (ft1...), or commitment",
 }) => {
   const { chainId, netPath } = useApp();
   const navigate = useNavigate();
@@ -115,7 +115,7 @@ export const UniversalSearch: React.FC<{
               <option value="contracts" className="dark:bg-[#15171C]">Contracts</option>
               <option value="txs" className="dark:bg-[#15171C]">Transactions</option>
               <option value="blocks" className="dark:bg-[#15171C]">Blocks</option>
-              <option value="tags" className="dark:bg-[#15171C]">tag32</option>
+              <option value="tags" className="dark:bg-[#15171C]">tag40 / tag32</option>
             </select>
             <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[#71717A]" />
           </div>

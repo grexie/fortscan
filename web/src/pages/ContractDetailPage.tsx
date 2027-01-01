@@ -25,6 +25,7 @@ import {
   decodeFip4Value,
   encodeFip4Arg,
   fip4Selector,
+  formatTag40,
   formatUnits,
   hexToBytes,
   isValidFortAddress,
@@ -524,7 +525,7 @@ export const ContractDetailPage: React.FC = () => {
                 <tr>
                   <th>Txn Hash</th>
                   <th>Method</th>
-                  <th>Caller tag32</th>
+                  <th>Caller tag40</th>
                   <th>Age</th>
                   <th>Fuel</th>
                   <th>Status</th>
@@ -552,7 +553,14 @@ export const ContractDetailPage: React.FC = () => {
                         </td>
                         <td>
                           {t.caller_tag ? (
-                            <HashText value={`0x${t.caller_tag}`} to={`/tag/${t.caller_tag}`} />
+                            (() => {
+                              const rawTag = t.caller_tag.replace(/^0x/i, "").toLowerCase();
+                              const displayTag =
+                                /^[0-9a-f]{64}$/.test(rawTag) && isValidFortAddress(addr)
+                                  ? formatTag40(rawTag, chainId, addr)
+                                  : `0x${rawTag}`;
+                              return <HashText value={displayTag} to={`/tag/${displayTag}`} />;
+                            })()
                           ) : (
                             <span className="text-[#9CA3AF]">—</span>
                           )}
@@ -713,7 +721,7 @@ export const ContractDetailPage: React.FC = () => {
             <div className="fs-card overflow-hidden">
               <div className="fs-card-header">
                 <span className="text-[13px] font-medium text-[#4B5563] dark:text-[#9CA3AF]">
-                  Token Holders (Contract-Scoped tag32)
+                  Token Holders (Contract-Scoped tag40)
                 </span>
                 <span className="font-mono text-[11px] text-[#8B949E]">
                   fortscan_{chainId}_token_holders
@@ -724,7 +732,7 @@ export const ContractDetailPage: React.FC = () => {
                   <thead>
                     <tr>
                       <th>Rank</th>
-                      <th>Holder (tag32 / fort1)</th>
+                      <th>Holder (tag40 / fort1)</th>
                       <th>Quantity</th>
                       <th>Percentage</th>
                       <th>Last Active</th>
@@ -746,14 +754,21 @@ export const ContractDetailPage: React.FC = () => {
                           totalSupplyBig > 0n
                             ? Number((bal * 10_000n) / totalSupplyBig) / 100
                             : 0;
-                        const tagRoute = h.holder_tag32.startsWith("fort1")
-                          ? `/contract/${h.holder_tag32}`
-                          : `/tag/${h.holder_tag32.replace(/^0x/i, "")}`;
+                        const rawHolder = h.holder_tag32.trim();
+                        const rawHex = rawHolder.replace(/^0x/i, "").toLowerCase();
+                        const holderDisplay = rawHolder.startsWith("fort1")
+                          ? rawHolder
+                          : /^[0-9a-f]{64}$/.test(rawHex) && isValidFortAddress(addr)
+                            ? formatTag40(rawHex, chainId, addr)
+                            : rawHolder;
+                        const tagRoute = rawHolder.startsWith("fort1")
+                          ? `/contract/${rawHolder}`
+                          : `/tag/${holderDisplay.replace(/^0x/i, "")}`;
                         return (
                           <tr key={h.holder_tag32}>
                             <td className="font-mono text-[#71717A]">{idx + 1}</td>
                             <td>
-                              <HashText value={h.holder_tag32} to={tagRoute} start={12} end={6} />
+                              <HashText value={holderDisplay} to={tagRoute} start={12} end={6} />
                             </td>
                             <td className="font-mono font-medium tabular-nums">
                               {formatUnits(bal, isNft ? 0 : decimals, isNft ? 0 : 4)}{" "}
@@ -810,13 +825,22 @@ export const ContractDetailPage: React.FC = () => {
                         </div>
                         <div className="mt-0.5 text-[11px] text-[#71717A]">
                           Owner:{" "}
-                          <HashText
-                            value={item.owner_tag32}
-                            to={`/tag/${item.owner_tag32.replace(/^0x/i, "")}`}
-                            start={6}
-                            end={4}
-                            copy={false}
-                          />
+                          {(() => {
+                            const rawOwner = item.owner_tag32.replace(/^0x/i, "").toLowerCase();
+                            const ownerDisplay =
+                              /^[0-9a-f]{64}$/.test(rawOwner) && isValidFortAddress(addr)
+                                ? formatTag40(rawOwner, chainId, addr)
+                                : item.owner_tag32;
+                            return (
+                              <HashText
+                                value={ownerDisplay}
+                                to={`/tag/${ownerDisplay.replace(/^0x/i, "")}`}
+                                start={8}
+                                end={6}
+                                copy={false}
+                              />
+                            );
+                          })()}
                         </div>
                       </div>
                     ))}

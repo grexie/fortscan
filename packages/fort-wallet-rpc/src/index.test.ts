@@ -316,6 +316,39 @@ describe("@fortscan/fort-wallet-rpc security & schema invariants", () => {
     expect(decoded[0].formatted).toBe("0x" + "11".repeat(32));
     expect(decoded[1].formatted).toBe("1");
 
+    // v0.9.4 tag40 & bytes40 canonical FIP-4 signatures and 40-byte decoding
+    expect(computeFip4SelectorHex("transfer(tag40,uint256)")).toBe("0x0983a48d");
+    expect(computeFip4SelectorHex("onFRC20Received(bytes40,uint256,bytes)")).toBe("0xad537fe0");
+    expect(
+      WriteCallRequestSchema.safeParse({
+        writeSessionId: "ws_12345678",
+        chainId: 4314,
+        contractAddress: "fort1dqcqq93c6x6ur2eyl4g7kmj5vzmh9exnwtx8wevajg2v9mjy576q4zrwv9",
+        methodSignature: "transfer(tag40,uint256)",
+        selectorHex: "0x0983a48d",
+        calldataHex: "0x" + makeHex(40, "22") + "05" + "00".repeat(31),
+      }).success
+    ).toBe(true);
+    const decodedTag40 = decodeFip4CalldataArgs(
+      "transfer(tag40,uint256)",
+      "0x" + "00".repeat(40) + "05" + "00".repeat(31)
+    );
+    expect(decodedTag40[0].formatted).toBe("ft1" + "0".repeat(62));
+    expect(decodedTag40[1].formatted).toBe("5");
+    // Malformed zero tag40 (`[0; 32] || nonzero`) MUST be rejected
+    expect(() =>
+      decodeFip4CalldataArgs(
+        "transfer(tag40,uint256)",
+        "0x" + "00".repeat(39) + "01" + "05" + "00".repeat(31)
+      )
+    ).toThrow(/zero tag40/i);
+    // bytes40 decodes as 0x<80-hex>
+    const decodedB40 = decodeFip4CalldataArgs(
+      "onFRC20Received(bytes40,uint256,bytes)",
+      "0x" + "aa".repeat(40) + "01" + "00".repeat(31) + "0000"
+    );
+    expect(decodedB40[0].formatted).toBe("0x" + "aa".repeat(40));
+
     // Rejects spoofed selector claiming to be claimAirdrop(tag32,uint256) with transfer's selector
     expect(
       WriteCallRequestSchema.safeParse({

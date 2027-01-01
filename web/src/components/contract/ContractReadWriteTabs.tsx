@@ -16,6 +16,7 @@ import {
   bytesToHex,
   decodeMethodOutputs,
   encodeMethodCall,
+  extractRawTag32FromTag40,
   fip4SelectorHex,
   isValidFortAddress,
   methodCanonicalSignature,
@@ -50,24 +51,27 @@ async function resolveTag32ContractAllowance(
   inputsMeta: AbiMethod["inputs"],
   values: string[]
 ): Promise<boolean> {
-  let hasFort1Tag32 = false;
+  let hasFort1Tag = false;
   for (let i = 0; i < inputsMeta.length; i++) {
     const inp = inputsMeta[i];
-    if (inp.type === "tag32" && (values[i] || "").trim().toLowerCase().startsWith("fort1")) {
-      hasFort1Tag32 = true;
+    if (
+      (inp.type === "tag32" || inp.type === "tag40") &&
+      (values[i] || "").trim().toLowerCase().startsWith("fort1")
+    ) {
+      hasFort1Tag = true;
       const addr = values[i].trim().toLowerCase();
       if (!isValidFortAddress(addr)) {
-        throw new Error(`Invalid fort1... address in tag32 field "${inp.name}".`);
+        throw new Error(`Invalid fort1... address in ${inp.type} field "${inp.name}".`);
       }
       const code = await fortscanApi.getCode(chainId, addr);
       if (!code.has_code) {
         throw new Error(
-          `Blocked: "${inp.name}" is a contract-scoped tag32, NOT a user wallet address. "${addr}" has no deployed contract code on-chain — sending tokens to a raw user fort1... address hash permanently burns them! Obtain the recipient's contract-scoped 64-hex tag32 from Honeypot.`
+          `Blocked: "${inp.name}" is a contract-scoped ${inp.type}, NOT a user wallet address. "${addr}" has no deployed contract code on-chain — sending tokens to a raw user fort1... address hash permanently burns them! Obtain the recipient's contract-bound ${inp.type === "tag40" ? "ft1... tag40" : "64-hex tag32"} from Honeypot.`
         );
       }
     }
   }
-  return hasFort1Tag32;
+  return hasFort1Tag;
 }
 
 const ReadMethodCard: React.FC<{
@@ -104,6 +108,8 @@ const ReadMethodCard: React.FC<{
     }
     const encoded = encodeMethodCall(method, inputs, {
       allowContractAddressHashForTag32: allowContractTag32,
+      chainId,
+      contractAddress: address,
     });
     return bytesToHex(encoded, false);
   };
@@ -115,10 +121,16 @@ const ReadMethodCard: React.FC<{
     try {
       const allowContractTag32 = await resolveTag32ContractAllowance(chainId, method.inputs, inputs);
       const dataHex = buildCalldataHex(allowContractTag32);
+      const trimmedCaller = callerTag.trim();
+      const resolvedCallerHex = trimmedCaller
+        ? /^ft1/i.test(trimmedCaller)
+          ? (extractRawTag32FromTag40(trimmedCaller) ?? trimmedCaller)
+          : trimmedCaller
+        : undefined;
       const res = await fortscanApi.callContract(chainId, {
         to: address,
         data_hex: dataHex,
-        caller_tag_hex: callerTag.trim() || undefined,
+        caller_tag_hex: resolvedCallerHex,
         height: height.trim() ? Number(height.trim()) : undefined,
       });
       setRawHex(res.output_hex);
@@ -222,15 +234,19 @@ const ReadMethodCard: React.FC<{
                   setInputs((prev) => prev.map((v, idx) => (idx === i ? e.target.value : v)))
                 }
                 placeholder={
-                  inp.type === "tag32"
-                    ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
-                    : inp.type === "address"
-                      ? "fort1... contract address or 64-hex"
-                      : inp.type === "bytes4"
-                        ? "0xb03c3088"
-                        : inp.type === "bytes32"
-                          ? "0x..."
-                          : inp.type
+                  inp.type === "tag40"
+                    ? "ft1... (65-char contract+chain-bound tag40 from Honeypot)"
+                    : inp.type === "bytes40"
+                      ? "ft1... tag40 or 0x<80-hex bytes40>"
+                      : inp.type === "tag32"
+                        ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
+                        : inp.type === "address"
+                          ? "fort1... contract address or 64-hex"
+                          : inp.type === "bytes4"
+                            ? "0x4b0d7034"
+                            : inp.type === "bytes32"
+                              ? "0x..."
+                              : inp.type
                 }
                 className="fs-input font-mono"
               />
@@ -242,7 +258,7 @@ const ReadMethodCard: React.FC<{
               type="text"
               value={callerTag}
               onChange={(e) => setCallerTag(e.target.value)}
-              placeholder="Optional caller_tag_hex"
+              placeholder="Optional caller tag (ft1... or 64-hex)"
               data-pii="true"
               className="fs-input ph-no-capture font-mono text-[12px]"
             />
@@ -371,6 +387,7 @@ const WriteMethodCard: React.FC<{
       `0x${method.selector.trim().replace(/^0x/i, "").toLowerCase()}` !== computedSelHex
   );
   const selHex = computedSelHex;
+  const hasTag40Input = publicInputs.some((i) => i.type === "tag40" || i.type === "bytes40");
   const hasTag32Input = publicInputs.some((i) => i.type === "tag32");
 
   const onSubmit = async (e: React.FormEvent) => {
@@ -387,6 +404,8 @@ const WriteMethodCard: React.FC<{
       const allowContractTag32 = await resolveTag32ContractAllowance(chainId, publicInputs, inputs);
       const fullCalldata = encodeMethodCall(method, inputs, {
         allowContractAddressHashForTag32: allowContractTag32,
+        chainId,
+        contractAddress: address,
       });
       const argsOnlyHex = bytesToHex(fullCalldata.slice(4), true);
       const attachedBase = attachedFort.trim()
@@ -459,7 +478,15 @@ const WriteMethodCard: React.FC<{
           {method.description && (
             <p className="text-[12px] text-[#71717A] dark:text-[#8B949E]">{method.description}</p>
           )}
-          {hasTag32Input && (
+          {hasTag40Input && (
+            <div className="rounded-md border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[11.5px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
+              <strong>Contract-and-Chain-Bound tag40 Checksum:</strong> Enter the recipient&apos;s
+              65-char <code>ft1...</code> Base36 <code>tag40</code> derived in Honeypot for this
+              exact contract and chain ({chainId}). Checksums reject wrong-contract or cross-chain
+              tags before signing.
+            </div>
+          )}
+          {hasTag32Input && !hasTag40Input && (
             <div className="rounded-md border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[11.5px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
               <strong>Contract-Scoped tag32 Warning:</strong> Enter the recipient&apos;s 64-hex
               contract-scoped <code>tag32</code> (derived in Honeypot for this exact contract).
@@ -497,9 +524,13 @@ const WriteMethodCard: React.FC<{
                   setInputs((prev) => prev.map((v, idx) => (idx === i ? e.target.value : v)))
                 }
                 placeholder={
-                  inp.type === "tag32"
-                    ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
-                    : inp.type
+                  inp.type === "tag40"
+                    ? "ft1... (65-char contract+chain-bound tag40 from Honeypot)"
+                    : inp.type === "bytes40"
+                      ? "ft1... tag40 or 0x<80-hex bytes40>"
+                      : inp.type === "tag32"
+                        ? "0x<64-hex contract-scoped tag32> (never a user fort1... address)"
+                        : inp.type
                 }
                 className="fs-input font-mono"
               />

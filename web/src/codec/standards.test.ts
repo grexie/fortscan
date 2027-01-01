@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   buildStandardAbi,
+  FRC_STANDARDS,
   FRC4634_ABI,
+  getStandardInfo,
   KNOWN_SELECTORS,
   normalizeVerifiedAbi,
 } from "./standards";
 import { fip4SelectorHex, methodCanonicalSignature, parseCanonicalFip4Type } from "./fip4";
-import { findKnownContract } from "../api/networks";
+import { findKnownContract, NETWORKS } from "../api/networks";
 
 describe("@fortscan/standards ABI integrity & standard mapping (FORTSCAN-002, FORTSCAN-016)", () => {
   it("rejects ABI entries with spoofed selector OR name-vs-signature mismatch (FORTSCAN-002)", () => {
@@ -150,10 +152,48 @@ describe("@fortscan/standards ABI integrity & standard mapping (FORTSCAN-002, FO
     expect(v4634).toContain("redeemClaimAssets");
   });
 
-  it("pins sUSD decimals to 6 instead of 18 in MARANAIA_KNOWN_CONTRACTS (FORTSCAN-016)", () => {
+  it("pins v0.9.4 Maranaia/Mainnet genesis contracts, Protocol V17, and canonical FRC-165 interface IDs", () => {
+    expect(NETWORKS[4314].protocolVersion).toBe(17);
+    expect(NETWORKS[4314].genesisHash).toBe(
+      "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec"
+    );
+    expect(NETWORKS[4134].protocolVersion).toBe(17);
+
     const susd = findKnownContract("fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0");
     expect(susd?.symbol).toBe("sUSD");
     expect(susd?.decimals).toBe(6);
+
+    const adv4314 = findKnownContract("fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g", 4314);
+    expect(adv4314?.name).toBe("GrexieAdvisoryPool");
+    const inv4314 = findKnownContract("fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu", 4314);
+    expect(inv4314?.name).toBe("GrexieInvestorPool");
+    const dao4134 = findKnownContract("fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg", 4134);
+    expect(dao4134?.name).toContain("FortitudeGrantsDAO");
+
+    // Canonical v0.9.4 FRC-165 interface IDs
+    expect(getStandardInfo("FRC165")?.interfaceId).toBe("0x80ada41b");
+    expect(getStandardInfo("FRC20")?.interfaceId).toBe("0x4b0d7034");
+    expect(getStandardInfo("FRC20Push")?.interfaceId).toBe("0x5c766278");
+    expect(getStandardInfo("FRC20Receiver")?.interfaceId).toBe("0xad537fe0");
+    expect(getStandardInfo("FRC721")?.interfaceId).toBe("0xa5c4de59");
+    expect(getStandardInfo("FRC721Push")?.interfaceId).toBe("0x58708dd5");
+    expect(getStandardInfo("FRC721Receiver")?.interfaceId).toBe("0x1394f8fe");
+    expect(getStandardInfo("FRC1155")?.interfaceId).toBe("0x00fa2733");
+    expect(getStandardInfo("FRC1155Push")?.interfaceId).toBe("0xa5459cbf");
+    expect(getStandardInfo("FRC1155Receiver")?.interfaceId).toBe("0xf2b481dc");
+    expect(getStandardInfo("FRC4626")?.interfaceId).toBe("0xa9c00f7e");
+    expect(getStandardInfo("FRC2634ScopedPermit")?.interfaceId).toBe("0x3d5937a6");
+    expect(getStandardInfo("FIP4337")?.interfaceId).toBe("0x42b0ce3b");
+    expect(getStandardInfo("FIP1967")?.interfaceId).toBe("0x2166221e");
+    expect(getStandardInfo("FRC135")?.interfaceId).toBe("0xfcee43e3");
+    expect(FRC_STANDARDS.length).toBeGreaterThanOrEqual(15);
+
+    // Known v0.9.4 DAO + GrexieVestingPool + FRC-20 tag40 selectors
+    expect(KNOWN_SELECTORS["0x0983a48d"]).toBe("transfer(tag40,uint256)");
+    expect(KNOWN_SELECTORS["0xc5191f97"]).toBe("setReputation(tag40,u16,u64,u16)");
+    expect(KNOWN_SELECTORS["0x589076ad"]).toBe("addByTag(tag40,uint128,string)");
+    expect(parseCanonicalFip4Type("tag40")).toBe("tag40");
+    expect(parseCanonicalFip4Type("bytes40")).toBe("bytes40");
   });
 
   it("FORTSCAN-006: aligns client ABI validator with solid-app (conflicting kind/type, non-shielded private inputs, malformed selectors, leading-zero bytesN)", () => {

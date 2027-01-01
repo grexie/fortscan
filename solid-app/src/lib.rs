@@ -25,6 +25,7 @@ mod oauth;
 mod p256_fast;
 mod passkey;
 mod s3;
+mod tag40;
 mod tx_index;
 mod verify;
 mod vfs;
@@ -51,7 +52,17 @@ const DEFAULT_RPC_4134: &str = "https://rpc.mainnet.fortitude.grexie.com";
 #[cfg(target_arch = "wasm32")]
 const MAX_REQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// Strict auth/developer CSP (`script-src 'self'`, ZERO third-origin scripts including `hello.grexie.com`).
+pub const AUTH_CSP: &str = "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Public explorer CSP: allows `https://hello.grexie.com` support widget while keeping PostHog
+/// external scripts (`https://p.grexie.com`) strictly out of `script-src`.
+pub const PUBLIC_CSP: &str = "default-src 'self'; script-src 'self' https://hello.grexie.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://hello.grexie.com; img-src 'self' data: https:; connect-src 'self' https://rpc.testnet-maranaia.fortitude.grexie.com wss://rpc.testnet-maranaia.fortitude.grexie.com https://rpc.mainnet.fortitude.grexie.com wss://rpc.mainnet.fortitude.grexie.com https://honeypot.grexie.com https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+pub const DEFAULT_CSP: &str = PUBLIC_CSP;
+
+pub const SUPPORT_WIDGET_SCRIPT_TAG: &str =
+    "<script src=\"https://hello.grexie.com/support.js\" async></script>";
 
 pub fn is_auth_csp_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
@@ -59,26 +70,26 @@ pub fn is_auth_csp_path(path: &str) -> bool {
         .strip_prefix("mainnet/")
         .or_else(|| trimmed.strip_prefix("testnet-maranaia/"))
         .unwrap_or(trimmed);
-    sub == "oauth/authorize"
-        || sub.starts_with("oauth/authorize/")
+    sub == "oauth"
+        || sub.starts_with("oauth/")
         || sub == "developers"
         || sub.starts_with("developers/")
         || sub == "api"
         || sub.starts_with("api/")
 }
 
-/// Resolves the Content-Security-Policy header for `path`. Auth/developer routes (`/oauth/authorize`,
-/// `/developers`, `/api`) ALWAYS enforce strict `DEFAULT_CSP` (`script-src 'self'`), never allowing
-/// an env override to weaken script isolation (`FORTSCAN-005`).
+/// Resolves the Content-Security-Policy header for `path`. Auth/developer routes (`/oauth/*`,
+/// `/developers/*`, `/api/*`) ALWAYS enforce strict `AUTH_CSP` (`script-src 'self'`, zero
+/// `hello.grexie.com`), never allowing an env override to weaken script isolation (`FORTSCAN-005`).
 pub fn resolve_csp_for_path(path: &str, env_override: Option<&str>) -> String {
     if is_auth_csp_path(path) {
-        return DEFAULT_CSP.to_string();
+        return AUTH_CSP.to_string();
     }
     env_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| DEFAULT_CSP.to_string())
+        .unwrap_or_else(|| PUBLIC_CSP.to_string())
 }
 
 fn escape_html_attr(raw: &str) -> String {
@@ -142,12 +153,45 @@ pub fn render_index_html_with_posthog(
     rendered.into_bytes()
 }
 
+/// Renders `index.html` for a specific route `path`:
+/// - Injects PostHog `<meta>` tags when configured
+/// - Injects `https://hello.grexie.com/support.js` ONLY on public explorer routes; auth/developer
+///   routes (`/oauth/*`, `/developers/*`, `/api/*`) strictly omit it (`FORTSCAN-005`).
+pub fn render_index_html_for_path(
+    template: &[u8],
+    path: &str,
+    token: Option<&str>,
+    host: Option<&str>,
+    ui_host: Option<&str>,
+) -> Vec<u8> {
+    let with_ph = render_index_html_with_posthog(template, token, host, ui_host);
+    if is_auth_csp_path(path) {
+        return with_ph;
+    }
+    let Ok(html) = std::str::from_utf8(&with_ph) else {
+        return with_ph;
+    };
+    if html.contains("hello.grexie.com/support.js") {
+        return with_ph;
+    }
+    let lower = html.to_ascii_lowercase();
+    let Some(head_end) = lower.find("</head>") else {
+        return with_ph;
+    };
+    let mut rendered = String::with_capacity(html.len() + SUPPORT_WIDGET_SCRIPT_TAG.len() + 6);
+    rendered.push_str(&html[..head_end]);
+    rendered.push_str(SUPPORT_WIDGET_SCRIPT_TAG);
+    rendered.push_str("\n  ");
+    rendered.push_str(&html[head_end..]);
+    rendered.into_bytes()
+}
+
 const FORT_BASE_UNITS: u128 = 1_000_000_000_000_000_000;
 const FORT_MAX_SUPPLY_CAP: u128 = 100_000_000 * FORT_BASE_UNITS;
 const FORT_GENESIS_VESTING_CAP: u128 = 40_000_000 * FORT_BASE_UNITS;
 const FORT_VESTING_TERM_10Y_MS: u128 = 315_360_000_000;
 const FORT_VESTING_TERM_20Y_MS: u128 = 630_720_000_000;
-const MARANAIA_VESTING_GENESIS_MS: u64 = 1_798_484_400_000;
+const MARANAIA_VESTING_GENESIS_MS: u64 = 1_798_794_000_000;
 
 struct SsrVestingPoolSpec {
     label: &'static str,
@@ -517,16 +561,21 @@ pub fn render_supply_ssr_html(
     out.into_bytes()
 }
 
-pub fn render_index_html() -> Vec<u8> {
+pub fn render_index_html_for(path: &str) -> Vec<u8> {
     let token = std::env::var("POSTHOG_PROJECT_TOKEN").ok();
     let host = std::env::var("POSTHOG_HOST").ok();
     let ui_host = std::env::var("POSTHOG_UI_HOST").ok();
-    render_index_html_with_posthog(
+    render_index_html_for_path(
         vfs::INDEX_HTML,
+        path,
         token.as_deref(),
         host.as_deref(),
         ui_host.as_deref(),
     )
+}
+
+pub fn render_index_html() -> Vec<u8> {
+    render_index_html_for("/")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1144,7 +1193,7 @@ fn handle_oauth_route(
                 return;
             }
         }
-        let html = render_index_html();
+        let html = render_index_html_for(path);
         send_bytes(
             out,
             200,
@@ -2423,8 +2472,42 @@ pub fn search_dynamodb(
     allow_tag_activity: bool,
 ) -> Vec<Value> {
     let mut hits: Vec<Value> = Vec::new();
-    let hex_clean = q_trim.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
     let net_slug = if chain_id == 4134 { "mainnet" } else { "testnet-maranaia" };
+
+    // Support direct ft1... Base36 tag40 search
+    if q_trim.starts_with("ft1") || q_trim.starts_with("FT1") {
+        if let Some(raw_hex) = tag40::extract_raw_tag32_hex(q_trim) {
+            let canon_tag40 = q_trim.to_ascii_lowercase();
+            if allow_tag_activity {
+                if let Ok(acts) =
+                    dynamodb::query_pk(ddb, chain_id, "tag_activity", "caller_tag", &raw_hex, 1, true, None)
+                {
+                    if !acts.is_empty() {
+                        hits.push(json!({
+                            "kind": "tag32",
+                            "id": canon_tag40,
+                            "title": format!("Caller tag40 {}…", &canon_tag40[..14]),
+                            "subtitle": "Indexed contract-scoped activity found",
+                            "route": format!("/{net_slug}/tag/{canon_tag40}"),
+                            "badge": "TAG40",
+                        }));
+                        return hits;
+                    }
+                }
+            }
+            hits.push(json!({
+                "kind": "tag32",
+                "id": canon_tag40,
+                "title": format!("Caller tag40 {}…", &canon_tag40[..14]),
+                "subtitle": format!("Raw tag 0x{}…", &raw_hex[..16]),
+                "route": format!("/{net_slug}/tag/{canon_tag40}"),
+                "badge": "TAG40",
+            }));
+            return hits;
+        }
+    }
+
+    let hex_clean = q_trim.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
 
     if hex_clean.len() == 64 && hex_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         if let Ok(Some(cm)) =
@@ -2964,7 +3047,16 @@ fn handle_api_v1(
                 send_json(out, st, "no-store", &body, false);
                 return;
             }
-            let clean = tag_hex.trim_start_matches("0x").to_ascii_lowercase();
+            let Some(clean) = tag40::extract_raw_tag32_hex(tag_hex) else {
+                send_json(
+                    out,
+                    400,
+                    "no-store",
+                    &json!({ "error": "invalid tag (expected ft1... tag40 or 64-hex raw tag)" }),
+                    false,
+                );
+                return;
+            };
             match dynamodb::query_pk(&ddb, chain_id, "tag_activity", "caller_tag", &clean, limit, true, None) {
                 Ok(items) => send_json(
                     out,
@@ -3049,7 +3141,7 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
         let valid_snapshot = supply_opt
             .as_ref()
             .is_some_and(|s| is_valid_ssr_supply_snapshot(s, chain_id));
-        let html = render_supply_ssr_html(&render_index_html(), chain_id, supply_opt.as_ref(), Some(now));
+        let html = render_supply_ssr_html(&render_index_html_for(path), chain_id, supply_opt.as_ref(), Some(now));
         let cc = if valid_snapshot {
             "public, max-age=5, stale-while-revalidate=15"
         } else {
@@ -3070,12 +3162,17 @@ fn serve_spa_static(path: &str, is_head: bool, accepts_gzip: bool, out: Response
     }
 
     if trimmed.is_empty() || trimmed == "index.html" || !trimmed.contains('.') {
-        let html = render_index_html();
+        let html = render_index_html_for(path);
+        let cc = if is_auth_csp_path(path) {
+            "no-store"
+        } else {
+            "public, max-age=60, stale-while-revalidate=300"
+        };
         send_bytes(
             out,
             200,
             "text/html; charset=utf-8",
-            "public, max-age=60, stale-while-revalidate=300",
+            cc,
             &html,
             is_head,
             None,
@@ -3688,43 +3785,62 @@ mod tests {
                 .collect()
         };
 
-        let directives = parse_csp(DEFAULT_CSP);
+        // 1. Public explorer CSP allows hello.grexie.com support widget while keeping PostHog external scripts disabled.
+        let pub_dirs = parse_csp(PUBLIC_CSP);
+        let pub_script_src = pub_dirs.get("script-src").expect("public script-src directive");
+        assert_eq!(pub_script_src, "'self' https://hello.grexie.com");
+        assert!(!pub_script_src.contains("https://p.grexie.com"));
+        assert!(!pub_script_src.contains("us-assets.i.posthog.com"));
+        assert!(!pub_script_src.contains("us.i.posthog.com"));
+        assert!(!pub_script_src.contains("'unsafe-inline'"));
+        assert!(!pub_script_src.contains("blob:"));
 
-        // FORTSCAN-005: Strict `script-src 'self'` — zero third-origin scripts (neither p.grexie.com nor hello.grexie.com)
-        let script_src = directives.get("script-src").expect("script-src directive");
-        assert_eq!(script_src, "'self'");
-        assert!(!script_src.contains("https://p.grexie.com"));
-        assert!(!script_src.contains("https://hello.grexie.com"));
-        assert!(!script_src.contains("us-assets.i.posthog.com"));
-        assert!(!script_src.contains("us.i.posthog.com"));
-        assert!(!script_src.contains("'unsafe-inline'"));
-        assert!(!script_src.contains("blob:"));
+        let pub_style_src = pub_dirs.get("style-src").expect("public style-src directive");
+        assert!(pub_style_src.contains("https://hello.grexie.com"));
 
-        let style_src = directives.get("style-src").expect("style-src directive");
-        assert!(!style_src.contains("https://hello.grexie.com"));
+        let pub_worker_src = pub_dirs.get("worker-src").expect("public worker-src directive");
+        assert!(pub_worker_src.contains("'self'"));
+        assert!(pub_worker_src.contains("blob:"));
 
-        let worker_src = directives.get("worker-src").expect("worker-src directive");
-        assert!(worker_src.contains("'self'"));
-        assert!(worker_src.contains("blob:"));
+        let pub_connect_src = pub_dirs.get("connect-src").expect("public connect-src directive");
+        assert!(pub_connect_src.contains("https://p.grexie.com"));
+        assert!(pub_connect_src.contains("https://hello.grexie.com"));
+        assert!(pub_connect_src.contains("wss://hello.grexie.com"));
+        assert!(!pub_connect_src.contains("us-assets.i.posthog.com"));
+        assert!(!pub_connect_src.contains("us.i.posthog.com"));
+        assert!(!pub_connect_src.contains("blob:"));
 
-        let connect_src = directives.get("connect-src").expect("connect-src directive");
-        assert!(connect_src.contains("https://p.grexie.com"));
-        assert!(!connect_src.contains("https://hello.grexie.com"));
-        assert!(!connect_src.contains("wss://hello.grexie.com"));
-        assert!(!connect_src.contains("us-assets.i.posthog.com"));
-        assert!(!connect_src.contains("us.i.posthog.com"));
-        assert!(!connect_src.contains("blob:"));
+        for pub_path in ["/", "/testnet-maranaia", "/testnet-maranaia/blocks", "/mainnet/tx/0xabc"] {
+            assert!(!is_auth_csp_path(pub_path));
+            let resolved = resolve_csp_for_path(pub_path, None);
+            let dirs = parse_csp(&resolved);
+            assert_eq!(
+                dirs.get("script-src").map(String::as_str),
+                Some("'self' https://hello.grexie.com")
+            );
+        }
 
-        // FORTSCAN-005: Auth routes (/oauth/authorize, /developers, /*/developers) enforce strict `script-src 'self'`
-        // even if CONTENT_SECURITY_POLICY env override attempts to relax script-src!
-        let relaxed_env = Some("default-src 'self'; script-src 'self' https://evil.example");
+        // 2. FORTSCAN-005: Auth & developer routes (/oauth/*, /developers/*, /api/*) strictly enforce AUTH_CSP
+        // (`script-src 'self'`, zero hello.grexie.com anywhere) even if CONTENT_SECURITY_POLICY env override attempts to relax it!
+        let auth_base_dirs = parse_csp(AUTH_CSP);
+        assert_eq!(auth_base_dirs.get("script-src").map(String::as_str), Some("'self'"));
+        assert!(!AUTH_CSP.contains("hello.grexie.com"));
+        assert!(!AUTH_CSP.contains("us.i.posthog.com"));
+        assert!(!AUTH_CSP.contains("us-assets.i.posthog.com"));
+
+        let relaxed_env = Some("default-src 'self'; script-src 'self' https://hello.grexie.com https://evil.example");
         for auth_path in [
+            "/oauth",
             "/oauth/authorize",
+            "/oauth/callback",
             "/developers",
+            "/developers/keys",
             "/testnet-maranaia/developers",
             "/mainnet/developers",
             "/api",
+            "/api/v1/status",
         ] {
+            assert!(is_auth_csp_path(auth_path), "expected auth CSP path for `{auth_path}`");
             let resolved = resolve_csp_for_path(auth_path, relaxed_env);
             let auth_dirs = parse_csp(&resolved);
             assert_eq!(
@@ -3732,11 +3848,15 @@ mod tests {
                 Some("'self'"),
                 "auth path `{auth_path}` must strictly enforce script-src 'self'"
             );
+            assert!(
+                !resolved.contains("hello.grexie.com"),
+                "auth path `{auth_path}` must strictly forbid hello.grexie.com"
+            );
         }
     }
 
     #[test]
-    fn render_index_html_injects_escaped_posthog_meta_only_when_configured() {
+    fn render_index_html_injects_escaped_posthog_meta_and_gates_support_js_by_route() {
         let tpl = b"<!doctype html><html><head><title>Fortscan</title></head><body></body></html>";
         assert_eq!(render_index_html_with_posthog(tpl, None, None, None), tpl);
         assert_eq!(
@@ -3756,6 +3876,35 @@ mod tests {
         assert!(html.contains("<meta name=\"posthog-ui-host\" content=\"https://us.posthog.com\" />"));
         assert!(!html.contains("POSTHOG_MCP_HOST"));
         assert!(html.find("posthog-token").unwrap() < html.find("</head>").unwrap());
+
+        // Public explorer routes inject support.js in <head>
+        for pub_path in ["/", "/testnet-maranaia/blocks", "/testnet-maranaia/contract/fort1abc"] {
+            let out = render_index_html_for_path(tpl, pub_path, None, None, None);
+            let s = String::from_utf8(out).unwrap();
+            assert!(
+                s.contains(SUPPORT_WIDGET_SCRIPT_TAG),
+                "public route `{pub_path}` must include support.js"
+            );
+            assert!(s.find("support.js").unwrap() < s.find("</head>").unwrap());
+        }
+
+        // Auth/developer routes MUST NEVER inject support.js
+        for auth_path in [
+            "/oauth",
+            "/oauth/authorize",
+            "/developers",
+            "/developers/keys",
+            "/testnet-maranaia/developers",
+            "/mainnet/developers",
+            "/api",
+        ] {
+            let out = render_index_html_for_path(tpl, auth_path, None, None, None);
+            let s = String::from_utf8(out).unwrap();
+            assert!(
+                !s.contains("hello.grexie.com/support.js"),
+                "auth route `{auth_path}` must NEVER include support.js"
+            );
+        }
     }
 
     #[test]
@@ -3770,7 +3919,7 @@ mod tests {
             "supply_root": "0x8334887dd996715b78461be8d3a702ec65e1abf3bcae85e44d4afa1133b36bd1",
             "testnet_genesis_liquid": "1000000000000000000000000",
             "finality_certificate": {
-                "attestations": [{ "timestamp_ms": 1798687635000_u64 }]
+                "attestations": [{ "timestamp_ms": 1798997235000_u64 }]
             },
             "snapshot": {
                 "grexie_treasury_emitted": "1000000000000000000000000",

@@ -216,7 +216,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.9.0" },
+                    "forc_version": { "type": "string", "default": "v0.9.4" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -1152,13 +1152,12 @@ fn execute_tool(name: &str, args: &Value, auth: &AuthContext, public_origin: &st
             if !tx_index::tag_activity_indexing_enabled() {
                 return mcp_tool_err("Per-tag activity indexing is disabled by default for shielded privacy (EXPLORER-006). Set FORTSCAN_ENABLE_TAG_ACTIVITY_INDEX=1 to enable opt-in tag activity queries.");
             }
-            let Some(tag_raw) = args.get("tag32").and_then(|v| v.as_str()) else {
-                return mcp_tool_err("missing required argument `tag32`");
+            let Some(tag_raw) = args.get("tag32").or_else(|| args.get("tag40")).and_then(|v| v.as_str()) else {
+                return mcp_tool_err("missing required argument `tag32` (65-char ft1... tag40 or 64-hex raw tag)");
             };
-            let clean = tag_raw.trim().trim_start_matches("0x").to_ascii_lowercase();
-            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return mcp_tool_err("`tag32` must be a 64-character hex string");
-            }
+            let Some(clean) = crate::tag40::extract_raw_tag32_hex(tag_raw) else {
+                return mcp_tool_err("`tag32` must be a valid ft1... Base36 tag40 or 64-character hex string");
+            };
             let limit = match parse_bounded_u64(args, "limit", 1, 200, 50) {
                 Ok(n) => n as usize,
                 Err(e) => return mcp_tool_err(e),
@@ -2194,14 +2193,14 @@ Fortitude uses **FIPs** (protocol standards, analogous to Ethereum EIPs) and **F
 |---|---|---|---|
 | **Solidity / ABI** | **Forlica (`.for`) + FIP-4** | — | `https://fortitude.grexie.com/specs/FORLICA.md` & `FIP-4.md` |
 | **ERC-165** | **FRC-165** (`supportsInterface(bytes4)`) | `0x80ada41b` | `https://fortitude.grexie.com/specs/FRC-165.md` |
-| **ERC-20** (Public) | **FRC-20** (`uint256`, `tag32` balances, `iconUrl()`) | `0xb03c3088` | `https://fortitude.grexie.com/specs/FRC-20.md` |
+| **ERC-20** (Public) | **FRC-20** (`uint256`, `tag40` balances, `iconUrl()`) | `0x4b0d7034` | `https://fortitude.grexie.com/specs/FRC-20.md` |
 | **ERC-20** (Private ZK) | **FRC-34** (Shielded-map fungible token, hidden amounts/owners) | `0x8aca7b37` | `https://fortitude.grexie.com/specs/FRC-34.md` |
-| **ERC-721** (Public / ZK) | **FRC-721** / **FRC-734** (Private NFT) | `0x7e275a3a` / `0x08239655` | `https://fortitude.grexie.com/specs/FRC-721.md` & `FRC-734.md` |
-| **ERC-1155** (Public / ZK) | **FRC-1155** / **FRC-3455** (Private Multi-Token) | `0x08726523` / `0x3460c4e6` | `https://fortitude.grexie.com/specs/FRC-1155.md` & `FRC-3455.md` |
-| **ERC-2612** (Permit) | **FRC-2612** / **FRC-2634** (Private Permit) | `0x5e0c8e99` / `0xccd20671` | `https://fortitude.grexie.com/specs/FRC-2634.md` |
-| **ERC-4626** (Vault) | **FRC-4626** / **FRC-4634** (Private Vault) | `0x8f78cd9b` / `0x9d48c77a` | `https://fortitude.grexie.com/specs/FRC-4626.md` & `FRC-4634.md` |
-| **EIP-1967** (Proxy) | **FIP-1967** (Upgradeable storage slots & `delegate-call`) | — | `https://fortitude.grexie.com/specs/FIP-1967.md` |
-| **EIP-4337** (AA) | **FIP-4337** (PQ Account Abstraction & WebAuthn PRF) | — | `https://fortitude.grexie.com/specs/FIP-4337.md` |
+| **ERC-721** (Public / ZK) | **FRC-721** / **FRC-734** (Private NFT) | `0xa5c4de59` / `0x08239655` | `https://fortitude.grexie.com/specs/FRC-721.md` & `FRC-734.md` |
+| **ERC-1155** (Public / ZK) | **FRC-1155** / **FRC-3455** (Private Multi-Token) | `0x00fa2733` / `0x3460c4e6` | `https://fortitude.grexie.com/specs/FRC-1155.md` & `FRC-3455.md` |
+| **ERC-2612** (Permit) | **FRC-2634** (Private Permit / Scoped `tag40` Permit) | `0xccd20671` / `0x3d5937a6` | `https://fortitude.grexie.com/specs/FRC-2634.md` |
+| **ERC-4626** (Vault) | **FRC-4626** / **FRC-4634** (Private Vault) | `0xa9c00f7e` / `0x9d48c77a` | `https://fortitude.grexie.com/specs/FRC-4626.md` & `FRC-4634.md` |
+| **EIP-1967** (Proxy) | **FIP-1967** (Upgradeable storage slots & `delegate-call`) | `0x2166221e` | `https://fortitude.grexie.com/specs/FIP-1967.md` |
+| **EIP-4337** (AA) | **FIP-4337** (PQ Account Abstraction & WebAuthn PRF) | `0x42b0ce3b` | `https://fortitude.grexie.com/specs/FIP-4337.md` |
 | **Gas Sponsorship** | **FIP-103** (Shielded Paymaster & Mode B0 zero-FORT calls) | — | `https://fortitude.grexie.com/specs/FIP-103.md` |
 | **Programmable ZK** | **FIP-114** (L1–L3 Forlica ZK circuits) & **FIP-115** (Custody) | — | `https://fortitude.grexie.com/specs/FIP-114.md` & `FIP-115.md` |
 | **Grants DAO** | **FIP-116** (4-Pool 30M FORT DAO & Sponsorship Registry) | — | `https://fortitude.grexie.com/specs/FIP-116.md` |
