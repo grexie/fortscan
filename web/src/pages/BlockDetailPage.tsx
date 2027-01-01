@@ -139,14 +139,14 @@ export const BlockDetailPage: React.FC = () => {
     { label: "Transactions Root", key: "txs_root", value: normalizeHex(h.txs_root, true), since: "V1" },
     { label: "Witness Separation Root", key: "witness_root", value: normalizeHex(h.witness_root, true), since: "V1" },
     { label: "Receipts Root", key: "receipts_root", value: normalizeHex(h.receipts_root, true), since: "V1" },
-    { label: "Parent BFT QC Hash", key: "parent_qc_hash", value: normalizeHex(h.parent_qc_hash, true) || "—", since: "V10" },
-    { label: "Equivocation Evidence Root", key: "evidence_root", value: normalizeHex(h.evidence_root, true) || "—", since: "V10" },
-    { label: "Validator Committee Root", key: "committee_root", value: normalizeHex(h.committee_root, true) || "—", since: "V10" },
-    { label: "FIP-104 Supply Root", key: "supply_root", value: normalizeHex(h.supply_root, true) || "—", since: "V11" },
-    { label: "Proof Network Batch Seal Root", key: "batch_seal_root", value: normalizeHex(h.batch_seal_root, true) || "—", since: "V13" },
-    { label: "PQ Randomness Beacon Root", key: "beacon_root", value: normalizeHex(h.beacon_root, true) || "—", since: "V13" },
-    { label: "PoRep/PoSt Storage Root", key: "storage_root", value: normalizeHex(h.storage_root, true) || "—", since: "V13" },
-    { label: "Archive Manifest Root (6-of-10)", key: "archive_manifest_root", value: normalizeHex(h.archive_manifest_root, true) || "—", since: "V13" },
+    { label: "Parent BFT QC Hash", key: "parent_qc_hash", value: normalizeHex(h.parent_qc_hash, true) || "-", since: "V10" },
+    { label: "Equivocation Evidence Root", key: "evidence_root", value: normalizeHex(h.evidence_root, true) || "-", since: "V10" },
+    { label: "Validator Committee Root", key: "committee_root", value: normalizeHex(h.committee_root, true) || "-", since: "V10" },
+    { label: "FIP-104 Supply Root", key: "supply_root", value: normalizeHex(h.supply_root, true) || "-", since: "V11" },
+    { label: "Proof Network Batch Seal Root", key: "batch_seal_root", value: normalizeHex(h.batch_seal_root, true) || "-", since: "V13" },
+    { label: "PQ Randomness Beacon Root", key: "beacon_root", value: normalizeHex(h.beacon_root, true) || "-", since: "V13" },
+    { label: "PoRep/PoSt Storage Root", key: "storage_root", value: normalizeHex(h.storage_root, true) || "-", since: "V13" },
+    { label: "Archive Manifest Root (6-of-10)", key: "archive_manifest_root", value: normalizeHex(h.archive_manifest_root, true) || "-", since: "V13" },
   ];
 
   const tabs: Array<{ id: TabId; label: string; count?: number }> = [
@@ -466,7 +466,7 @@ export const BlockDetailPage: React.FC = () => {
                 </span>
               </div>
               <div className="md:col-span-8">
-                {r.value !== "—" ? <HashText value={r.value} full /> : <span className="text-[#9CA3AF]">—</span>}
+                {r.value !== "-" ? <HashText value={r.value} full /> : <span className="text-[#9CA3AF]">-</span>}
               </div>
             </div>
           ))}

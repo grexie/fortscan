@@ -66,7 +66,7 @@ async function resolveTag32ContractAllowance(
       const code = await fortscanApi.getCode(chainId, addr);
       if (!code.has_code) {
         throw new Error(
-          `Blocked: "${inp.name}" is a contract-scoped ${inp.type}, NOT a user wallet address. "${addr}" has no deployed contract code on-chain — sending tokens to a raw user fort1... address hash permanently burns them! Obtain the recipient's contract-bound ${inp.type === "tag40" ? "ft1... tag40" : "64-hex tag32"} from Honeypot.`
+          `Blocked: "${inp.name}" is a contract-scoped ${inp.type}, NOT a user wallet address. "${addr}" has no deployed contract code on-chain; sending tokens to a raw user fort1... address hash permanently burns them! Obtain the recipient's contract-bound ${inp.type === "tag40" ? "ft1... tag40" : "64-hex tag32"} from Honeypot.`
         );
       }
     }
@@ -490,7 +490,7 @@ const WriteMethodCard: React.FC<{
             <div className="rounded-md border border-[#F5D08A] bg-[#FFFBEB] px-3 py-2 text-[11.5px] text-[#92400E] dark:border-[#4D3B18] dark:bg-[#231B0B] dark:text-[#FBBF24]">
               <strong>Contract-Scoped tag32 Warning:</strong> Enter the recipient&apos;s 64-hex
               contract-scoped <code>tag32</code> (derived in Honeypot for this exact contract).
-              Never paste a raw user <code>fort1...</code> address — doing so burns tokens permanently.
+              Never paste a raw user <code>fort1...</code> address, as doing so burns tokens permanently.
             </div>
           )}
           {publicInputs.map((inp, i) => (

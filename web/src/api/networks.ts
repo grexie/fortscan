@@ -271,7 +271,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     code_hash: "01cfa40c12ec35e64f41ec06f5166e70335bf129682194cab989d60c3a8a32ae",
     code_size: 7165,
     verified: false,
-    description: "Canonical Block-0 FIP-120 FortitudeBugBountyProxy receiving host-enforced 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and FIP-119 disclosures.",
+    description: "Canonical Block-0 Fortitude Bounty proxy receiving 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and public disclosures.",
   },
   {
     address: "fort17l9pk77rs30t2y58swqrnnjrhapkyrag0mr6mq0s908z74fqg60qxz820d",
@@ -335,7 +335,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
-    name: "Pool 1 — Ecosystem Development Vesting",
+    name: "Pool 1 - Ecosystem Development Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -345,7 +345,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort1f6k6u80mzafr5fkpyvx4faav0vq6nvmhkuq93cygswhw4wg9wt5sm7l6cl",
-    name: "Pool 2 — Community Adoption Vesting",
+    name: "Pool 2 - Community Adoption Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -355,7 +355,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort1z9y57ydhdjf4gh3gpk4eac0uq0a2rh7r9dmhhzjxr02r6gjwk8gqngqw78",
-    name: "Pool 3 — Security & Audits Vesting",
+    name: "Pool 3 - Security & Audits Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -365,7 +365,7 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
-    name: "Pool 4 — Sponsored Tx Pool Vesting",
+    name: "Pool 4 - Sponsored Tx Pool Vesting",
     interfaces: ["FIP101", "FIP103"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -430,7 +430,7 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     code_hash: "01cfa40c12ec35e64f41ec06f5166e70335bf129682194cab989d60c3a8a32ae",
     code_size: 7165,
     verified: false,
-    description: "Canonical Mainnet Block-0 FIP-120 FortitudeBugBountyProxy receiving host-enforced 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and FIP-119 disclosures.",
+    description: "Canonical Mainnet Block-0 Fortitude Bounty proxy receiving 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and public disclosures.",
   },
   {
     address: "fort16eyvwl9lhvmdnl4ztjfj2qa6yjg925yednuhh45t95nlntqd533q5d6dfz",
@@ -494,7 +494,7 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort137tlhw0lxxzszpd5m9ct4waxd5xg542k89h45elq2wjdtacdnfds2a7te6",
-    name: "Pool 1 — Ecosystem Development Vesting",
+    name: "Pool 1 - Ecosystem Development Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -504,7 +504,7 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort1gtm5mafsy52xtyfvcny5rvp0k89xkcrcae6qdn79vksdvktgwy8q8gzusd",
-    name: "Pool 2 — Community Adoption Vesting",
+    name: "Pool 2 - Community Adoption Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -514,7 +514,7 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort1ld4qq80kaw3swpajwh3rm3evs0pgkqt4gpnaa62zep88sq6htalqtrqvtc",
-    name: "Pool 3 — Security & Audits Vesting",
+    name: "Pool 3 - Security & Audits Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
@@ -524,7 +524,7 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
   },
   {
     address: "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
-    name: "Pool 4 — Sponsored Tx Pool Vesting",
+    name: "Pool 4 - Sponsored Tx Pool Vesting",
     interfaces: ["FIP101", "FIP103"],
     deploy_height: 0,
     code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",

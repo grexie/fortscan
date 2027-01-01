@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import {
-  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   HelpCircle,
   Loader2,
   RefreshCw,
   Search,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { fortscanApi } from "../api/client";
@@ -30,7 +28,6 @@ import {
 } from "../codec/fip4";
 import {
   decodeKnownEventArgs,
-  formatLiquidityDestKind,
   formatLiquidityKind,
   isSafeGithubRationaleUrl,
 } from "../codec/standards";
@@ -108,10 +105,6 @@ function readU128Le(b: Uint8Array, off: number): bigint {
   return v;
 }
 
-/**
- * Decodes `FortitudeLiquidityPool.poolInfo()` FIP-4 output:
- * `(u64, bytes32, tag40, uint128, uint128, uint128, uint128, uint128, uint128, u64)`.
- */
 export function decodePoolInfoOutput(outputHex: string): LiquidityPoolInfo {
   const bytes = hexToBytes(outputHex);
   const res = decodeFip4Value(
@@ -145,10 +138,6 @@ export function decodePoolInfoOutput(outputHex: string): LiquidityPoolInfo {
   };
 }
 
-/**
- * Decodes `FortitudeLiquidityPool.getIssuanceDisclosure(u64)` FIP-4 output:
- * `(string venue, string recipientName, string reason, string rationaleUrl, bytes32 rationaleHash)`.
- */
 export function decodeIssuanceDisclosureOutput(outputHex: string): {
   venue: string;
   recipientName: string;
@@ -168,10 +157,6 @@ export function decodeIssuanceDisclosureOutput(outputHex: string): {
   };
 }
 
-/**
- * Decodes `FortitudeLiquidityPool.getIssuanceLpHolding(u64, address)` FIP-4 output:
- * `(bool registered, uint256 balance)`.
- */
 export function decodeIssuanceLpHoldingOutput(outputHex: string): {
   registered: boolean;
   balance: bigint;
@@ -182,7 +167,12 @@ export function decodeIssuanceLpHoldingOutput(outputHex: string): {
   return { registered: vals[0], balance: vals[1] };
 }
 
-function formatDestDisplay(destKind: number, destIdBytes: Uint8Array, chainId?: number, poolAddr?: string): string {
+function formatDestDisplay(
+  destKind: number,
+  destIdBytes: Uint8Array,
+  chainId?: number,
+  poolAddr?: string
+): string {
   if (destKind === 0) {
     try {
       return encodeFortAddress(destIdBytes);
@@ -200,15 +190,6 @@ function formatDestDisplay(destKind: number, destIdBytes: Uint8Array, chainId?: 
   return bytesToHex(destIdBytes, true);
 }
 
-/**
- * Decodes `FortitudeLiquidityPool.listIssuances(u64, u64)` FIP-4 `bytes` output.
- * Wire layout inside `bytes`:
- *   `totalCount(u64 LE, 8B) || returnedCount(u32 LE, 4B)`
- *   Per record: `id(8B) || kind(1B) || destKind(1B) || destId(32B) || amount(16B) ||
- *   claimed(16B) || returnedFort(16B) || cancelledAmt(16B) || issuedAtMs(8B) ||
- *   cancelled(1B) || rationaleHash(32B) || venueLen(1B) || venue || nameLen(1B) ||
- *   recipientName || urlLen(u16 LE, 2B) || rationaleUrl`.
- */
 export function decodeListIssuancesOutput(
   outputHex: string,
   chainId?: number,
@@ -288,7 +269,7 @@ type RationaleCheckState =
   | { state: "error"; message: string };
 
 export const LiquidityPoolPage: React.FC = () => {
-  const { chainId, network, netPath } = useApp();
+  const { chainId, network } = useApp();
   const poolAddr = network.liquidityPoolAddress;
 
   const [poolInfo, setPoolInfo] = useState<LiquidityPoolInfo | null>(null);
@@ -297,12 +278,10 @@ export const LiquidityPoolPage: React.FC = () => {
   const [issuances, setIssuances] = useState<LiquidityIssuanceRecord[]>([]);
   const [lpHoldings, setLpHoldings] = useState<LpHoldingRecord[]>([]);
   const [rationaleChecks, setRationaleChecks] = useState<Record<string, RationaleCheckState>>({});
-  const [expandedExcerpt, setExpandedExcerpt] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notDeployed, setNotDeployed] = useState(false);
 
-  // Manual LP holding lookup form
   const [lookupIssuanceId, setLookupIssuanceId] = useState("1");
   const [lookupLpToken, setLookupLpToken] = useState("");
   const [lookupBusy, setLookupBusy] = useState(false);
@@ -322,7 +301,7 @@ export const LiquidityPoolPage: React.FC = () => {
               actual_sha3_256: null,
               bytes_len: 0,
               excerpt: null,
-              reason: "Rationale URL does not match commit-pinned GitHub blob policy",
+              reason: "URL does not match commit-pinned GitHub policy",
             },
           },
         }));
@@ -397,7 +376,6 @@ export const LiquidityPoolPage: React.FC = () => {
         setAvailableOverride(null);
       }
 
-      // Paginate `listIssuances(offset, 25)` up to `issuanceCount`
       const total = Number(parsedInfo.issuanceCount);
       const collected: LiquidityIssuanceRecord[] = [];
       const listSel = fip4Selector("listIssuances(u64,u64)");
@@ -418,7 +396,6 @@ export const LiquidityPoolPage: React.FC = () => {
         if (page.items.length === 0) break;
       }
 
-      // Enrich every issuance with full 4-field disclosure (including `reason`) via `getIssuanceDisclosure(id)`
       const enriched = await Promise.all(
         collected.map(async (item) => {
           try {
@@ -442,16 +419,13 @@ export const LiquidityPoolPage: React.FC = () => {
         })
       );
 
-      // Show newest issuances first
       enriched.sort((a, b) => (b.id > a.id ? 1 : b.id < a.id ? -1 : 0));
       setIssuances(enriched);
 
-      // Trigger server-side GitHub SHA3-256 rationale verification for every issuance
       for (const item of enriched) {
         void verifySingleRationale(item.id.toString(), item.rationaleUrl, item.rationaleHash);
       }
 
-      // Discover registered on-chain LP token positions from `IssuanceLpTokenRegistered` logs
       const discoveredPairs = new Map<string, { issuanceId: bigint; lpToken: string }>();
       if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value?.logs)) {
         for (const l of logsRes.value.logs) {
@@ -497,7 +471,7 @@ export const LiquidityPoolPage: React.FC = () => {
       }
     } catch (err) {
       console.error("[fortscan:liquidity-pool] load failed", formatErrorLogMeta(err));
-      setError(err instanceof Error ? err.message : "Failed to load FortitudeLiquidityPool state");
+      setError(err instanceof Error ? err.message : "Failed to load Liquidity Pool state");
     } finally {
       setLoading(false);
     }
@@ -512,12 +486,12 @@ export const LiquidityPoolPage: React.FC = () => {
     setLookupError(null);
     setLookupResult(null);
     if (!/^\d+$/.test(lookupIssuanceId.trim()) || BigInt(lookupIssuanceId.trim()) <= 0n) {
-      setLookupError("Enter a positive issuance ID (1, 2, …).");
+      setLookupError("Enter a positive disbursement ID.");
       return;
     }
     const cleanTok = lookupLpToken.trim().toLowerCase();
     if (!isValidFortAddress(cleanTok)) {
-      setLookupError("Enter a valid Bech32m fort1... FRC-20 LP token contract address.");
+      setLookupError("Enter a valid fort1... LP token address.");
       return;
     }
     setLookupBusy(true);
@@ -533,7 +507,12 @@ export const LiquidityPoolPage: React.FC = () => {
         data_hex: bytesToHex(q, false),
       });
       const h = decodeIssuanceLpHoldingOutput(r.output_hex);
-      setLookupResult({ issuanceId: id, lpToken: cleanTok, registered: h.registered, balance: h.balance });
+      setLookupResult({
+        issuanceId: id,
+        lpToken: cleanTok,
+        registered: h.registered,
+        balance: h.balance,
+      });
     } catch (err) {
       setLookupError(err instanceof Error ? err.message : "LP holding lookup failed");
     } finally {
@@ -541,532 +520,316 @@ export const LiquidityPoolPage: React.FC = () => {
     }
   };
 
+  const renderRationaleStatus = (idStr: string) => {
+    const check = rationaleChecks[idStr];
+    if (!check || check.state === "loading") {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] text-[#71717A]">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          Checking
+        </span>
+      );
+    }
+    if (check.state === "done" && check.data.status === "matched") {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#157347] dark:text-[#6EE7B7]">
+          <CheckCircle2 className="h-3.5 w-3.5" />
+          Verified
+        </span>
+      );
+    }
+    if (check.state === "done" && check.data.status === "mismatch") {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#991B1B] dark:text-[#FCA5A5]">
+          <XCircle className="h-3.5 w-3.5" />
+          Mismatch
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 text-[11px] text-[#92400E] dark:text-[#FCD34D]">
+        <HelpCircle className="h-3.5 w-3.5" />
+        Unavailable
+      </span>
+    );
+  };
+
   const poolCap = poolInfo?.poolCap ?? LIQUIDITY_POOL_CAP;
   const availableFort = availableOverride ?? poolInfo?.availableFort ?? 0n;
   const totalDisbursed = poolInfo?.totalDisbursed ?? 0n;
   const totalReserved = poolInfo?.totalReserved ?? 0n;
   const totalReturnedFort = poolInfo?.totalReturnedFort ?? 0n;
-  const totalCancelled = poolInfo?.totalCancelled ?? 0n;
-  const outstandingAllocations =
-    totalDisbursed > totalReturnedFort ? totalDisbursed - totalReturnedFort : 0n;
-  const activeLpHoldings = lpHoldings.filter((h) => h.balance > 0n);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
-              FIP-119 Genesis Liquidity Pool
-            </h1>
-            <span className="fs-pill-shielded">Immutable Block-0 Custody</span>
-          </div>
-          <p className="mt-1 max-w-3xl text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-            Ring-fenced 500,000 FORT genesis liquidity reserve carved from Grexie&apos;s 10M allocation.
-            Every outflow requires on-chain 4-field public disclosure (recipient name, reason,
-            commit-pinned GitHub rationale URL, and NIST FIPS 202 SHA3-256 digest) with zero
-            upgrade, mint, or undisclosed withdrawal paths.
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
+        <div className="min-w-0">
+          <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
+            Liquidity Pool
+          </h1>
+          <p className="mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
+            Genesis liquidity custody with mandatory public disclosure on every disbursement.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Link to={netPath(`/contract/${poolAddr}`)} className="fs-btn-secondary">
-            Inspect Contract
-          </Link>
-          <button
-            type="button"
-            onClick={() => void loadPoolState()}
-            disabled={loading}
-            className="fs-btn-primary"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => void loadPoolState()}
+          disabled={loading}
+          className="fs-btn-secondary shrink-0"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
       </div>
 
-      {/* Contract Metadata Strip */}
-      <div className="fs-card p-4 text-[12.5px]">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div>
-            <div className="fs-label">Contract Address (FortitudeLiquidityPool)</div>
-            <div className="mt-1">
-              <HashText value={poolAddr} to={`/contract/${poolAddr}`} full />
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">Pinned Block-0 Issuer (tag40)</div>
-            <div className="mt-1">
-              {poolInfo?.issuer ? (
-                <HashText value={poolInfo.issuer} to={`/tag/${poolInfo.issuer}`} start={14} end={8} />
-              ) : (
-                <span className="font-mono text-[#71717A]">—</span>
-              )}
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">FIP-115 On-Chain Custody Balance</div>
-            <div className="mt-1 font-mono font-semibold text-[#111113] dark:text-white">
-              {custody ? `${formatUnits(custody.custody_balance, 18, 4)} FORT` : "500,000 FORT cap"}
-            </div>
-          </div>
+      {/* Compact Contract Bar */}
+      <div className="fs-card flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-[12.5px]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[#71717A]">Contract</span>
+          <HashText value={poolAddr} to={`/contract/${poolAddr}`} start={12} end={8} />
         </div>
-      </div>
-
-      {notDeployed && (
-        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] p-4 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
-          <div className="font-semibold">Awaiting Protocol V18 (v0.9.5) Genesis Activation</div>
-          <p className="mt-1 text-[12.5px]">
-            <code>FortitudeLiquidityPool</code> at <code className="font-mono">{poolAddr}</code>{" "}
-            does not yet have live bytecode on {network.name} (Chain {chainId}). Once V18 activates
-            at Block 0, live balances, issuances, LP custody holdings, and commit-pinned GitHub
-            rationale verifications will populate automatically here.
-          </p>
-        </div>
-      )}
-
-      {error && (
-        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
-          {error}
-        </div>
-      )}
-
-      {/* Key Metrics Grid */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        <div className="fs-card p-4">
-          <div className="fs-label">Available Balance (Unreserved)</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
-            {poolInfo ? `${formatUnits(availableFort, 18, 4)} FORT` : loading ? "Loading..." : "—"}
+        {poolInfo?.issuer && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="text-[#71717A]">Issuer</span>
+            <HashText value={poolInfo.issuer} to={`/tag/${poolInfo.issuer}`} start={12} end={8} />
           </div>
-          <div className="mt-0.5 font-mono text-[11.5px] text-[#71717A]">
-            Pool cap: {formatUnits(poolCap, 18, 0)} FORT
-          </div>
-        </div>
-
-        <div className="fs-card p-4">
-          <div className="fs-label">Total Disbursed</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
-            {poolInfo ? `${formatUnits(totalDisbursed, 18, 4)} FORT` : loading ? "Loading..." : "—"}
-          </div>
-          <div className="mt-0.5 font-mono text-[11.5px] text-[#71717A]">
-            Across {poolInfo ? poolInfo.issuanceCount.toString() : "0"} disclosed issuance(s)
-          </div>
-        </div>
-
-        <div className="fs-card p-4">
-          <div className="fs-label">Reserved / Pending Claims</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
-            {poolInfo ? `${formatUnits(totalReserved, 18, 4)} FORT` : loading ? "Loading..." : "—"}
-          </div>
-          <div className="mt-0.5 font-mono text-[11.5px] text-[#71717A]">
-            Cancelled unclaimed: {poolInfo ? `${formatUnits(totalCancelled, 18, 4)} FORT` : "0 FORT"}
-          </div>
-        </div>
-
-        <div className="fs-card p-4">
-          <div className="fs-label">Total Returned FORT</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#157347] dark:text-[#6EE7B7]">
-            {poolInfo
-              ? `${formatUnits(totalReturnedFort, 18, 4)} FORT`
-              : loading
-                ? "Loading..."
-                : "—"}
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Returned via <code>returnFort</code> or LP redemption (re-issuance requires new disclosure)
-          </div>
-        </div>
-
-        <div className="fs-card p-4">
-          <div className="fs-label">Outstanding Allocations</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
-            {poolInfo
-              ? `${formatUnits(outstandingAllocations, 18, 4)} FORT`
-              : loading
-                ? "Loading..."
-                : "—"}
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Net disbursed minus returned FORT
-          </div>
-        </div>
-
-        <div className="fs-card p-4">
-          <div className="fs-label">Held On-Chain LP Positions</div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
-            {activeLpHoldings.length} active
-            <span className="ml-1.5 text-[12px] font-normal text-[#71717A]">
-              ({lpHoldings.length} registered)
+        )}
+        {custody && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="text-[#71717A]">Custody</span>
+            <span className="font-mono font-medium tabular-nums text-[#111113] dark:text-white">
+              {formatUnits(custody.custody_balance, 18, 2)} FORT
             </span>
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Restricted FRC-20 custody (redeemable only into native FORT)
-          </div>
-        </div>
-      </div>
-
-      {/* Publicly Disclosed Issuances */}
-      <div className="fs-card overflow-hidden">
-        <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Disclosed Liquidity Issuances ({issuances.length})
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Every issuance below is read directly from on-chain state and cross-checked against
-              its commit-pinned GitHub rationale document via NIST FIPS 202 SHA3-256.
-            </p>
-          </div>
-        </div>
-
-        {loading && issuances.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">
-            Loading on-chain liquidity pool issuances…
-          </div>
-        ) : issuances.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">
-            No liquidity issuances have been recorded on-chain yet. Full 500,000 FORT remains
-            unspent in immutable Block-0 custody.
-          </div>
-        ) : (
-          <div className="divide-y divide-[#E5E5E0] dark:divide-[#262932]">
-            {issuances.map((item) => {
-              const idStr = item.id.toString();
-              const check = rationaleChecks[idStr];
-              const safeUrl = isSafeGithubRationaleUrl(item.rationaleUrl);
-              const outstanding =
-                item.claimed > item.returnedFort ? item.claimed - item.returnedFort : 0n;
-              const pendingClaim = item.cancelled
-                ? 0n
-                : item.amount > item.claimed
-                  ? item.amount - item.claimed
-                  : 0n;
-              const statusLabel = item.cancelled
-                ? item.claimed > 0n
-                  ? "Partially Cancelled"
-                  : "Cancelled"
-                : pendingClaim > 0n
-                  ? item.claimed > 0n
-                    ? "Partially Claimed"
-                    : "Pending Claim"
-                  : outstanding === 0n && item.claimed > 0n
-                    ? "Fully Returned"
-                    : "Disbursed";
-              const itemLps = lpHoldings.filter((h) => h.issuanceId === item.id);
-
-              return (
-                <div key={idStr} className="space-y-3 p-4 text-[13px]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-[#111113] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-white dark:bg-[#F4F4F5] dark:text-[#111113]">
-                        Issuance #{idStr}
-                      </span>
-                      <span className="fs-pill-scoped">{formatLiquidityKind(item.kind)}</span>
-                      <span className="fs-pill-muted">{statusLabel}</span>
-                      {item.venue && (
-                        <span className="rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
-                          Venue: {item.venue}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3 text-[12px] text-[#71717A]">
-                      {item.issuedAtMs > 0 && <RelativeTime timestampMs={item.issuedAtMs} withUtc />}
-                    </div>
-                  </div>
-
-                  {/* Amounts Row */}
-                  <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[12px] sm:grid-cols-5 dark:border-[#262932] dark:bg-[#191C22]">
-                    <div>
-                      <div className="font-sans text-[11px] text-[#71717A]">Allocated</div>
-                      <div className="mt-0.5 font-semibold text-[#111113] dark:text-white">
-                        {formatUnits(item.amount, 18, 4)} FORT
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[11px] text-[#71717A]">Claimed</div>
-                      <div className="mt-0.5 font-semibold text-[#111113] dark:text-white">
-                        {formatUnits(item.claimed, 18, 4)} FORT
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[11px] text-[#71717A]">Pending Claim</div>
-                      <div className="mt-0.5 text-[#4E2A9E] dark:text-[#C4B5FD]">
-                        {formatUnits(pendingClaim, 18, 4)} FORT
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[11px] text-[#71717A]">Returned</div>
-                      <div className="mt-0.5 text-[#157347] dark:text-[#6EE7B7]">
-                        {formatUnits(item.returnedFort, 18, 4)} FORT
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[11px] text-[#71717A]">Outstanding</div>
-                      <div className="mt-0.5 font-semibold text-[#111113] dark:text-white">
-                        {formatUnits(outstanding, 18, 4)} FORT
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Mandatory 4-Field Public Disclosure (STRICTLY ESCAPED PLAIN TEXT) */}
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    <div>
-                      <div className="fs-label">1. Recipient Name</div>
-                      <div className="mt-0.5 break-words font-medium text-[#111113] dark:text-white">
-                        {item.recipientName}
-                      </div>
-                      <div className="mt-1 text-[11.5px] text-[#71717A]">
-                        Destination ({formatLiquidityDestKind(item.destKind)}):{" "}
-                        {item.destKind === 0 && isValidFortAddress(item.destDisplay) ? (
-                          <HashText value={item.destDisplay} to={`/contract/${item.destDisplay}`} />
-                        ) : (item.destKind === 1 || item.destKind === 2) &&
-                          item.destDisplay.startsWith("ft1") ? (
-                          <HashText value={item.destDisplay} to={`/tag/${item.destDisplay}`} />
-                        ) : (
-                          <HashText value={item.destDisplay} />
-                        )}
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="fs-label">2. Public Reason</div>
-                      <div className="mt-0.5 whitespace-pre-wrap break-words text-[#374151] dark:text-[#D1D5DB]">
-                        {item.reason || "—"}
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="fs-label">3. Commit-Pinned Rationale URL</div>
-                      <div className="mt-0.5 break-all font-mono text-[12px]">
-                        {safeUrl ? (
-                          <a
-                            href={item.rationaleUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="fs-link inline-flex items-center gap-1"
-                          >
-                            <span>{item.rationaleUrl}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span className="text-[#52525B] dark:text-[#A1A1AA]">
-                            {item.rationaleUrl}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="fs-label">4. Rationale SHA3-256 Digest</span>
-                        <div className="flex items-center gap-1.5">
-                          {check?.state === "loading" && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                              Verifying…
-                            </span>
-                          )}
-                          {check?.state === "done" && check.data.status === "matched" && (
-                            <span className="fs-pill-shielded inline-flex items-center gap-1">
-                              <CheckCircle2 className="h-3 w-3" />
-                              Verified Match ({check.data.bytes_len.toLocaleString()} B)
-                            </span>
-                          )}
-                          {check?.state === "done" && check.data.status === "mismatch" && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
-                              <XCircle className="h-3 w-3" />
-                              Hash Mismatch
-                            </span>
-                          )}
-                          {((check?.state === "done" && check.data.status === "unavailable") ||
-                            check?.state === "error") && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#F5D0A9] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
-                              <HelpCircle className="h-3 w-3" />
-                              Currently Unavailable
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void verifySingleRationale(
-                                idStr,
-                                item.rationaleUrl,
-                                item.rationaleHash
-                              )
-                            }
-                            className="rounded border border-[#E5E5E0] px-1.5 py-0.5 text-[11px] text-[#52525B] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#A1A1AA] dark:hover:bg-[#1E2129]"
-                          >
-                            Re-check
-                          </button>
-                        </div>
-                      </div>
-                      <div className="mt-1">
-                        <HashText value={item.rationaleHash} full />
-                      </div>
-                      {check?.state === "done" && check.data.status === "mismatch" && check.data.actual_sha3_256 && (
-                        <div className="mt-1 text-[11.5px] text-[#B91C1C] dark:text-[#FCA5A5]">
-                          Fetched SHA3-256: <code className="font-mono">{check.data.actual_sha3_256}</code>
-                        </div>
-                      )}
-                      {check?.state === "done" && check.data.excerpt && (
-                        <div className="mt-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedExcerpt((prev) => ({ ...prev, [idStr]: !prev[idStr] }))
-                            }
-                            className="text-[11.5px] font-medium text-[#4E2A9E] hover:underline dark:text-[#C4B5FD]"
-                          >
-                            {expandedExcerpt[idStr] ? "Hide rationale excerpt" : "View plain-text rationale excerpt"}
-                          </button>
-                          {expandedExcerpt[idStr] && (
-                            <pre className="mt-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words rounded border border-[#E5E5E0] bg-[#F7F7F5] p-2.5 font-mono text-[11.5px] text-[#111113] dark:border-[#262932] dark:bg-[#13151A] dark:text-[#E5E7EB]">
-                              {check.data.excerpt}
-                            </pre>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {itemLps.length > 0 && (
-                    <div className="rounded-lg border border-[#E5E5E0] p-2.5 text-[12px] dark:border-[#262932]">
-                      <div className="fs-label mb-1">Registered LP Token Custody</div>
-                      <div className="flex flex-wrap gap-3">
-                        {itemLps.map((lp) => (
-                          <div key={lp.lpToken} className="flex items-center gap-2 font-mono">
-                            <HashText value={lp.lpToken} to={`/contract/${lp.lpToken}`} />
-                            <span className="text-[#52525B] dark:text-[#A1A1AA]">
-                              Balance: {lp.balance.toString()}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
           </div>
         )}
       </div>
 
-      {/* Held On-Chain LP Positions & Live Verification Lookup */}
-      <div className="fs-card overflow-hidden">
-        <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Restricted On-Chain FRC-20 LP Token Custody
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              LP tokens returned to the pool can never be transferred to the issuer — they can only
-              be redeemed directly back into native FORT held in pool custody.
-            </p>
+      {notDeployed && (
+        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] px-4 py-3 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
+          Liquidity Pool contract is not active yet on {network.name} (Chain {chainId}).
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
+          {error}
+        </div>
+      )}
+
+      {/* 3 Concise KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Balance</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
+            {poolInfo ? `${formatUnits(availableFort, 18, 2)} FORT` : loading ? "Loading..." : "-"}
+          </div>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            {formatUnits(poolCap, 18, 0)} FORT cap
           </div>
         </div>
 
-        <div className="space-y-4 p-4">
-          {lpHoldings.length > 0 ? (
-            <div className="overflow-x-auto">
-              <table className="fs-table">
-                <thead>
-                  <tr>
-                    <th>Issuance ID</th>
-                    <th>FRC-20 LP Token</th>
-                    <th>Registered</th>
-                    <th className="text-right">Tracked LP Balance</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {lpHoldings.map((lp) => (
-                    <tr key={`${lp.issuanceId.toString()}:${lp.lpToken}`}>
-                      <td className="font-mono font-medium">#{lp.issuanceId.toString()}</td>
-                      <td>
-                        <HashText value={lp.lpToken} to={`/contract/${lp.lpToken}`} full />
-                      </td>
-                      <td>
-                        <span className={lp.registered ? "fs-pill-shielded" : "fs-pill-muted"}>
-                          {lp.registered ? "Registered" : "No"}
-                        </span>
-                      </td>
-                      <td className="text-right font-mono tabular-nums">
-                        {lp.balance.toString()}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="text-[12.5px] text-[#71717A]">
-              No registered FRC-20 LP token positions indexed in recent pool logs.
-            </div>
-          )}
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Disbursed</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
+            {poolInfo ? `${formatUnits(totalDisbursed, 18, 2)} FORT` : loading ? "Loading..." : "-"}
+          </div>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            Returned: {poolInfo ? `${formatUnits(totalReturnedFort, 18, 2)} FORT` : "0 FORT"}
+          </div>
+        </div>
 
-          {/* Direct On-Chain `getIssuanceLpHolding(id, lpToken)` Query */}
-          <form
-            onSubmit={onLookupLpHolding}
-            className="grid grid-cols-1 gap-2.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 sm:grid-cols-12 dark:border-[#262932] dark:bg-[#191C22]"
-          >
-            <div className="sm:col-span-3">
-              <label className="fs-label mb-1 block">Issuance ID</label>
-              <input
-                type="text"
-                value={lookupIssuanceId}
-                onChange={(e) => setLookupIssuanceId(e.target.value)}
-                placeholder="1"
-                className="fs-input font-mono text-[12px]"
-              />
-            </div>
-            <div className="sm:col-span-7">
-              <label className="fs-label mb-1 block">LP Token Address (fort1...)</label>
-              <input
-                type="text"
-                value={lookupLpToken}
-                onChange={(e) => setLookupLpToken(e.target.value)}
-                placeholder="fort1..."
-                className="fs-input font-mono text-[12px]"
-              />
-            </div>
-            <div className="flex items-end sm:col-span-2">
-              <button
-                type="submit"
-                disabled={lookupBusy || notDeployed}
-                className="fs-btn-secondary w-full justify-center"
-              >
-                <Search className="h-3.5 w-3.5" />
-                {lookupBusy ? "Checking..." : "Query"}
-              </button>
-            </div>
-            {lookupError && (
-              <div className="sm:col-span-12 text-[12px] text-[#B91C1C] dark:text-[#FCA5A5]">
-                {lookupError}
-              </div>
-            )}
-            {lookupResult && (
-              <div className="sm:col-span-12 flex flex-wrap items-center gap-3 font-mono text-[12px] text-[#111113] dark:text-white">
-                <ShieldCheck className="h-4 w-4 text-[#157347] dark:text-[#6EE7B7]" />
-                <span>Issuance #{lookupResult.issuanceId.toString()}</span>
-                <span>Registered: {lookupResult.registered ? "true" : "false"}</span>
-                <span>Tracked Balance: {lookupResult.balance.toString()}</span>
-              </div>
-            )}
-          </form>
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Pending</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+            {poolInfo ? `${formatUnits(totalReserved, 18, 2)} FORT` : loading ? "Loading..." : "-"}
+          </div>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            {poolInfo ? `${poolInfo.issuanceCount.toString()} total disbursements` : "0 disbursements"}
+          </div>
         </div>
       </div>
 
-      {/* Security Notice */}
-      <div className="flex items-start gap-2.5 rounded-xl border border-[#E5E5E0] bg-[#F7F7F5] p-3.5 text-[12px] text-[#52525B] dark:border-[#262932] dark:bg-[#15171C] dark:text-[#9CA3AF]">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#71717A]" />
-        <p>
-          All on-chain disclosure fields are rendered strictly as escaped plain text. Only
-          commit-pinned GitHub blob URLs matching{" "}
-          <code>https://github.com/&lt;owner&gt;/&lt;repo&gt;/blob/&lt;40-hex&gt;/&lt;path&gt;</code>{" "}
-          are linked and verified server-side against <code>raw.githubusercontent.com</code> (256
-          KiB cap, zero redirects, NIST FIPS 202 SHA3-256).
-        </p>
+      {/* Disbursements Table */}
+      <div className="fs-card overflow-hidden">
+        <div className="fs-card-header">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Disbursements ({issuances.length})
+          </h2>
+        </div>
+
+        {loading && issuances.length === 0 ? (
+          <div className="p-8 text-center text-[13px] text-[#71717A]">Loading disbursements...</div>
+        ) : issuances.length === 0 ? (
+          <div className="p-8 text-center text-[13px] text-[#71717A]">
+            No disbursements recorded yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="fs-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Recipient</th>
+                  <th>Type</th>
+                  <th className="text-right">Amount</th>
+                  <th>Status</th>
+                  <th>Rationale</th>
+                  <th className="text-right">Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {issuances.map((item) => {
+                  const idStr = item.id.toString();
+                  const safeUrl = isSafeGithubRationaleUrl(item.rationaleUrl);
+                  const pendingClaim = item.cancelled
+                    ? 0n
+                    : item.amount > item.claimed
+                      ? item.amount - item.claimed
+                      : 0n;
+                  const statusLabel = item.cancelled
+                    ? "Cancelled"
+                    : pendingClaim > 0n
+                      ? "Pending"
+                      : item.claimed > 0n && item.returnedFort >= item.claimed
+                        ? "Returned"
+                        : "Disbursed";
+
+                  return (
+                    <tr key={idStr}>
+                      <td className="whitespace-nowrap font-mono font-semibold text-[#111113] dark:text-white">
+                        #{idStr}
+                      </td>
+                      <td className="min-w-[180px] max-w-[260px]">
+                        <div className="truncate font-medium text-[#111113] dark:text-[#F4F4F5]" title={item.recipientName}>
+                          {item.recipientName || "-"}
+                        </div>
+                        {item.reason && (
+                          <div className="mt-0.5 truncate text-[11.5px] text-[#71717A]" title={item.reason}>
+                            {item.reason}
+                          </div>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap text-[12.5px] text-[#52525B] dark:text-[#A1A1AA]">
+                        {formatLiquidityKind(item.kind)}
+                      </td>
+                      <td className="whitespace-nowrap text-right font-mono font-medium tabular-nums">
+                        {formatUnits(item.amount, 18, 2)} FORT
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <span className={statusLabel === "Disbursed" ? "fs-pill-shielded" : "fs-pill-muted"}>
+                          {statusLabel}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          {safeUrl ? (
+                            <a
+                              href={item.rationaleUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="fs-link inline-flex items-center gap-1 text-[12px]"
+                              title={item.rationaleUrl}
+                            >
+                              GitHub
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          ) : (
+                            <span className="text-[12px] text-[#71717A]">Unpinned</span>
+                          )}
+                          {renderRationaleStatus(idStr)}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap text-right text-[12px] text-[#71717A]">
+                        {item.issuedAtMs > 0 ? <RelativeTime timestampMs={item.issuedAtMs} /> : "-"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
+
+      {/* Held LP Positions & Lookup (collapsed unless LP holdings exist) */}
+      {lpHoldings.length > 0 && (
+        <div className="fs-card overflow-hidden">
+          <div className="fs-card-header">
+            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+              Held LP Positions ({lpHoldings.length})
+            </h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="fs-table">
+              <thead>
+                <tr>
+                  <th>Disbursement</th>
+                  <th>LP Token</th>
+                  <th className="text-right">Balance</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lpHoldings.map((h) => (
+                  <tr key={`${h.issuanceId}:${h.lpToken}`}>
+                    <td className="whitespace-nowrap font-mono">#{h.issuanceId.toString()}</td>
+                    <td className="whitespace-nowrap">
+                      <HashText value={h.lpToken} to={`/contract/${h.lpToken}`} start={12} end={8} />
+                    </td>
+                    <td className="whitespace-nowrap text-right font-mono tabular-nums">
+                      {h.balance.toString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <details className="fs-card group overflow-hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13px] font-medium text-[#52525B] hover:bg-[#FAFAF8] dark:text-[#A1A1AA] dark:hover:bg-[#191C22]">
+          <span>Check LP token custody by disbursement ID</span>
+          <ChevronDown className="h-4 w-4 text-[#71717A] transition-transform group-open:rotate-180" />
+        </summary>
+        <form
+          onSubmit={(e) => void onLookupLpHolding(e)}
+          className="flex flex-wrap items-end gap-3 border-t border-[#E5E5E0] p-4 dark:border-[#262932]"
+        >
+          <div className="w-28">
+            <label className="fs-label mb-1 block">ID</label>
+            <input
+              type="text"
+              value={lookupIssuanceId}
+              onChange={(e) => setLookupIssuanceId(e.target.value)}
+              className="fs-input font-mono"
+            />
+          </div>
+          <div className="min-w-[220px] flex-1">
+            <label className="fs-label mb-1 block">LP Token Address</label>
+            <input
+              type="text"
+              value={lookupLpToken}
+              onChange={(e) => setLookupLpToken(e.target.value)}
+              placeholder="fort1..."
+              className="fs-input font-mono"
+            />
+          </div>
+          <button type="submit" disabled={lookupBusy} className="fs-btn-secondary">
+            <Search className="h-3.5 w-3.5" />
+            {lookupBusy ? "Checking..." : "Check"}
+          </button>
+          {lookupError && (
+            <div className="w-full text-[12px] text-[#991B1B] dark:text-[#FCA5A5]">{lookupError}</div>
+          )}
+          {lookupResult && (
+            <div className="w-full font-mono text-[12px] text-[#111113] dark:text-[#F4F4F5]">
+              Disbursement #{lookupResult.issuanceId.toString()}:{" "}
+              {lookupResult.registered ? `Registered, balance ${lookupResult.balance.toString()}` : "Not registered"}
+            </div>
+          )}
+        </form>
+      </details>
     </div>
   );
 };

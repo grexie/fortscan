@@ -1216,7 +1216,7 @@ export function normalizeVerifiedAbi(
       continue;
     }
 
-    // FORTSCAN-006: Align with solid-app validator — reject conflicting `kind` (forc ABI) vs `type` (Solidity ABI)
+    // FORTSCAN-006: Align with solid-app validator - reject conflicting `kind` (forc ABI) vs `type` (Solidity ABI)
     const kindOpt =
       typeof entry.kind === "string" && entry.kind.trim() !== ""
         ? entry.kind.trim().toLowerCase()

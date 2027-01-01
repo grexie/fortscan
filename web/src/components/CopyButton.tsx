@@ -53,17 +53,21 @@ export const HashText: React.FC<{
   const display = full ? value : shortenHash(value, start, end);
   const resolvedTo = to ? netPath(to) : undefined;
   return (
-    <span className={`inline-flex items-center gap-1 font-mono tabular-nums ${className}`}>
+    <span className={`inline-flex max-w-full min-w-0 items-center gap-1 font-mono tabular-nums ${className}`}>
       {resolvedTo ? (
-        <Link to={resolvedTo} title={value} className="fs-link">
+        <Link
+          to={resolvedTo}
+          title={value}
+          className={full ? "fs-link break-all" : "fs-link whitespace-nowrap"}
+        >
           {display}
         </Link>
       ) : (
-        <span title={value} className={full ? "break-all" : ""}>
+        <span title={value} className={full ? "break-all" : "whitespace-nowrap"}>
           {display}
         </span>
       )}
-      {copy && value && <CopyButton value={value} />}
+      {copy && value && <CopyButton value={value} className="shrink-0" />}
     </span>
   );
 };

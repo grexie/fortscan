@@ -1,14 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
-  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   HelpCircle,
   Loader2,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { fortscanApi } from "../api/client";
@@ -33,7 +32,6 @@ import {
   isSafeGithubRationaleUrl,
 } from "../codec/standards";
 import {
-  BUG_BOUNTY_CAP,
   BUG_BOUNTY_POST_MAINNET_GENESIS_FORT,
   BUG_BOUNTY_PRE_MAINNET_GENESIS_FORT,
 } from "../crypto/verify";
@@ -111,20 +109,15 @@ interface BountyOverviewState {
   preMainnetImportFinalized: boolean;
   preMainnetRolledOver: boolean;
   preMainnetTotalReports: number;
-  preMainnetAnchorCount: number;
   preMainnetAnchoredReports: number;
   resolvedPreMainnetReports: number;
   preMainnetManifestUrl: string;
-  preMainnetManifestHash: string;
-  postMainnetAnchorCount: number;
   postMainnetAnchoredReports: number;
   payoutCount: bigint;
   tipCount: bigint;
   authorityRegistry: string;
-  daoProxy: string;
   pendingUpgradeActive: boolean;
   pendingUpgradeImpl: string;
-  pendingUpgradeCodeHash: string;
   pendingUpgradeEtaMs: number;
   pendingUpgradeLayoutVersion: number;
   pendingRewardTableActive: boolean;
@@ -138,7 +131,6 @@ type RationaleCheckState =
   | { state: "done"; data: GithubRationaleVerifyResponse }
   | { state: "error"; message: string };
 
-/** Decodes `FortitudeBugBountyPayout.bucketBalances()` -> `(uint128 x 6)`. */
 export function decodeBucketBalancesOutput(outputHex: string): BountyBucketBalances {
   const res = decodeFip4Value(
     "(uint128,uint128,uint128,uint128,uint128,uint128)",
@@ -156,14 +148,12 @@ export function decodeBucketBalancesOutput(outputHex: string): BountyBucketBalan
   };
 }
 
-/** Decodes `FortitudeBugBountyPayout.getRewardBand(u64,bool,u8)` -> `(uint128,uint128)`. */
 export function decodeRewardBandOutput(outputHex: string): { min: bigint; max: bigint } {
   const res = decodeFip4Value("(uint128,uint128)", hexToBytes(outputHex), 0);
   const v = res.value as [bigint, bigint];
   return { min: v[0], max: v[1] };
 }
 
-/** Decodes `FortitudeBugBountyPayout.getPayout(u64)` -> `(u8,bool,u8,uint128,bytes32,bytes32,bytes32,u64,u64,bool)`. */
 export function decodePayoutOutput(id: bigint, outputHex: string): BountyPayoutRecord {
   const res = decodeFip4Value(
     "(u8,bool,u8,uint128,bytes32,bytes32,bytes32,u64,u64,bool)",
@@ -197,7 +187,6 @@ export function decodePayoutOutput(id: bigint, outputHex: string): BountyPayoutR
   };
 }
 
-/** Decodes `FortitudeBugBountyPayout.getPayoutDisclosure(u64)` -> `(string,string,string,bytes32,string)`. */
 export function decodePayoutDisclosureOutput(outputHex: string): {
   recipientName: string;
   reason: string;
@@ -216,11 +205,10 @@ export function decodePayoutDisclosureOutput(outputHex: string): {
   };
 }
 
-/** Decodes `FortitudeBugBountyPayout.getTip(u64)` -> `(u8,u8,uint128,bytes32,bytes32,u64,u64)`. */
-export function decodeTipOutput(id: bigint, outputHex: string): Omit<
-  BountyTipRecord,
-  "recipientName" | "reason" | "rationaleUrl" | "rationaleHash"
-> {
+export function decodeTipOutput(
+  id: bigint,
+  outputHex: string
+): Omit<BountyTipRecord, "recipientName" | "reason" | "rationaleUrl" | "rationaleHash"> {
   const res = decodeFip4Value("(u8,u8,uint128,bytes32,bytes32,u64,u64)", hexToBytes(outputHex), 0);
   const v = res.value as [bigint, bigint, bigint, string, string, bigint, bigint];
   return {
@@ -235,7 +223,6 @@ export function decodeTipOutput(id: bigint, outputHex: string): Omit<
   };
 }
 
-/** Decodes `FortitudeBugBountyPayout.getTipDisclosure(u64)` -> `(string,string,string,bytes32)`. */
 export function decodeTipDisclosureOutput(outputHex: string): {
   recipientName: string;
   reason: string;
@@ -255,13 +242,13 @@ export function decodeTipDisclosureOutput(outputHex: string): {
 function payoutStatePillClass(state: number): string {
   switch (state) {
     case 3:
-      return "fs-pill-shielded"; // Claimed
+      return "fs-pill-shielded";
     case 2:
-      return "fs-pill-scoped"; // Queued
+      return "fs-pill-scoped";
     case 1:
-      return "fs-pill-certified"; // Pending
+      return "fs-pill-certified";
     default:
-      return "fs-pill-muted"; // Cancelled / Expired
+      return "fs-pill-muted";
   }
 }
 
@@ -303,7 +290,7 @@ export const BugBountyPage: React.FC = () => {
               actual_sha3_256: null,
               bytes_len: 0,
               excerpt: null,
-              reason: "Rationale URL does not match commit-pinned GitHub blob policy",
+              reason: "URL does not match commit-pinned GitHub policy",
             },
           },
         }));
@@ -387,20 +374,15 @@ export const BugBountyPage: React.FC = () => {
         preMainnetImportFinalized,
         preMainnetRolledOver,
         preMainnetTotalReports,
-        preMainnetAnchorCount,
         preMainnetAnchoredReports,
         resolvedPreMainnetReports,
         preMainnetManifestUrl,
-        preMainnetManifestHash,
-        postMainnetAnchorCount,
         postMainnetAnchoredReports,
         payoutCount,
         tipCount,
         authorityRegistry,
-        daoProxy,
         pendingUpgradeActive,
         pendingUpgradeImpl,
-        pendingUpgradeCodeHash,
         pendingUpgradeEta,
         pendingUpgradeLayoutVersion,
         pendingRewardTableActive,
@@ -415,20 +397,15 @@ export const BugBountyPage: React.FC = () => {
         callScalar<boolean>("preMainnetImportFinalized()", "bool", false),
         callScalar<boolean>("preMainnetRolledOver()", "bool", false),
         callScalar<bigint>("preMainnetTotalReports()", "u32", 0n),
-        callScalar<bigint>("preMainnetAnchorCount()", "u64", 0n),
         callScalar<bigint>("preMainnetAnchoredReports()", "u64", 0n),
         callScalar<bigint>("resolvedPreMainnetReports()", "u64", 0n),
         callScalar<string>("preMainnetManifestUrl()", "string", ""),
-        callScalar<string>("preMainnetManifestHash()", "bytes32", "0x" + "00".repeat(32)),
-        callScalar<bigint>("postMainnetAnchorCount()", "u64", 0n),
         callScalar<bigint>("postMainnetAnchoredReports()", "u64", 0n),
         callScalar<bigint>("payoutCount()", "u64", 0n),
         callScalar<bigint>("tipCount()", "u64", 0n),
         callScalar<string>("authorityRegistry()", "address", network.authorityRegistryAddress),
-        callScalar<string>("daoProxy()", "address", ""),
         callScalar<boolean>("pendingUpgradeActive()", "bool", false),
         callScalar<string>("pendingUpgradeImpl()", "address", ""),
-        callScalar<string>("pendingUpgradeCodeHash()", "bytes32", ""),
         callScalar<bigint>("pendingUpgradeEta()", "u64", 0n),
         callScalar<bigint>("pendingUpgradeLayoutVersion()", "u32", 0n),
         callScalar<boolean>("pendingRewardTableActive()", "bool", false),
@@ -446,20 +423,15 @@ export const BugBountyPage: React.FC = () => {
         preMainnetImportFinalized,
         preMainnetRolledOver,
         preMainnetTotalReports: Number(preMainnetTotalReports),
-        preMainnetAnchorCount: Number(preMainnetAnchorCount),
         preMainnetAnchoredReports: Number(preMainnetAnchoredReports),
         resolvedPreMainnetReports: Number(resolvedPreMainnetReports),
         preMainnetManifestUrl,
-        preMainnetManifestHash,
-        postMainnetAnchorCount: Number(postMainnetAnchorCount),
         postMainnetAnchoredReports: Number(postMainnetAnchoredReports),
         payoutCount,
         tipCount,
         authorityRegistry,
-        daoProxy,
         pendingUpgradeActive,
         pendingUpgradeImpl,
-        pendingUpgradeCodeHash,
         pendingUpgradeEtaMs: Number(pendingUpgradeEta),
         pendingUpgradeLayoutVersion: Number(pendingUpgradeLayoutVersion),
         pendingRewardTableActive,
@@ -468,7 +440,6 @@ export const BugBountyPage: React.FC = () => {
         pendingBackendKeyEtaMs: Number(pendingBackendKeyEta),
       });
 
-      // Load active reward table bands (Severities 1..=5, Pre-Mainnet & Post-Mainnet)
       const bandPromises = [1, 2, 3, 4, 5].map(async (sev) => {
         const [preHex, postHex] = await Promise.all([
           callView(
@@ -490,17 +461,10 @@ export const BugBountyPage: React.FC = () => {
         ]);
         const pre = preHex ? decodeRewardBandOutput(preHex) : { min: 0n, max: 0n };
         const post = postHex ? decodeRewardBandOutput(postHex) : { min: 0n, max: 0n };
-        return {
-          severity: sev,
-          preMin: pre.min,
-          preMax: pre.max,
-          postMin: post.min,
-          postMax: post.max,
-        };
+        return { severity: sev, preMin: pre.min, preMax: pre.max, postMin: post.min, postMax: post.max };
       });
       setRewardBands(await Promise.all(bandPromises));
 
-      // Extract anchored report batches from contract logs
       const parsedAnchors: BountyAnchorRecord[] = [];
       if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value?.logs)) {
         for (const l of logsRes.value.logs) {
@@ -538,7 +502,6 @@ export const BugBountyPage: React.FC = () => {
       parsedAnchors.sort((a, b) => b.timestampMs - a.timestampMs);
       setAnchors(parsedAnchors);
 
-      // Load up to 50 most recent payouts (newest-first) + disclosures for published payouts
       const totalPayouts = Number(payoutCount);
       const payoutIds: bigint[] = [];
       for (let i = totalPayouts; i >= Math.max(1, totalPayouts - 49); i--) {
@@ -553,10 +516,7 @@ export const BugBountyPage: React.FC = () => {
               const rec = decodePayoutOutput(id, hex);
               if (rec.published) {
                 try {
-                  const dHex = await callView(
-                    "getPayoutDisclosure(u64)",
-                    encodeFip4Arg("u64", id)
-                  );
+                  const dHex = await callView("getPayoutDisclosure(u64)", encodeFip4Arg("u64", id));
                   if (dHex) {
                     const d = decodePayoutDisclosureOutput(dHex);
                     rec.recipientName = d.recipientName;
@@ -578,7 +538,6 @@ export const BugBountyPage: React.FC = () => {
       ).filter((x): x is BountyPayoutRecord => x !== null);
       setPayouts(loadedPayouts);
 
-      // Load up to 50 most recent discretionary tips (newest-first) + mandatory FIP-119 disclosures
       const totalTips = Number(tipCount);
       const tipIds: bigint[] = [];
       for (let i = totalTips; i >= Math.max(1, totalTips - 49); i--) {
@@ -604,7 +563,6 @@ export const BugBountyPage: React.FC = () => {
       ).filter((x): x is BountyTipRecord => x !== null);
       setTips(loadedTips);
 
-      // Trigger server-side GitHub SHA3-256 rationale verification for published payouts & tips
       for (const p of loadedPayouts) {
         if (p.published && p.rationaleUrl && p.rationaleHash) {
           void verifySingleRationale(`payout:${p.id}`, p.rationaleUrl, p.rationaleHash);
@@ -616,8 +574,8 @@ export const BugBountyPage: React.FC = () => {
         }
       }
     } catch (err) {
-      console.error("[fortscan:bug-bounty] load failed", formatErrorLogMeta(err));
-      setError(err instanceof Error ? err.message : "Failed to load FortitudeBugBountyProxy state");
+      console.error("[fortscan:bounty] load failed", formatErrorLogMeta(err));
+      setError(err instanceof Error ? err.message : "Failed to load Fortitude Bounty state");
     } finally {
       setLoading(false);
     }
@@ -627,86 +585,63 @@ export const BugBountyPage: React.FC = () => {
     void loadBountyState();
   }, [loadBountyState]);
 
-  const renderRationaleBadge = (key: string) => {
+  const renderRationaleStatus = (key: string) => {
     const check = rationaleChecks[key];
     if (!check || check.state === "loading") {
       return (
-        <span className="inline-flex items-center gap-1 rounded border border-[#E5E5E0] bg-[#F7F7F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
+        <span className="inline-flex items-center gap-1 text-[11px] text-[#71717A]">
           <Loader2 className="h-3 w-3 animate-spin" />
-          Verifying SHA3-256…
+          Checking
         </span>
       );
     }
-    if (check.state === "error") {
+    if (check.state === "done" && check.data.status === "matched") {
       return (
-        <span
-          className="inline-flex items-center gap-1 rounded border border-[#F5D0A9] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]"
-          title={check.message}
-        >
-          <HelpCircle className="h-3 w-3" />
-          Currently Unavailable
+        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#157347] dark:text-[#6EE7B7]">
+          <CheckCircle2 className="h-3.5 w-3.5" />
+          Verified
         </span>
       );
     }
-    if (check.data.status === "matched") {
+    if (check.state === "done" && check.data.status === "mismatch") {
       return (
-        <span className="inline-flex items-center gap-1 rounded border border-[#CFE7D9] bg-[#EEF7F2] px-2 py-0.5 text-[11px] font-semibold text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
-          <CheckCircle2 className="h-3 w-3" />
-          Verified Match ({check.data.bytes_len.toLocaleString()} B)
-        </span>
-      );
-    }
-    if (check.data.status === "mismatch") {
-      return (
-        <span className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
-          <XCircle className="h-3 w-3" />
-          Hash Mismatch
+        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#991B1B] dark:text-[#FCA5A5]">
+          <XCircle className="h-3.5 w-3.5" />
+          Mismatch
         </span>
       );
     }
     return (
-      <span
-        className="inline-flex items-center gap-1 rounded border border-[#F5D0A9] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]"
-        title={check.data.reason || "Upstream rationale document unreachable"}
-      >
-        <HelpCircle className="h-3 w-3" />
-        Currently Unavailable
+      <span className="inline-flex items-center gap-1 text-[11px] text-[#92400E] dark:text-[#FCD34D]">
+        <HelpCircle className="h-3.5 w-3.5" />
+        Unavailable
       </span>
     );
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
-              FIP-120 Bug Bounty Treasury
-            </h1>
-            <span className="fs-pill-shielded">Host-Enforced 30% Pool 3 Split</span>
-          </div>
-          <p className="mt-1 max-w-3xl text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-            On-chain security reward custody receiving 30% of Pool 3 (2,100,000 FORT lifetime:
-            210,000 FORT at genesis split 50/50 into 105,000 pre-mainnet + 105,000 post-mainnet,
-            plus 94,500 FORT/yr post-mainnet linear vesting). Enforces Merkle-anchored reports,
-            two-approval payouts, and FIP-119 commit-pinned GitHub disclosures.
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
+        <div className="min-w-0">
+          <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
+            Fortitude Bounty
+          </h1>
+          <p className="mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
+            On-chain security reward custody, anchored report roots, payouts, and tips.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <a
             href="https://bounty.fortitude.grexie.com"
             target="_blank"
             rel="noopener noreferrer"
             className="fs-btn-primary inline-flex items-center gap-1.5"
           >
-            Submit Vulnerability Report
+            Submit Report
             <ExternalLink className="h-3.5 w-3.5" />
           </a>
-          <Link to={netPath(`/contract/${bountyAddr}`)} className="fs-btn-secondary">
-            Inspect Contract
-          </Link>
           <button
             type="button"
             onClick={() => void loadBountyState()}
@@ -724,243 +659,314 @@ export const BugBountyPage: React.FC = () => {
         (overview.pendingUpgradeActive ||
           overview.pendingRewardTableActive ||
           overview.pendingBackendKeyActive) && (
-          <div className="space-y-2 rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] p-4 text-[12.5px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
+          <div className="space-y-1.5 rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] px-4 py-3 text-[12.5px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
             <div className="flex items-center gap-2 font-semibold">
               <ShieldAlert className="h-4 w-4 shrink-0" />
-              Active Timelocked Bug Bounty Change(s)
+              Pending Timelocked Change
             </div>
             {overview.pendingUpgradeActive && (
-              <div>
-                <strong>Pending Proxy Upgrade</strong> (layout v
-                {overview.pendingUpgradeLayoutVersion}) →{" "}
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Upgrade (layout v{overview.pendingUpgradeLayoutVersion}) to</span>
                 <HashText
                   value={overview.pendingUpgradeImpl}
                   to={`/contract/${overview.pendingUpgradeImpl}`}
-                />{" "}
-                · Executable{" "}
-                <RelativeTime timestampMs={overview.pendingUpgradeEtaMs} withUtc />
+                  start={10}
+                  end={6}
+                />
+                <span>
+                  (<RelativeTime timestampMs={overview.pendingUpgradeEtaMs} />)
+                </span>
               </div>
             )}
             {overview.pendingRewardTableActive && (
               <div>
-                <strong>Pending Reward Table v{(overview.rewardTableVersion + 1n).toString()}</strong>{" "}
-                · Executable{" "}
-                <RelativeTime timestampMs={overview.pendingRewardTableEtaMs} withUtc />
+                Reward Table v{(overview.rewardTableVersion + 1n).toString()} scheduled (
+                <RelativeTime timestampMs={overview.pendingRewardTableEtaMs} />)
               </div>
             )}
             {overview.pendingBackendKeyActive && (
               <div>
-                <strong>Pending Backend ML-DSA-65 Key Rotation</strong> · Executable{" "}
-                <RelativeTime timestampMs={overview.pendingBackendKeyEtaMs} withUtc />
+                Backend key rotation scheduled (
+                <RelativeTime timestampMs={overview.pendingBackendKeyEtaMs} />)
               </div>
             )}
           </div>
         )}
 
-      {/* Contract Metadata Strip */}
-      <div className="fs-card p-4 text-[12.5px]">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div>
-            <div className="fs-label">Contract Address (FortitudeBugBountyProxy)</div>
-            <div className="mt-1">
-              <HashText value={bountyAddr} to={`/contract/${bountyAddr}`} full />
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">Live Authority Registry</div>
-            <div className="mt-1">
-              <Link to={netPath("/authority-registry")} className="fs-link font-mono text-[12px]">
-                {overview?.authorityRegistry || network.authorityRegistryAddress}
-              </Link>
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">FIP-115 On-Chain Custody Balance</div>
-            <div className="mt-1 font-mono font-semibold text-[#111113] dark:text-white">
-              {custody
-                ? `${formatUnits(custody.custody_balance, 18, 4)} FORT`
-                : `${formatUnits(BUG_BOUNTY_CAP, 18, 0)} FORT lifetime cap`}
-            </div>
-          </div>
+      {/* Compact Contract Bar */}
+      <div className="fs-card flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-[12.5px]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[#71717A]">Contract</span>
+          <HashText value={bountyAddr} to={`/contract/${bountyAddr}`} start={12} end={8} />
         </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[#71717A]">Authority</span>
+          <Link to={netPath("/authority-registry")} className="fs-link font-medium">
+            Authority Registry
+          </Link>
+        </div>
+        {custody && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="text-[#71717A]">Custody</span>
+            <span className="font-mono font-medium tabular-nums text-[#111113] dark:text-white">
+              {formatUnits(custody.custody_balance, 18, 2)} FORT
+            </span>
+          </div>
+        )}
       </div>
 
       {notDeployed && (
-        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] p-4 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
-          <div className="font-semibold">Awaiting Protocol V18 (v0.9.5) Genesis Activation</div>
-          <p className="mt-1 text-[12.5px]">
-            <code>FortitudeBugBountyProxy</code> at <code className="font-mono">{bountyAddr}</code>{" "}
-            does not yet have live bytecode on {network.name} (Chain {chainId}). Once V18 activates
-            at Block 0, pre-mainnet and post-mainnet buckets, anchored reports, scheduled/paid
-            payouts, and discretionary contributor tips will populate automatically here.
-          </p>
+        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] px-4 py-3 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
+          Fortitude Bounty contract is not active yet on {network.name} (Chain {chainId}).
         </div>
       )}
 
       {error && (
-        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
+        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
           {error}
         </div>
       )}
 
-      {/* Bucket Balances & Lifetime Accounting */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        <div className="fs-card p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="fs-label">Pre-Mainnet Bucket</div>
-            <span className="fs-pill-muted text-[10.5px]">
-              {overview?.preMainnetRolledOver
-                ? "Rolled Over"
-                : overview?.preMainnetImportFinalized
-                  ? "Import Finalized"
-                  : "Pre-Cutover"}
-            </span>
-          </div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
+      {/* 3 Concise KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Pre-Mainnet Balance</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
             {overview
-              ? `${formatUnits(overview.buckets.preMainnetBalance, 18, 4)} FORT`
+              ? `${formatUnits(overview.buckets.preMainnetBalance, 18, 2)} FORT`
               : loading
                 ? "Loading..."
                 : `${formatUnits(BUG_BOUNTY_PRE_MAINNET_GENESIS_FORT, 18, 0)} FORT`}
           </div>
-          <div className="mt-1 font-mono text-[11.5px] text-[#71717A]">
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
             Available:{" "}
-            {overview ? `${formatUnits(overview.buckets.preMainnetAvailable, 18, 4)} FORT` : "—"} ·
-            Reserved:{" "}
-            {overview ? `${formatUnits(overview.buckets.preMainnetReserved, 18, 4)} FORT` : "—"}
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Genesis seed: 105,000 FORT · Resolved: {overview?.resolvedPreMainnetReports ?? 0} /{" "}
-            {overview?.preMainnetTotalReports || overview?.preMainnetAnchoredReports || 0} reports
+            {overview ? `${formatUnits(overview.buckets.preMainnetAvailable, 18, 2)} FORT` : "-"}
           </div>
         </div>
 
-        <div className="fs-card p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="fs-label">Post-Mainnet Bucket</div>
-            <span className="fs-pill-shielded text-[10.5px]">+94,500 FORT/yr</span>
-          </div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#111113] dark:text-white">
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Post-Mainnet Balance</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
             {overview
-              ? `${formatUnits(overview.buckets.postMainnetBalance, 18, 4)} FORT`
+              ? `${formatUnits(overview.buckets.postMainnetBalance, 18, 2)} FORT`
               : loading
                 ? "Loading..."
                 : `${formatUnits(BUG_BOUNTY_POST_MAINNET_GENESIS_FORT, 18, 0)} FORT`}
           </div>
-          <div className="mt-1 font-mono text-[11.5px] text-[#71717A]">
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
             Available:{" "}
-            {overview ? `${formatUnits(overview.buckets.postMainnetAvailable, 18, 4)} FORT` : "—"} ·
-            Reserved:{" "}
-            {overview ? `${formatUnits(overview.buckets.postMainnetReserved, 18, 4)} FORT` : "—"}
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Vesting credited:{" "}
-            {overview ? `${formatUnits(overview.totalVestingCredited, 18, 4)} FORT` : "0 FORT"} ·
-            Top-ups: {overview ? `${formatUnits(overview.totalTopUps, 18, 4)} FORT` : "0 FORT"}
+            {overview ? `${formatUnits(overview.buckets.postMainnetAvailable, 18, 2)} FORT` : "-"}
           </div>
         </div>
 
-        <div className="fs-card p-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="fs-label">Total Bounties &amp; Tips Paid</div>
-            <span className="fs-pill-scoped text-[10.5px]">
-              Reward Table v{overview ? overview.rewardTableVersion.toString() : "0"}
-            </span>
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Total Paid</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#157347] dark:text-[#6EE7B7]">
+            {overview
+              ? `${formatUnits(overview.totalPaid, 18, 2)} FORT`
+              : loading
+                ? "Loading..."
+                : "0 FORT"}
           </div>
-          <div className="mt-1 font-mono text-[18px] font-bold tabular-nums text-[#157347] dark:text-[#6EE7B7]">
-            {overview ? `${formatUnits(overview.totalPaid, 18, 4)} FORT` : loading ? "Loading..." : "0 FORT"}
-          </div>
-          <div className="mt-1 font-mono text-[11.5px] text-[#71717A]">
-            Payouts: {overview ? overview.payoutCount.toString() : "0"} · Discretionary tips:{" "}
-            {overview ? overview.tipCount.toString() : "0"}
-          </div>
-          <div className="mt-0.5 text-[11.5px] text-[#71717A]">
-            Anchored reports: {overview?.preMainnetAnchoredReports ?? 0} pre-mainnet ·{" "}
-            {overview?.postMainnetAnchoredReports ?? 0} post-mainnet
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            {overview ? `${overview.payoutCount.toString()} payouts, ${overview.tipCount.toString()} tips` : "0 payouts, 0 tips"}
           </div>
         </div>
       </div>
 
-      {/* Versioned Reward Table Bands */}
-      {rewardBands.length > 0 && (
-        <div className="fs-card overflow-hidden">
-          <div className="fs-card-header">
-            <div>
-              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                Active Reward Table v{overview?.rewardTableVersion.toString() ?? "0"} Severity Bands
-              </h2>
-              <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-                Up to 5,000 FORT per Critical finding with zero rolling or per-claimant caps.
-              </p>
-            </div>
+      {/* Payouts Table */}
+      <div className="fs-card overflow-hidden">
+        <div className="fs-card-header">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Payouts ({payouts.length})
+          </h2>
+        </div>
+        {loading && payouts.length === 0 ? (
+          <div className="p-8 text-center text-[13px] text-[#71717A]">Loading payouts...</div>
+        ) : payouts.length === 0 ? (
+          <div className="p-8 text-center text-[13px] text-[#71717A]">
+            No payouts scheduled yet.
           </div>
+        ) : (
           <div className="overflow-x-auto">
             <table className="fs-table">
               <thead>
                 <tr>
+                  <th>ID</th>
+                  <th>Bucket</th>
                   <th>Severity</th>
-                  <th className="text-right">Pre-Mainnet Band</th>
-                  <th className="text-right">Post-Mainnet Band</th>
+                  <th className="text-right">Amount</th>
+                  <th>Status</th>
+                  <th>Disclosure</th>
+                  <th className="text-right">Timelock</th>
                 </tr>
               </thead>
               <tbody>
-                {rewardBands.map((b) => (
-                  <tr key={b.severity}>
-                    <td>
-                      <span className={severityPillClass(b.severity)}>
-                        {formatBountySeverity(b.severity)}
-                      </span>
-                    </td>
-                    <td className="text-right font-mono tabular-nums">
-                      {b.preMax > 0n
-                        ? `${formatUnits(b.preMin, 18, 0)} – ${formatUnits(b.preMax, 18, 0)} FORT`
-                        : "Not eligible"}
-                    </td>
-                    <td className="text-right font-mono tabular-nums">
-                      {b.postMax > 0n
-                        ? `${formatUnits(b.postMin, 18, 0)} – ${formatUnits(b.postMax, 18, 0)} FORT`
-                        : "Not eligible"}
-                    </td>
-                  </tr>
-                ))}
+                {payouts.map((p) => {
+                  const idStr = p.id.toString();
+                  const safeUrl = p.rationaleUrl ? isSafeGithubRationaleUrl(p.rationaleUrl) : false;
+                  return (
+                    <tr key={idStr}>
+                      <td className="whitespace-nowrap font-mono font-semibold text-[#111113] dark:text-white">
+                        #{idStr}
+                      </td>
+                      <td className="whitespace-nowrap text-[12.5px] text-[#52525B] dark:text-[#A1A1AA]">
+                        {p.isPreMainnet ? "Pre-Mainnet" : "Post-Mainnet"}
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <span className={severityPillClass(p.severity)}>
+                          {formatBountySeverity(p.severity)}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap text-right font-mono font-medium tabular-nums">
+                        {formatUnits(p.amount, 18, 2)} FORT
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <span className={payoutStatePillClass(p.state)}>
+                          {formatBountyPayoutState(p.state)}
+                        </span>
+                      </td>
+                      <td className="min-w-[160px] max-w-[260px]">
+                        {p.published ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate font-medium text-[#111113] dark:text-[#F4F4F5]" title={p.recipientName}>
+                              {p.recipientName || "Published"}
+                            </span>
+                            {safeUrl && p.rationaleUrl && (
+                              <a
+                                href={p.rationaleUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="fs-link inline-flex items-center gap-1 text-[12px]"
+                              >
+                                GitHub
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                            {p.rationaleUrl && p.rationaleHash && renderRationaleStatus(`payout:${idStr}`)}
+                          </div>
+                        ) : (
+                          <HashText value={p.reportCommitment} start={10} end={6} />
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap text-right text-[12px] text-[#71717A]">
+                        {p.executeAfterMs > 0 ? (
+                          <RelativeTime timestampMs={p.executeAfterMs} />
+                        ) : p.expiresAtMs > 0 ? (
+                          <RelativeTime timestampMs={p.expiresAtMs} />
+                        ) : (
+                          "-"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
-      {/* Anchored Report Batches */}
+      {/* Tips Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Anchored Report Merkle Roots ({anchors.length})
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Pre-mainnet BlockTSA SHA-512 timestamped imports and post-mainnet anchored SHA3-256
-              report trees.
-            </p>
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Discretionary Tips ({tips.length})
+          </h2>
+        </div>
+        {tips.length === 0 ? (
+          <div className="p-6 text-center text-[13px] text-[#71717A]">No tips scheduled yet.</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="fs-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Recipient</th>
+                  <th>Bucket</th>
+                  <th className="text-right">Amount</th>
+                  <th>Status</th>
+                  <th>Rationale</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tips.map((t) => {
+                  const idStr = t.id.toString();
+                  const safeUrl = isSafeGithubRationaleUrl(t.rationaleUrl);
+                  return (
+                    <tr key={idStr}>
+                      <td className="whitespace-nowrap font-mono font-semibold text-[#111113] dark:text-white">
+                        #{idStr}
+                      </td>
+                      <td className="min-w-[160px] max-w-[260px]">
+                        <div className="truncate font-medium text-[#111113] dark:text-[#F4F4F5]" title={t.recipientName}>
+                          {t.recipientName}
+                        </div>
+                        <div className="truncate text-[11.5px] text-[#71717A]" title={t.reason}>
+                          {t.reason}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap text-[12.5px] text-[#52525B] dark:text-[#A1A1AA]">
+                        {formatBountyBucket(t.bucket)}
+                      </td>
+                      <td className="whitespace-nowrap text-right font-mono font-medium tabular-nums">
+                        {formatUnits(t.amount, 18, 2)} FORT
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <span className={payoutStatePillClass(t.state)}>
+                          {formatBountyPayoutState(t.state)}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          {safeUrl ? (
+                            <a
+                              href={t.rationaleUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="fs-link inline-flex items-center gap-1 text-[12px]"
+                            >
+                              GitHub
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          ) : (
+                            <span className="text-[12px] text-[#71717A]">Unpinned</span>
+                          )}
+                          {renderRationaleStatus(`tip:${idStr}`)}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
-          {overview?.preMainnetImportFinalized && overview.preMainnetManifestUrl && (
-            <div className="text-[12px]">
-              {isSafeGithubRationaleUrl(overview.preMainnetManifestUrl) ? (
-                <a
-                  href={overview.preMainnetManifestUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="fs-link inline-flex items-center gap-1 font-medium"
-                >
-                  Pre-Mainnet Manifest <ExternalLink className="h-3 w-3" />
-                </a>
-              ) : (
-                <span className="font-mono text-[#71717A]">{overview.preMainnetManifestUrl}</span>
-              )}
-            </div>
-          )}
+        )}
+      </div>
+
+      {/* Anchored Report Roots */}
+      <div className="fs-card overflow-hidden">
+        <div className="fs-card-header">
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Anchored Report Roots ({anchors.length})
+          </h2>
+          {overview?.preMainnetImportFinalized &&
+            overview.preMainnetManifestUrl &&
+            isSafeGithubRationaleUrl(overview.preMainnetManifestUrl) && (
+              <a
+                href={overview.preMainnetManifestUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="fs-link inline-flex items-center gap-1 text-[12px] font-medium"
+              >
+                Pre-Mainnet Manifest
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
         </div>
         {anchors.length === 0 ? (
           <div className="p-6 text-center text-[13px] text-[#71717A]">
-            No anchored report roots emitted on-chain yet.
+            No anchored report roots yet.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -970,29 +976,33 @@ export const BugBountyPage: React.FC = () => {
                   <th>Bucket</th>
                   <th>Merkle Root</th>
                   <th className="text-right">Reports</th>
-                  <th>Table Ver</th>
-                  <th>Anchored At</th>
-                  <th>Tx</th>
+                  <th>Anchored</th>
+                  <th>Transaction</th>
                 </tr>
               </thead>
               <tbody>
                 {anchors.map((a, idx) => (
                   <tr key={`${a.root}-${idx}`}>
-                    <td>
+                    <td className="whitespace-nowrap">
                       <span className={a.isPreMainnet ? "fs-pill-scoped" : "fs-pill-shielded"}>
                         {a.isPreMainnet ? "Pre-Mainnet" : "Post-Mainnet"}
                       </span>
                     </td>
-                    <td>
-                      <HashText value={a.root} start={12} end={8} />
+                    <td className="whitespace-nowrap">
+                      <HashText value={a.root} start={10} end={6} />
                     </td>
-                    <td className="text-right font-mono tabular-nums">{a.count}</td>
-                    <td className="font-mono text-[12px]">v{a.rewardTableVersion ?? 0}</td>
-                    <td className="text-[12px] text-[#71717A]">
-                      {a.timestampMs > 0 ? <RelativeTime timestampMs={a.timestampMs} withUtc /> : "—"}
+                    <td className="whitespace-nowrap text-right font-mono tabular-nums">
+                      {a.count}
                     </td>
-                    <td>
-                      {a.txHash ? <HashText value={a.txHash} to={`/tx/${a.txHash}`} /> : "—"}
+                    <td className="whitespace-nowrap text-[12px] text-[#71717A]">
+                      {a.timestampMs > 0 ? <RelativeTime timestampMs={a.timestampMs} /> : "-"}
+                    </td>
+                    <td className="whitespace-nowrap">
+                      {a.txHash ? (
+                        <HashText value={a.txHash} to={`/tx/${a.txHash}`} start={10} end={6} />
+                      ) : (
+                        "-"
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1002,260 +1012,47 @@ export const BugBountyPage: React.FC = () => {
         )}
       </div>
 
-      {/* Scheduled, Queued & Paid Payouts */}
-      <div className="fs-card overflow-hidden">
-        <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Scheduled &amp; Paid Bounties ({payouts.length})
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Two-approval payout lifecycle (Schedule → AuthorizeBatch → Publish with FIP-119
-              disclosure → Shielded Claim).
-            </p>
-          </div>
-        </div>
-        {loading && payouts.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">Loading payouts…</div>
-        ) : payouts.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">
-            No bug bounty payouts have been scheduled on-chain yet.
-          </div>
-        ) : (
-          <div className="divide-y divide-[#E5E5E0] dark:divide-[#262932]">
-            {payouts.map((p) => {
-              const idStr = p.id.toString();
-              const safeUrl = p.rationaleUrl ? isSafeGithubRationaleUrl(p.rationaleUrl) : false;
-              return (
-                <div key={idStr} className="space-y-3 p-4 text-[13px]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-[#111113] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-white dark:bg-[#F4F4F5] dark:text-[#111113]">
-                        Payout #{idStr}
+      {/* Collapsed Reward Table Bands */}
+      {rewardBands.length > 0 && (
+        <details className="fs-card group overflow-hidden">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13px] font-semibold text-[#111113] hover:bg-[#FAFAF8] dark:text-white dark:hover:bg-[#191C22]">
+            <span>Reward Table (v{overview?.rewardTableVersion.toString() ?? "0"})</span>
+            <ChevronDown className="h-4 w-4 text-[#71717A] transition-transform group-open:rotate-180" />
+          </summary>
+          <div className="overflow-x-auto border-t border-[#E5E5E0] dark:border-[#262932]">
+            <table className="fs-table">
+              <thead>
+                <tr>
+                  <th>Severity</th>
+                  <th className="text-right">Pre-Mainnet</th>
+                  <th className="text-right">Post-Mainnet</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rewardBands.map((b) => (
+                  <tr key={b.severity}>
+                    <td className="whitespace-nowrap">
+                      <span className={severityPillClass(b.severity)}>
+                        {formatBountySeverity(b.severity)}
                       </span>
-                      <span className={payoutStatePillClass(p.state)}>
-                        {formatBountyPayoutState(p.state)}
-                      </span>
-                      <span className={severityPillClass(p.severity)}>
-                        {formatBountySeverity(p.severity)}
-                      </span>
-                      <span className="fs-pill-muted">
-                        {p.isPreMainnet ? "Pre-Mainnet" : "Post-Mainnet"}
-                      </span>
-                      {p.published && <span className="fs-pill-shielded">Published</span>}
-                    </div>
-                    <div className="font-mono text-[14px] font-bold text-[#111113] dark:text-white">
-                      {formatUnits(p.amount, 18, 4)} FORT
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[11.5px] sm:grid-cols-3 dark:border-[#262932] dark:bg-[#191C22]">
-                    <div>
-                      <div className="text-[10.5px] uppercase text-[#71717A]">Report Commitment</div>
-                      <div className="mt-0.5">
-                        <HashText value={p.reportCommitment} start={12} end={8} />
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10.5px] uppercase text-[#71717A]">Anchor Root</div>
-                      <div className="mt-0.5">
-                        <HashText value={p.anchorRoot} start={12} end={8} />
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10.5px] uppercase text-[#71717A]">
-                        {p.executeAfterMs > 0 ? "Timelock Execute After" : "Pending Expiry"}
-                      </div>
-                      <div className="mt-0.5 text-[#111113] dark:text-[#F4F4F5]">
-                        {p.executeAfterMs > 0 ? (
-                          <RelativeTime timestampMs={p.executeAfterMs} withUtc />
-                        ) : p.expiresAtMs > 0 ? (
-                          <RelativeTime timestampMs={p.expiresAtMs} withUtc />
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {p.published && (
-                    <div className="space-y-2 rounded-lg border border-[#E5E5E0] p-3 text-[12.5px] dark:border-[#262932]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-semibold text-[#111113] dark:text-white">
-                          <ShieldCheck className="h-4 w-4 text-[#157347] dark:text-[#6EE7B7]" />
-                          FIP-119 Public Disclosure
-                        </div>
-                        {p.rationaleUrl && p.rationaleHash && renderRationaleBadge(`payout:${idStr}`)}
-                      </div>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <div>
-                          <div className="fs-label">Recipient</div>
-                          <div className="mt-0.5 break-words font-medium text-[#111113] dark:text-[#F4F4F5]">
-                            {p.recipientName || "—"}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="fs-label">Fix Reference</div>
-                          <div className="mt-0.5 break-all font-mono text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
-                            {p.fixReference || "—"}
-                          </div>
-                        </div>
-                      </div>
-                      <div>
-                        <div className="fs-label">Reason / Summary</div>
-                        <div className="mt-0.5 whitespace-pre-wrap break-words text-[#3F3F46] dark:text-[#D4D4D8]">
-                          {p.reason || "—"}
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <div>
-                          <div className="fs-label">Commit-Pinned GitHub Rationale URL</div>
-                          <div className="mt-0.5 break-all font-mono text-[11.5px]">
-                            {safeUrl && p.rationaleUrl ? (
-                              <a
-                                href={p.rationaleUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="fs-link inline-flex items-center gap-1"
-                              >
-                                <span>{p.rationaleUrl}</span>
-                                <ExternalLink className="h-3 w-3 shrink-0" />
-                              </a>
-                            ) : (
-                              <span>{p.rationaleUrl || "—"}</span>
-                            )}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="fs-label">On-Chain SHA3-256 Digest</div>
-                          <div className="mt-0.5">
-                            {p.rationaleHash ? (
-                              <HashText value={p.rationaleHash} start={14} end={10} />
-                            ) : (
-                              "—"
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                    </td>
+                    <td className="whitespace-nowrap text-right font-mono tabular-nums">
+                      {b.preMax > 0n
+                        ? `${formatUnits(b.preMin, 18, 0)} - ${formatUnits(b.preMax, 18, 0)} FORT`
+                        : "Not eligible"}
+                    </td>
+                    <td className="whitespace-nowrap text-right font-mono tabular-nums">
+                      {b.postMax > 0n
+                        ? `${formatUnits(b.postMin, 18, 0)} - ${formatUnits(b.postMax, 18, 0)} FORT`
+                        : "Not eligible"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        )}
-      </div>
-
-      {/* Discretionary Contributor Tips */}
-      <div className="fs-card overflow-hidden">
-        <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Discretionary Contributor Tips ({tips.length})
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Up to 5,000 FORT per tip with mandatory FIP-119 4-field disclosure and server-side
-              commit-pinned GitHub SHA3-256 verification.
-            </p>
-          </div>
-        </div>
-        {tips.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">
-            No discretionary contributor tips have been scheduled on-chain yet.
-          </div>
-        ) : (
-          <div className="divide-y divide-[#E5E5E0] dark:divide-[#262932]">
-            {tips.map((t) => {
-              const idStr = t.id.toString();
-              const safeUrl = isSafeGithubRationaleUrl(t.rationaleUrl);
-              return (
-                <div key={idStr} className="space-y-3 p-4 text-[13px]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-[#111113] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-white dark:bg-[#F4F4F5] dark:text-[#111113]">
-                        Tip #{idStr}
-                      </span>
-                      <span className={payoutStatePillClass(t.state)}>
-                        {formatBountyPayoutState(t.state)}
-                      </span>
-                      <span className="fs-pill-muted">{formatBountyBucket(t.bucket)}</span>
-                      {renderRationaleBadge(`tip:${idStr}`)}
-                    </div>
-                    <div className="font-mono text-[14px] font-bold text-[#111113] dark:text-white">
-                      {formatUnits(t.amount, 18, 4)} FORT
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div>
-                      <div className="fs-label">Recipient</div>
-                      <div className="mt-0.5 break-words font-medium text-[#111113] dark:text-[#F4F4F5]">
-                        {t.recipientName}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="fs-label">
-                        {t.executeAfterMs > 0 ? "Timelock Execute After" : "Pending Expiry"}
-                      </div>
-                      <div className="mt-0.5 font-mono text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
-                        {t.executeAfterMs > 0 ? (
-                          <RelativeTime timestampMs={t.executeAfterMs} withUtc />
-                        ) : t.expiresAtMs > 0 ? (
-                          <RelativeTime timestampMs={t.expiresAtMs} withUtc />
-                        ) : (
-                          "—"
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="fs-label">Reason</div>
-                    <div className="mt-0.5 whitespace-pre-wrap break-words text-[#3F3F46] dark:text-[#D4D4D8]">
-                      {t.reason}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div>
-                      <div className="fs-label">Commit-Pinned GitHub Rationale URL</div>
-                      <div className="mt-0.5 break-all font-mono text-[11.5px]">
-                        {safeUrl ? (
-                          <a
-                            href={t.rationaleUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="fs-link inline-flex items-center gap-1"
-                          >
-                            <span>{t.rationaleUrl}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span>{t.rationaleUrl}</span>
-                        )}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="fs-label">On-Chain SHA3-256 Digest</div>
-                      <div className="mt-0.5">
-                        <HashText value={t.rationaleHash} start={14} end={10} />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Security Note */}
-      <div className="flex items-start gap-2.5 rounded-xl border border-[#E5E5E0] bg-[#F7F7F5] p-4 text-[12px] text-[#52525B] dark:border-[#262932] dark:bg-[#15171C] dark:text-[#9CA3AF]">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#71717A]" />
-        <div>
-          All on-chain disclosure text is rendered strictly as escaped plain text. External links
-          are enabled only for commit-pinned{" "}
-          <code>https://github.com/&lt;owner&gt;/&lt;repo&gt;/blob/&lt;40-hex&gt;/&lt;path&gt;</code>{" "}
-          documents and verified server-side against NIST FIPS 202 SHA3-256.
-        </div>
-      </div>
+        </details>
+      )}
     </div>
   );
 };

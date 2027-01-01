@@ -58,7 +58,7 @@ export function hasSupportWidgetScriptLoaded(
 /**
  * Returns `true` whenever navigating to an auth/developer route (`/developers`, `/api`,
  * `/oauth/*`) inside a document that was NOT initially loaded on an auth route OR has any
- * `hello.grexie.com` script tag present in the DOM — requiring an immediate full-document
+ * `hello.grexie.com` script tag present in the DOM, requiring an immediate full-document
  * reload so the browser enters a clean `AUTH_CSP` (`script-src 'self'`) realm (`[M-1]`).
  */
 export function shouldForceAuthRouteReload(

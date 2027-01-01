@@ -276,13 +276,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <section className="mx-auto my-8 max-w-2xl">
             <div className="fs-card px-8 py-12 text-center sm:px-12">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#E5E5E0] bg-[#F7F7F5] px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:border-[#2E323D] dark:bg-[#1B1E26] dark:text-[#A1A1AA]">
-                Chain 4134 &middot; Fortitude Mainnet
+                Chain 4134, Fortitude Mainnet
               </div>
               <h1 className="mt-4 text-[26px] font-bold tracking-[-0.03em] text-[#111113] sm:text-[32px] dark:text-white">
                 Coming Soon
               </h1>
               <p className="mt-3 text-[15px] font-semibold text-[#111113] dark:text-[#F4F4F5]">
-                Expected March &ndash; April 2027
+                Expected March - April 2027
               </p>
               <p className="mx-auto mt-2.5 max-w-lg text-[14px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
                 Fortitude Mainnet (Chain 4134) is currently in pre-launch audit and hardening.
@@ -348,9 +348,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 <li><Link to={netPath("/txs")} className="hover:text-[#111113] dark:hover:text-white">Transactions</Link></li>
                 <li><Link to={netPath("/contracts")} className="hover:text-[#111113] dark:hover:text-white">Verified Contracts</Link></li>
                 <li><Link to={netPath("/validators")} className="hover:text-[#111113] dark:hover:text-white">Validators</Link></li>
-                <li><Link to={netPath("/supply")} className="hover:text-[#111113] dark:hover:text-white">Certified Supply</Link></li>
-                <li><Link to={netPath("/liquidity-pool")} className="hover:text-[#111113] dark:hover:text-white">FIP-119 Liquidity Pool</Link></li>
-                <li><Link to={netPath("/bug-bounty")} className="hover:text-[#111113] dark:hover:text-white">FIP-120 Bug Bounty</Link></li>
+                <li><Link to={netPath("/supply")} className="hover:text-[#111113] dark:hover:text-white">Supply</Link></li>
+                <li><Link to={netPath("/liquidity-pool")} className="hover:text-[#111113] dark:hover:text-white">Liquidity Pool</Link></li>
+                <li><Link to={netPath("/bug-bounty")} className="hover:text-[#111113] dark:hover:text-white">Fortitude Bounty</Link></li>
                 <li><Link to={netPath("/authority-registry")} className="hover:text-[#111113] dark:hover:text-white">Authority Registry</Link></li>
               </ul>
             </div>
@@ -363,7 +363,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 <li><a href="https://fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Fortitude Protocol</a></li>
                 <li><a href="https://fortitude.grexie.com/specs/" className="hover:text-[#111113] dark:hover:text-white">Standards and Docs</a></li>
                 <li><a href="https://grants.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Grants DAO</a></li>
-                <li><a href="https://bounty.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Security Bounties</a></li>
+                <li><a href="https://bounty.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Fortitude Bounty</a></li>
                 <li><a href="https://vesting.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Treasury Vesting</a></li>
                 <li><a href="https://honeypot.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Honeypot Wallet</a></li>
               </ul>

@@ -207,7 +207,7 @@ export const VerifyPage: React.FC = () => {
                   data-pii="true"
                   className="ph-no-capture ml-2 font-normal normal-case text-[#157347] dark:text-[#6EE7B7]"
                 >
-                  (Optional — signed in via Passkey as {devSession.account.handle}, 5 verifications/min)
+                  (Optional, signed in via Passkey as {devSession.account.handle}, 5 verifications/min)
                 </span>
               )}
             </label>

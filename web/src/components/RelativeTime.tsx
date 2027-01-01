@@ -37,7 +37,7 @@ export function RelativeTime({
   className?: string;
 }) {
   const nowMs = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  if (!timestampMs) return <span className={className}>—</span>;
+  if (!timestampMs) return <span className={className}>-</span>;
   const rel = formatRelativeTime(timestampMs, nowMs);
   return (
     <span className={className} title={new Date(timestampMs).toUTCString()}>

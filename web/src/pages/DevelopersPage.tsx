@@ -272,7 +272,7 @@ export const DevelopersPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-3.5 dark:border-[#20242C]">
         <div>
           <h1 className="text-[19px] font-semibold tracking-tight text-[#111113] dark:text-white">
-            Fortscan Developers — Passkey Portal, API &amp; MCP
+            Fortscan Developers - Passkey Portal, API &amp; MCP
           </h1>
           <p className="mt-1 text-[12.5px] text-[#71717A] dark:text-[#8B949E]">
             Hardware Passkey developer accounts with per-account rate limits, up to 5 API keys,
@@ -299,7 +299,7 @@ export const DevelopersPage: React.FC = () => {
           <div data-pii="true" className="ph-no-capture flex items-center gap-2">
             <Fingerprint className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
             <span className="text-[13.5px] font-semibold text-[#111113] dark:text-white">
-              {devMe ? `Developer Account — ${devMe.account.handle}` : "Passkey Developer Sign-In"}
+              {devMe ? `Developer Account (${devMe.account.handle})` : "Passkey Developer Sign-In"}
             </span>
             {devMe && (
               <span className="fs-pill-shielded font-mono">{devMe.account.account_id}</span>
@@ -438,7 +438,7 @@ export const DevelopersPage: React.FC = () => {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[13px] font-semibold">
                       <ShieldCheck className="h-4 w-4" />
-                      API Key Created — Copy Now (shown once)
+                      API Key Created - Copy Now (shown once)
                     </div>
                     <CopyButton value={createdKey.api_key} label="Copy API Key" />
                   </div>

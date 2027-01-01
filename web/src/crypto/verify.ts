@@ -625,21 +625,21 @@ export const GREXIE_CUSTODY_POOLS: readonly GrexieCustodyPoolSpec[] = [
   {
     key: "grexie_liquidity_pool",
     label: "Grexie Genesis Liquidity Pool (FIP-119)",
-    scheduleLabel: "Immediate · Public Disclosure",
+    scheduleLabel: "Immediate, Public Disclosure",
     cap: LIQUIDITY_POOL_CAP,
     immediateGenesisUnlock: true,
   },
   {
     key: "grexie_advisory_pool",
     label: "Grexie Advisory Pool",
-    scheduleLabel: "4y linear · 30d Mainnet / 0d Maranaia cliff",
+    scheduleLabel: "4y linear, 30d Mainnet / 0d Maranaia cliff",
     cap: ADVISORY_POOL_CAP,
     immediateGenesisUnlock: false,
   },
   {
     key: "grexie_investor_pool",
     label: "Grexie Investor Pool",
-    scheduleLabel: "180d linear · 30d Mainnet / 0d Maranaia cliff",
+    scheduleLabel: "180d linear, 30d Mainnet / 0d Maranaia cliff",
     cap: INVESTOR_POOL_CAP,
     immediateGenesisUnlock: false,
   },
@@ -1714,7 +1714,7 @@ export function verifyFinalityCertificateClientSide(
       stateRootMode = "exact-folded";
       stateRootMatches = eqBytes(certStateRoot, folded);
     } else {
-      // Live V13–V15 `fort-node` `StateRoots` omits internal folded sub-roots while committing the
+      // Live V13-V15 `fort-node` `StateRoots` omits internal folded sub-roots while committing the
       // folded `state_root` directly inside every validator's `fort:ckpt:v2:` attestation.
       stateRootRecomputed = bytesToHex(certStateRoot, true);
       stateRootMode = "quorum-committed";

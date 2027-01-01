@@ -110,7 +110,7 @@ export const ValidatorsPage: React.FC = () => {
                   end={6}
                 />
               ) : (
-                <span className="text-[#9CA3AF]">—</span>
+                <span className="text-[#9CA3AF]">-</span>
               )}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[#71717A]">ML-DSA-65 weighted</div>

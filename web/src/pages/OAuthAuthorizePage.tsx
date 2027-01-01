@@ -138,7 +138,7 @@ export const OAuthAuthorizePage: React.FC = () => {
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
             <h1 className="text-[15px] font-semibold text-[#111113] dark:text-white">
-              Authorize MCP Access — {clientName}
+              Authorize MCP Access ({clientName})
             </h1>
           </div>
           <span className="fs-pill-shielded">Passkey OAuth 2.1</span>
@@ -211,7 +211,7 @@ export const OAuthAuthorizePage: React.FC = () => {
                   className="ph-no-capture rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-3 py-2 text-[12.5px] text-[#0F5132] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]"
                 >
                   Signed in as <strong>{devMe.account.handle}</strong> (
-                  <code>{devMe.account.account_id}</code>) — dedicated Passkey UV confirmation is
+                  <code>{devMe.account.account_id}</code>). Dedicated Passkey UV confirmation is
                   required to approve MCP access.
                 </div>
               )}

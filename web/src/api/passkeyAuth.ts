@@ -92,7 +92,7 @@ async function parseError(res: Response, fallback: string): Promise<string> {
 }
 
 // FORTSCAN-013: Passkey sessions rely strictly on the HttpOnly; SameSite=Strict
-// `__Host-fortscan_session` cookie — session tokens are NEVER stored in sessionStorage
+// `__Host-fortscan_session` cookie (session tokens are NEVER stored in sessionStorage)
 // or exposed to JavaScript.
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
   return { accept: "application/json", ...extra };

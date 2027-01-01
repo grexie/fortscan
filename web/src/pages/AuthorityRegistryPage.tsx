@@ -1,13 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { sha3_256 } from "@noble/hashes/sha3";
-import {
-  AlertOctagon,
-  KeyRound,
-  RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-} from "lucide-react";
+import { AlertOctagon, ChevronDown, RefreshCw, ShieldAlert } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import { knownContractsForChain } from "../api/networks";
 import { useApp } from "../context/AppContext";
@@ -62,7 +56,6 @@ export interface AuthorityProposalRecord {
 
 export interface AuthoritySurfaceRow {
   label: string;
-  roleDetail: string;
   address: string;
   dashboardPath?: string;
   operationalTag40: string | null;
@@ -77,7 +70,6 @@ export interface DecodedDevTreasuryDest {
   fingerprintSha3: string;
 }
 
-/** Decodes `GrexieAuthorityRegistry.recoveryConfig()` -> `(u8,u8,u64,u64)`. */
 export function decodeRecoveryConfigOutput(outputHex: string): AuthorityRecoveryConfig {
   const res = decodeFip4Value("(u8,u8,u64,u64)", hexToBytes(outputHex), 0);
   const v = res.value as [bigint, bigint, bigint, bigint];
@@ -89,7 +81,6 @@ export function decodeRecoveryConfigOutput(outputHex: string): AuthorityRecovery
   };
 }
 
-/** Decodes `GrexieAuthorityRegistry.recoveryTagConfig()` -> `(u8,u8,u8)`. */
 export function decodeRecoveryTagConfigOutput(outputHex: string): AuthorityRecoveryTagConfig {
   const res = decodeFip4Value("(u8,u8,u8)", hexToBytes(outputHex), 0);
   const v = res.value as [bigint, bigint, bigint];
@@ -100,7 +91,6 @@ export function decodeRecoveryTagConfigOutput(outputHex: string): AuthorityRecov
   };
 }
 
-/** Decodes `GrexieAuthorityRegistry.getProposal(u64)` -> `(u8,u8,address,bytes32,u8,bytes32,u64,u64,bool,string)`. */
 export function decodeAuthorityProposalOutput(
   id: bigint,
   outputHex: string
@@ -137,7 +127,6 @@ export function decodeAuthorityProposalOutput(
   };
 }
 
-/** Decodes `GrexieAuthorityRegistry.proposalApprovalStatus(u64)` -> `(u8,u8,u8,uint256)`. */
 export function decodeProposalApprovalStatusOutput(outputHex: string): {
   state: number;
   approvalCount: number;
@@ -154,7 +143,6 @@ export function decodeProposalApprovalStatusOutput(outputHex: string): {
   };
 }
 
-/** Decodes `GrexieAuthorityRegistry.devTreasuryDestination()` -> 1,601-byte `forts3:` destination. */
 export function decodeDevTreasuryDestOutput(outputHex: string): DecodedDevTreasuryDest {
   const res = decodeFip4Value("bytes", hexToBytes(outputHex), 0);
   const rawHex = String(res.value || "").replace(/^0x/i, "");
@@ -184,8 +172,8 @@ function decodeBytes40TagOrNull(outputHex: string): string | null {
 }
 
 function proposalStatePillClass(state: number, emergency: boolean): string {
-  if (state === 2) return "fs-pill-shielded"; // Executed
-  if (state === 3) return "fs-pill-muted"; // Cancelled
+  if (state === 2) return "fs-pill-shielded";
+  if (state === 3) return "fs-pill-muted";
   if (emergency) {
     return "rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]";
   }
@@ -204,7 +192,6 @@ export const AuthorityRegistryPage: React.FC = () => {
   const [surfaces, setSurfaces] = useState<AuthoritySurfaceRow[]>([]);
   const [proposals, setProposals] = useState<AuthorityProposalRecord[]>([]);
   const [proposalCount, setProposalCount] = useState<bigint>(0n);
-  const [activeUpgradeProposalId, setActiveUpgradeProposalId] = useState<bigint>(0n);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notDeployed, setNotDeployed] = useState(false);
@@ -245,15 +232,13 @@ export const AuthorityRegistryPage: React.FC = () => {
         }
       };
 
-      const [recCfgHex, recTagCfgHex, devDestHex, implAddr, propCnt, activeUpgId] =
-        await Promise.all([
-          callView("recoveryConfig()").catch(() => ""),
-          callView("recoveryTagConfig()").catch(() => ""),
-          callView("devTreasuryDestination()").catch(() => ""),
-          callScalar<string>("implementation()", "address", ""),
-          callScalar<bigint>("proposalCount()", "u64", 0n),
-          callScalar<bigint>("activeUpgradeProposalId()", "u64", 0n),
-        ]);
+      const [recCfgHex, recTagCfgHex, devDestHex, implAddr, propCnt] = await Promise.all([
+        callView("recoveryConfig()").catch(() => ""),
+        callView("recoveryTagConfig()").catch(() => ""),
+        callView("devTreasuryDestination()").catch(() => ""),
+        callScalar<string>("implementation()", "address", ""),
+        callScalar<bigint>("proposalCount()", "u64", 0n),
+      ]);
 
       if (!recCfgHex && !recTagCfgHex) {
         setNotDeployed(true);
@@ -269,9 +254,7 @@ export const AuthorityRegistryPage: React.FC = () => {
       if (devDestHex) setDevDest(decodeDevTreasuryDestOutput(devDestHex));
       setImplementationAddr(implAddr || codeInfo?.proxy?.implementation?.address || null);
       setProposalCount(propCnt);
-      setActiveUpgradeProposalId(activeUpgId);
 
-      // Load every pinned hardware recovery tag40 via `recoveryTagAt(idx)`
       const tagPromises: Array<Promise<string | null>> = [];
       for (let idx = 0; idx < parsedTagCfg.tagCount; idx++) {
         tagPromises.push(
@@ -283,49 +266,41 @@ export const AuthorityRegistryPage: React.FC = () => {
       const loadedTags = (await Promise.all(tagPromises)).filter((t): t is string => t !== null);
       setRecoveryTags(loadedTags);
 
-      // Query live operational keys & epochs across all 6 canonical Grexie-privileged genesis surfaces
       const daoProxyContract = knownContractsForChain(chainId).find((c) =>
         c.name.includes("FortitudeGrantsDAO (FIP-1967 Proxy)")
       );
       const surfaceDefs: Array<{
         label: string;
-        roleDetail: string;
         address: string;
         dashboardPath?: string;
       }> = [
         {
-          label: "GrexieAuthorityRegistryProxy",
-          roleDetail: "Registry genesis binding & self-authority surface",
+          label: "Authority Registry",
           address: network.authorityRegistryAddress,
           dashboardPath: "/authority-registry",
         },
         {
-          label: "FortitudeBugBountyProxy (FIP-120)",
-          roleDetail: "Bug bounty batch authorization, disclosures & upgrades",
+          label: "Fortitude Bounty",
           address: network.bugBountyAddress,
           dashboardPath: "/bug-bounty",
         },
         {
-          label: "FortitudeLiquidityPool (FIP-119)",
-          roleDetail: "Disclosed liquidity issuance & LP redemption issuer",
+          label: "Liquidity Pool",
           address: network.liquidityPoolAddress,
           dashboardPath: "/liquidity-pool",
         },
         {
-          label: "GrexieAdvisoryPool",
-          roleDetail: "Advisory vesting pool admin (500K FORT, 4y linear)",
+          label: "Advisory Pool",
           address: network.advisoryPoolAddress,
         },
         {
-          label: "GrexieInvestorPool",
-          roleDetail: "Investor vesting pool admin (1M FORT, 180d linear)",
+          label: "Investor Pool",
           address: network.investorPoolAddress,
         },
         ...(daoProxyContract
           ? [
               {
-                label: "FortitudeGrantsDAO Proxy (FIP-116)",
-                roleDetail: "Bootstrap grant authority (time-bounded sunset)",
+                label: "Grants DAO",
                 address: daoProxyContract.address,
               },
             ]
@@ -353,7 +328,6 @@ export const AuthorityRegistryPage: React.FC = () => {
       );
       setSurfaces(surfaceRows);
 
-      // Load up to 50 most recent authority change proposals (newest-first) + quorum approval status
       const totalProps = Number(propCnt);
       const ids: bigint[] = [];
       for (let i = totalProps; i >= Math.max(1, totalProps - 49); i--) {
@@ -387,9 +361,7 @@ export const AuthorityRegistryPage: React.FC = () => {
       setProposals(loadedProps);
     } catch (err) {
       console.error("[fortscan:authority-registry] load failed", formatErrorLogMeta(err));
-      setError(
-        err instanceof Error ? err.message : "Failed to load GrexieAuthorityRegistryProxy state"
-      );
+      setError(err instanceof Error ? err.message : "Failed to load Authority Registry state");
     } finally {
       setLoading(false);
     }
@@ -402,14 +374,10 @@ export const AuthorityRegistryPage: React.FC = () => {
   const activeEmergencyProposals = proposals.filter(
     (p) => p.emergency && (p.state === 1 || p.state === 4)
   );
-  const activeNormalProposals = proposals.filter(
-    (p) => !p.emergency && (p.state === 1 || p.state === 4)
-  );
-  const normalTimelockLabel = chainId === 4134 ? "30 days" : "1 hour";
-  const emergencyTimelockLabel = chainId === 4134 ? "48 hours" : "10 minutes";
+  const activePendingCount = proposals.filter((p) => p.state === 1 || p.state === 4).length;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Prominent Alert Banner for ANY Pending Emergency Rotation */}
       {activeEmergencyProposals.length > 0 && (
         <div
@@ -418,297 +386,147 @@ export const AuthorityRegistryPage: React.FC = () => {
         >
           <div className="flex items-start gap-3">
             <AlertOctagon className="mt-0.5 h-5 w-5 shrink-0 text-[#DC2626] dark:text-[#F87171]" />
-            <div className="space-y-1.5 text-[13px]">
-              <div className="font-bold tracking-tight">
-                EMERGENCY AUTHORITY ROTATION ACTIVE ({activeEmergencyProposals.length})
+            <div className="min-w-0 flex-1 space-y-2 text-[13px]">
+              <div className="font-bold">
+                Emergency Authority Rotation Active ({activeEmergencyProposals.length})
               </div>
-              <p className="text-[12.5px]">
-                An accelerated emergency rotation ({emergencyTimelockLabel} timelock) is currently
-                active on <code>GrexieAuthorityRegistryProxy</code>. Emergency proposals can only
-                rotate operational keys or Role 0 Dev Treasury destination — never recovery keys or
-                registry upgrades.
-              </p>
-              <div className="space-y-1 pt-1">
-                {activeEmergencyProposals.map((p) => (
-                  <div
-                    key={p.id.toString()}
-                    className="rounded-lg border border-[#FCA5A5] bg-white/70 px-3 py-2 text-[12px] text-[#7F1D1D] dark:border-[#7F1D1D] dark:bg-black/25 dark:text-[#FECACA]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+              {activeEmergencyProposals.map((p) => (
+                <div
+                  key={p.id.toString()}
+                  className="rounded-lg border border-[#FCA5A5] bg-white/70 px-3 py-2 text-[12px] text-[#7F1D1D] dark:border-[#7F1D1D] dark:bg-black/25 dark:text-[#FECACA]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                    <span>
+                      Proposal #{p.id.toString()} ({formatAuthorityProposalKind(p.kind)},{" "}
+                      {formatAuthorityProposalState(p.state)})
+                    </span>
+                    {p.executeAfterMs > 0 && (
                       <span>
-                        <strong>Proposal #{p.id.toString()}</strong> ·{" "}
-                        {formatAuthorityProposalKind(p.kind)} ({formatAuthorityProposalState(p.state)}
-                        {p.requiredApprovals > 0
-                          ? ` · ${p.approvalCount}/${p.requiredApprovals} approvals`
-                          : ""}
-                        )
+                        Executable <RelativeTime timestampMs={p.executeAfterMs} />
                       </span>
-                      {p.executeAfterMs > 0 && (
-                        <span>
-                          Executable <RelativeTime timestampMs={p.executeAfterMs} withUtc />
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 whitespace-pre-wrap break-words font-sans">
-                      Reason: {p.reason}
-                    </div>
+                    )}
                   </div>
-                ))}
-              </div>
+                  <div className="mt-1 whitespace-pre-wrap break-words font-sans">
+                    Reason: {p.reason}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
       )}
 
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
-              Grexie Authority Registry
-            </h1>
-            <span className="fs-pill-shielded">FIP-120 Live Key Registry</span>
-          </div>
-          <p className="mt-1 max-w-3xl text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
-            Canonical Block-0 authority registry behind <code>GrexieAuthorityRegistryProxy</code>,
-            serving live operational <code>tag40</code> keys across all 6 Grexie-privileged genesis
-            surfaces and host-resolved Role 0 Dev Treasury destination (slot 0). Governed strictly
-            by the hardware-backed native <code>tag40</code> recovery multisig.
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E5E0] pb-4 dark:border-[#262932]">
+        <div className="min-w-0">
+          <h1 className="text-[22px] font-bold tracking-[-0.025em] text-[#111113] dark:text-white">
+            Authority Registry
+          </h1>
+          <p className="mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
+            Live operational keys, recovery multisig, and governance proposals.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Link to={netPath(`/contract/${registryAddr}`)} className="fs-btn-secondary">
-            Inspect Contract
-          </Link>
-          <button
-            type="button"
-            onClick={() => void loadRegistryState()}
-            disabled={loading}
-            className="fs-btn-primary"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => void loadRegistryState()}
+          disabled={loading}
+          className="fs-btn-secondary shrink-0"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
       </div>
 
-      {/* Proxy & Epoch Metadata Strip */}
-      <div className="fs-card p-4 text-[12.5px]">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div>
-            <div className="fs-label">Proxy Address (GrexieAuthorityRegistryProxy)</div>
-            <div className="mt-1">
-              <HashText value={registryAddr} to={`/contract/${registryAddr}`} full />
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">Active Implementation (FIP-1967)</div>
-            <div className="mt-1">
-              {implementationAddr ? (
-                <HashText value={implementationAddr} to={`/contract/${implementationAddr}`} full />
-              ) : (
-                <span className="font-mono text-[#71717A]">—</span>
-              )}
-            </div>
-          </div>
-          <div>
-            <div className="fs-label">Epochs &amp; Active Proposals</div>
-            <div className="mt-1 font-mono font-semibold text-[#111113] dark:text-white">
-              Global Epoch #{recoveryCfg ? recoveryCfg.globalEpoch.toString() : "—"} · Recovery
-              Epoch #{recoveryCfg ? recoveryCfg.recoverySetEpoch.toString() : "—"}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
-              {proposalCount.toString()} total · {activeNormalProposals.length} pending normal ·{" "}
-              {activeEmergencyProposals.length} pending emergency
-              {activeUpgradeProposalId > 0n
-                ? ` · Active upgrade #${activeUpgradeProposalId.toString()}`
-                : ""}
-            </div>
-          </div>
+      {/* Compact Contract Bar */}
+      <div className="fs-card flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 text-[12.5px]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[#71717A]">Proxy</span>
+          <HashText value={registryAddr} to={`/contract/${registryAddr}`} start={12} end={8} />
         </div>
+        {implementationAddr && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="text-[#71717A]">Implementation</span>
+            <HashText
+              value={implementationAddr}
+              to={`/contract/${implementationAddr}`}
+              start={12}
+              end={8}
+            />
+          </div>
+        )}
+        {devDest?.fingerprintSha3 && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="text-[#71717A]">Dev Treasury Destination</span>
+            <HashText value={devDest.fingerprintSha3} start={10} end={6} />
+          </div>
+        )}
       </div>
 
       {notDeployed && (
-        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] p-4 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
-          <div className="font-semibold">Awaiting Protocol V18 (v0.9.5) Genesis Activation</div>
-          <p className="mt-1 text-[12.5px]">
-            <code>GrexieAuthorityRegistryProxy</code> at{" "}
-            <code className="font-mono">{registryAddr}</code> does not yet have live bytecode on{" "}
-            {network.name} (Chain {chainId}). Once V18 activates at Block 0, live operational keys,
-            Role 0 Dev Treasury destination, native <code>tag40</code> recovery multisig status, and
-            authority proposals will populate automatically here.
-          </p>
+        <div className="rounded-xl border border-[#F5D0A9] bg-[#FFFBEB] px-4 py-3 text-[13px] text-[#92400E] dark:border-[#4A3519] dark:bg-[#1E1910] dark:text-[#FCD34D]">
+          Authority Registry contract is not active yet on {network.name} (Chain {chainId}).
         </div>
       )}
 
       {error && (
-        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
+        <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[13px] text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
           {error}
         </div>
       )}
 
-      {/* Recovery Multisig Status & Role 0 Slot-0 Dev Treasury Destination */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Native tag40 Hardware Recovery Multisig */}
-        <div className="fs-card space-y-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-[#157347] dark:text-[#6EE7B7]" />
-              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                Native Hardware <code>tag40</code> Recovery Multisig
-              </h2>
-            </div>
-            {recoveryTagCfg && recoveryTagCfg.tagCount > 0 ? (
-              <span className="fs-pill-shielded">Active</span>
-            ) : (
-              <span className="fs-pill-muted">Not Initialized</span>
-            )}
+      {/* 3 Concise KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Authority Epoch</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
+            {recoveryCfg ? `#${recoveryCfg.globalEpoch.toString()}` : loading ? "Loading..." : "-"}
           </div>
-
-          <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[12px] dark:border-[#262932] dark:bg-[#191C22]">
-            <div>
-              <div className="text-[10.5px] uppercase text-[#71717A]">
-                Normal Proposals ({normalTimelockLabel})
-              </div>
-              <div className="mt-0.5 text-[14px] font-bold text-[#111113] dark:text-white">
-                {recoveryTagCfg
-                  ? `${recoveryTagCfg.normalThreshold}-of-${recoveryTagCfg.tagCount}`
-                  : "—"}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10.5px] uppercase text-[#71717A]">
-                Emergency Rotations ({emergencyTimelockLabel})
-              </div>
-              <div className="mt-0.5 text-[14px] font-bold text-[#92400E] dark:text-[#FCD34D]">
-                {recoveryTagCfg
-                  ? `${recoveryTagCfg.emergencyThreshold}-of-${recoveryTagCfg.tagCount}`
-                  : "—"}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="fs-label">Pinned Hardware Recovery Signers ({recoveryTags.length})</div>
-            {recoveryTags.length === 0 ? (
-              <div className="text-[12px] text-[#71717A]">No native recovery tags configured.</div>
-            ) : (
-              <div className="space-y-1.5">
-                {recoveryTags.map((tag, idx) => (
-                  <div
-                    key={tag}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E5E5E0] px-2.5 py-1.5 text-[12px] dark:border-[#262932]"
-                  >
-                    <span className="font-mono text-[11px] text-[#71717A]">Signer #{idx}</span>
-                    <HashText value={tag} to={`/tag/${tag}`} start={16} end={10} />
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="border-t border-[#ECECE7] pt-2.5 text-[11.5px] text-[#71717A] dark:border-[#20242C]">
-            ML-DSA-65 recovery set:{" "}
-            <strong className="font-mono text-[#111113] dark:text-[#F4F4F5]">
-              {recoveryCfg
-                ? recoveryCfg.recoveryKeyCount > 0
-                  ? `${recoveryCfg.recoveryThreshold}-of-${recoveryCfg.recoveryKeyCount} active`
-                  : "0-of-0 (immutable / disabled)"
-                : "—"}
-            </strong>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            Recovery epoch {recoveryCfg ? `#${recoveryCfg.recoverySetEpoch.toString()}` : "-"}
           </div>
         </div>
 
-        {/* Role 0 Slot-0 Dev Treasury Destination */}
-        <div className="fs-card space-y-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-[#4E2A9E] dark:text-[#C4B5FD]" />
-              <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-                Role 0 Dev Treasury Destination (Pinned Slot 0)
-              </h2>
-            </div>
-            {devDest ? (
-              devDest.valid ? (
-                <span className="fs-pill-shielded">Valid ML-KEM-1024 forts3 (1,601 B)</span>
-              ) : (
-                <span className="fs-pill-muted">Invalid / Unset</span>
-              )
-            ) : (
-              <span className="fs-pill-muted">—</span>
-            )}
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Recovery Multisig</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
+            {recoveryTagCfg && recoveryTagCfg.tagCount > 0
+              ? `${recoveryTagCfg.normalThreshold}-of-${recoveryTagCfg.tagCount}`
+              : loading
+                ? "Loading..."
+                : "-"}
           </div>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            {recoveryTagCfg && recoveryTagCfg.tagCount > 0
+              ? `Emergency ${recoveryTagCfg.emergencyThreshold}-of-${recoveryTagCfg.tagCount}`
+              : "Not configured"}
+          </div>
+        </div>
 
-          <p className="text-[12.5px] leading-relaxed text-[#52525B] dark:text-[#9CA3AF]">
-            Protocol V18 reads slot 0 of <code>GrexieAuthorityRegistryProxy</code> directly at
-            host-level Role 0 vesting release time to seal newly unlocked Grexie Development
-            Treasury FORT (8.0M lifetime: 350K Block-0 + 7.65M 10y linear) into a post-quantum{" "}
-            <code>forts3:</code> encrypted note.
-          </p>
-
-          <div className="space-y-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[11.5px] dark:border-[#262932] dark:bg-[#191C22]">
-            <div>
-              <div className="text-[10.5px] uppercase text-[#71717A]">
-                Destination SHA3-256 Fingerprint
-              </div>
-              <div className="mt-0.5">
-                {devDest?.fingerprintSha3 ? (
-                  <HashText value={devDest.fingerprintSha3} full />
-                ) : (
-                  <span className="text-[#71717A]">—</span>
-                )}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10.5px] uppercase text-[#71717A]">
-                Spend Public Key (32B KoalaBear)
-              </div>
-              <div className="mt-0.5">
-                {devDest?.spendPkHex ? (
-                  <HashText value={devDest.spendPkHex} full />
-                ) : (
-                  <span className="text-[#71717A]">—</span>
-                )}
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[#52525B] dark:text-[#A1A1AA]">
-              <span>Envelope Size: {devDest ? `${devDest.byteLen.toLocaleString()} bytes` : "—"}</span>
-              <span>
-                KEM Algorithm:{" "}
-                {devDest?.kemAlg === 2
-                  ? "0x02 (ML-KEM-1024)"
-                  : devDest
-                    ? `0x${devDest.kemAlg.toString(16)}`
-                    : "—"}
-              </span>
-            </div>
+        <div className="fs-card min-w-0 p-4">
+          <div className="fs-label">Proposals</div>
+          <div className="mt-1 font-mono text-[20px] font-bold tabular-nums text-[#111113] dark:text-white">
+            {proposalCount.toString()}
+          </div>
+          <div className="mt-0.5 text-[12px] text-[#71717A]">
+            {activePendingCount} pending
           </div>
         </div>
       </div>
 
-      {/* Live Operational Keys Across All 6 Genesis Surfaces */}
+      {/* Managed Surfaces Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Live Operational Keys Across All 6 Genesis Surfaces
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Each consuming contract queries <code>isOperational</code> live via{" "}
-              <code>staticCall</code> with <code>(chainId, targetContract)</code> checksum
-              verification — operational keys can never alter recovery signers or cancel recovery
-              proposals.
-            </p>
-          </div>
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Managed Surfaces ({surfaces.length})
+          </h2>
         </div>
         <div className="overflow-x-auto">
           <table className="fs-table">
             <thead>
               <tr>
-                <th>Genesis Surface</th>
-                <th>Contract Address</th>
-                <th>Live Operational Key (tag40)</th>
+                <th>Surface</th>
+                <th>Contract</th>
+                <th>Operational Key</th>
                 <th className="text-right">Epoch</th>
               </tr>
             </thead>
@@ -716,43 +534,40 @@ export const AuthorityRegistryPage: React.FC = () => {
               {surfaces.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="py-6 text-center text-[13px] text-[#71717A]">
-                    {loading ? "Loading operational keys…" : "No surface entries available."}
+                    {loading ? "Loading..." : "No managed surfaces found."}
                   </td>
                 </tr>
               ) : (
                 surfaces.map((row) => (
                   <tr key={row.address}>
-                    <td>
-                      <div className="font-medium text-[#111113] dark:text-[#F4F4F5]">
-                        {row.dashboardPath ? (
-                          <Link
-                            to={netPath(row.dashboardPath)}
-                            className="hover:text-[#4E2A9E] hover:underline dark:hover:text-[#C4B5FD]"
-                          >
-                            {row.label}
-                          </Link>
-                        ) : (
-                          row.label
-                        )}
-                      </div>
-                      <div className="mt-0.5 text-[11.5px] text-[#71717A]">{row.roleDetail}</div>
+                    <td className="whitespace-nowrap font-medium text-[#111113] dark:text-[#F4F4F5]">
+                      {row.dashboardPath ? (
+                        <Link
+                          to={netPath(row.dashboardPath)}
+                          className="hover:text-[#4E2A9E] hover:underline dark:hover:text-[#C4B5FD]"
+                        >
+                          {row.label}
+                        </Link>
+                      ) : (
+                        row.label
+                      )}
                     </td>
-                    <td>
-                      <HashText value={row.address} to={`/contract/${row.address}`} start={12} end={6} />
+                    <td className="whitespace-nowrap">
+                      <HashText value={row.address} to={`/contract/${row.address}`} start={10} end={6} />
                     </td>
-                    <td>
+                    <td className="whitespace-nowrap">
                       {row.operationalTag40 ? (
                         <HashText
                           value={row.operationalTag40}
                           to={`/tag/${row.operationalTag40}`}
-                          start={14}
+                          start={12}
                           end={8}
                         />
                       ) : (
                         <span className="fs-pill-muted">Unset</span>
                       )}
                     </td>
-                    <td className="text-right font-mono tabular-nums">
+                    <td className="whitespace-nowrap text-right font-mono tabular-nums">
                       #{row.epoch.toString()}
                     </td>
                   </tr>
@@ -763,101 +578,136 @@ export const AuthorityRegistryPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Authority Change Proposals */}
+      {/* Proposals Table */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Authority Change Proposals ({proposals.length})
-            </h2>
-            <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              Normal proposals require {normalTimelockLabel} timelock; emergency operational key /
-              Dev destination rotations require {emergencyTimelockLabel} timelock and higher
-              recovery quorum.
-            </p>
-          </div>
+          <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
+            Proposals ({proposals.length})
+          </h2>
         </div>
         {proposals.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#71717A]">
-            No authority change proposals have been submitted on-chain yet.
+          <div className="p-6 text-center text-[13px] text-[#71717A]">
+            No authority change proposals yet.
           </div>
         ) : (
-          <div className="divide-y divide-[#E5E5E0] dark:divide-[#262932]">
-            {proposals.map((p) => (
-              <div key={p.id.toString()} className="space-y-2.5 p-4 text-[13px]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded bg-[#111113] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-white dark:bg-[#F4F4F5] dark:text-[#111113]">
-                      Proposal #{p.id.toString()}
-                    </span>
-                    <span className={proposalStatePillClass(p.state, p.emergency)}>
-                      {formatAuthorityProposalState(p.state)}
-                    </span>
-                    <span className="fs-pill-muted">{formatAuthorityProposalKind(p.kind)}</span>
-                    {p.emergency && (
-                      <span className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
-                        <ShieldAlert className="h-3 w-3" />
-                        Emergency
-                      </span>
-                    )}
-                    {p.requiredApprovals > 0 && (
-                      <span className="font-mono text-[11.5px] text-[#52525B] dark:text-[#A1A1AA]">
-                        Quorum: {p.approvalCount}/{p.requiredApprovals}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[12px] text-[#71717A]">
-                    Proposed <RelativeTime timestampMs={p.proposedAtMs} withUtc />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-2 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 font-mono text-[11.5px] sm:grid-cols-3 dark:border-[#262932] dark:bg-[#191C22]">
-                  <div>
-                    <div className="text-[10.5px] uppercase text-[#71717A]">Target Contract</div>
-                    <div className="mt-0.5">
+          <div className="overflow-x-auto">
+            <table className="fs-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Status</th>
+                  <th>Quorum</th>
+                  <th>Reason</th>
+                  <th className="text-right">Execute After</th>
+                </tr>
+              </thead>
+              <tbody>
+                {proposals.map((p) => (
+                  <tr key={p.id.toString()}>
+                    <td className="whitespace-nowrap font-mono font-semibold text-[#111113] dark:text-white">
+                      #{p.id.toString()}
+                    </td>
+                    <td className="whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[12.5px] font-medium text-[#111113] dark:text-[#F4F4F5]">
+                          {formatAuthorityProposalKind(p.kind)}
+                        </span>
+                        {p.emergency && (
+                          <span className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#991B1B] dark:border-[#4C1D24] dark:bg-[#2C1216] dark:text-[#FCA5A5]">
+                            <ShieldAlert className="h-3 w-3" />
+                            Emergency
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap">
                       {p.targetContract && !/^0x0+$/.test(p.targetContract) ? (
                         <HashText
                           value={p.targetContract}
                           to={`/contract/${p.targetContract}`}
-                          start={12}
+                          start={10}
                           end={6}
                         />
                       ) : (
-                        <span className="text-[#71717A]">Registry Global</span>
+                        <span className="text-[12px] text-[#71717A]">Global</span>
                       )}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10.5px] uppercase text-[#71717A]">
-                      {p.kind === 6 ? "Pinned Code Hash" : "New Raw Key"}
-                    </div>
-                    <div className="mt-0.5">
-                      <HashText value={p.kind === 6 ? p.codeHash : p.newRawHex} start={12} end={8} />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10.5px] uppercase text-[#71717A]">Execute After</div>
-                    <div className="mt-0.5 text-[#111113] dark:text-[#F4F4F5]">
-                      {p.executeAfterMs > 0 ? (
-                        <RelativeTime timestampMs={p.executeAfterMs} withUtc />
-                      ) : (
-                        "Awaiting Quorum"
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="text-[12.5px]">
-                  <span className="font-semibold text-[#52525B] dark:text-[#A1A1AA]">Reason: </span>
-                  <span className="whitespace-pre-wrap break-words text-[#111113] dark:text-[#EAECEF]">
-                    {p.reason}
-                  </span>
-                </div>
-              </div>
-            ))}
+                    </td>
+                    <td className="whitespace-nowrap">
+                      <span className={proposalStatePillClass(p.state, p.emergency)}>
+                        {formatAuthorityProposalState(p.state)}
+                      </span>
+                    </td>
+                    <td className="whitespace-nowrap font-mono text-[12px] text-[#52525B] dark:text-[#A1A1AA]">
+                      {p.requiredApprovals > 0 ? `${p.approvalCount}/${p.requiredApprovals}` : "-"}
+                    </td>
+                    <td className="min-w-[160px] max-w-[260px]">
+                      <div className="truncate text-[12.5px] text-[#3F3F46] dark:text-[#D4D4D8]" title={p.reason}>
+                        {p.reason}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap text-right text-[12px] text-[#71717A]">
+                      {p.executeAfterMs > 0 ? <RelativeTime timestampMs={p.executeAfterMs} /> : "Pending"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
+
+      {/* Collapsed Recovery Signers & Destination Details */}
+      <details className="fs-card group overflow-hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13px] font-semibold text-[#111113] hover:bg-[#FAFAF8] dark:text-white dark:hover:bg-[#191C22]">
+          <span>Recovery signers and Role 0 destination details</span>
+          <ChevronDown className="h-4 w-4 text-[#71717A] transition-transform group-open:rotate-180" />
+        </summary>
+        <div className="space-y-4 border-t border-[#E5E5E0] p-4 text-[12.5px] dark:border-[#262932]">
+          <div className="space-y-2">
+            <div className="fs-label">Hardware Recovery Signers ({recoveryTags.length})</div>
+            {recoveryTags.length === 0 ? (
+              <div className="text-[#71717A]">None configured.</div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {recoveryTags.map((tag, idx) => (
+                  <div
+                    key={tag}
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[#E5E5E0] px-3 py-2 dark:border-[#262932]"
+                  >
+                    <span className="shrink-0 font-mono text-[11px] text-[#71717A]">#{idx}</span>
+                    <HashText value={tag} to={`/tag/${tag}`} start={10} end={6} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {devDest && (
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#E5E5E0] bg-[#F7F7F5] p-3 sm:grid-cols-3 dark:border-[#262932] dark:bg-[#191C22]">
+              <div className="min-w-0">
+                <div className="fs-label">Destination SHA3-256</div>
+                <div className="mt-0.5">
+                  <HashText value={devDest.fingerprintSha3} start={10} end={6} />
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="fs-label">Spend Public Key</div>
+                <div className="mt-0.5">
+                  <HashText value={devDest.spendPkHex} start={10} end={6} />
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="fs-label">Envelope</div>
+                <div className="mt-0.5 font-mono text-[12px] text-[#111113] dark:text-[#F4F4F5]">
+                  {devDest.valid ? "Valid ML-KEM-1024 (1,601 B)" : `${devDest.byteLen} B`}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
     </div>
   );
 };

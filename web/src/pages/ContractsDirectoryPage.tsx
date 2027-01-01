@@ -196,7 +196,7 @@ export const ContractsDirectoryPage: React.FC = () => {
                             {c.deploy_height.toLocaleString()}
                           </Link>
                         ) : (
-                          "—"
+                          "-"
                         )}
                       </td>
                       <td>

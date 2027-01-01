@@ -263,21 +263,21 @@ struct SsrGrexieCustodyPoolSpec {
 const SSR_GREXIE_CUSTODY_POOLS: &[SsrGrexieCustodyPoolSpec] = &[
     SsrGrexieCustodyPoolSpec {
         label: "Grexie Genesis Liquidity Pool (FIP-119)",
-        schedule_label: "Immediate · Public Disclosure",
+        schedule_label: "Immediate, Public Disclosure",
         json_key: "liquidity_pool_custody",
         cap: FORT_LIQUIDITY_POOL_CAP,
         immediate_genesis_unlock: true,
     },
     SsrGrexieCustodyPoolSpec {
         label: "Grexie Advisory Pool",
-        schedule_label: "4y linear · 30d Mainnet / 0d Maranaia cliff",
+        schedule_label: "4y linear, 30d Mainnet / 0d Maranaia cliff",
         json_key: "advisory_pool_custody",
         cap: FORT_ADVISORY_POOL_CAP,
         immediate_genesis_unlock: false,
     },
     SsrGrexieCustodyPoolSpec {
         label: "Grexie Investor Pool",
-        schedule_label: "180d linear · 30d Mainnet / 0d Maranaia cliff",
+        schedule_label: "180d linear, 30d Mainnet / 0d Maranaia cliff",
         json_key: "investor_pool_custody",
         cap: FORT_INVESTOR_POOL_CAP,
         immediate_genesis_unlock: false,
@@ -497,7 +497,7 @@ pub fn render_supply_ssr_html(
                     <td class=\"py-2 pl-3 font-mono\">{} FORT</td>\
                     </tr>\
                     <tr class=\"border-t border-[#E5E5E0] dark:border-[#262932]\">\
-                    <td class=\"py-2 pr-3 font-medium\">FIP-120 Bug Bounty (30% of Pool 3 · 20-yr · 94.5K/yr post-mainnet)</td>\
+                    <td class=\"py-2 pr-3 font-medium\">Fortitude Bounty (30% of Pool 3, 20-yr, 94.5K/yr post-mainnet)</td>\
                     <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
                     <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
                     <td class=\"py-2 px-3 font-mono\">{} FORT</td>\
@@ -639,19 +639,19 @@ pub fn render_supply_ssr_html(
         let body = format!(
             "<main class=\"mx-auto max-w-6xl space-y-5 px-4 py-6\" data-ssr=\"fortscan-supply\">\
             <header class=\"border-b border-[#E5E5E0] pb-4 dark:border-[#262932]\">\
-              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) — {net_name} (Chain {chain_id})</h1>\
+              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) - {net_name} (Chain {chain_id})</h1>\
               <p class=\"mt-1 text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">Pre-hydration Fortitude (FORT) RPC supply snapshot at Block #{height} (RPC flags: certified={certified}, invariants_ok={invariants_ok}; browser performs ML-DSA-65 quorum verification). {schedule_note}. Hard cap: 100,000,000 FORT (burns never reopen issuance capacity).</p>\
             </header>\
             <section class=\"grid grid-cols-1 gap-4 md:grid-cols-3\">\
               <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
                 <div class=\"text-[12px] text-[#71717A]\">Max Supply Hard Cap (FIP-100)</div>\
                 <div class=\"mt-1 font-mono text-[18px] font-semibold\">100,000,000 FORT</div>\
-                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">60M Rewards (60%) · 27.9M Grants DAO + 2.1M FIP-120 Bug Bounty (30%) · 10M Grexie (8M Dev + 500K Liquidity + 500K Advisory + 1M Investor)</div>\
+                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">60M Rewards (60%), 27.9M Grants DAO + 2.1M Fortitude Bounty (30%), 10M Grexie (8M Dev + 500K Liquidity + 500K Advisory + 1M Investor)</div>\
               </div>\
               <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
                 <div class=\"text-[12px] text-[#71717A]\">Vested Circulating Supply (Net of Burns)</div>\
                 <div class=\"mt-1 font-mono text-[18px] font-semibold\">{circ_str} FORT ({circ_pct})</div>\
-                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">Claimed on-chain: {claimed_str} FORT · Unclaimed vested / available liquidity: {unclaimed_str} FORT</div>\
+                <div class=\"mt-0.5 text-[12px] text-[#71717A]\">Claimed on-chain: {claimed_str} FORT, unclaimed vested / available liquidity: {unclaimed_str} FORT</div>\
               </div>\
               <div class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
                 <div class=\"text-[12px] text-[#71717A]\">Strictly Time-Locked Unvested</div>\
@@ -660,14 +660,14 @@ pub fn render_supply_ssr_html(
               </div>\
             </section>\
             <section class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
-              <h2 class=\"text-[14px] font-semibold\">RPC Supply Snapshot (Block #{height} — verifying ML-DSA-65 finality certificate in browser...)</h2>\
+              <h2 class=\"text-[14px] font-semibold\">RPC Supply Snapshot (Block #{height}, verifying ML-DSA-65 finality certificate in browser...)</h2>\
               <dl class=\"mt-3 grid grid-cols-1 gap-2 text-[13px] md:grid-cols-2\">\
                 <div><dt class=\"text-[#71717A]\">Vested Circulating Supply (Net of Burns)</dt><dd class=\"font-mono font-semibold\">{circ_str} FORT ({circ_pct} of 100M cap)</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Claimed On-Chain Circulating</dt><dd class=\"font-mono\">{claimed_str} FORT ({claimed_pct})</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Unclaimed Vested &amp; Available Liquidity Pool</dt><dd class=\"font-mono\">{unclaimed_str} FORT</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Strictly Time-Locked Unvested Genesis Principal</dt><dd class=\"font-mono\">{locked_str} FORT ({locked_pct})</dd></div>\
-                <div><dt class=\"text-[#71717A]\">FIP-120 Bug Bounty Custody (Pre / Post Mainnet)</dt><dd class=\"font-mono\">{bounty_custody_str} FORT (Pre: {pre_bounty_str} · Post: {post_bounty_str})</dd></div>\
-                <div><dt class=\"text-[#71717A]\">FIP-119 Genesis Liquidity Pool Custody</dt><dd class=\"font-mono\">{liq_custody_str} FORT</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Fortitude Bounty Custody (Pre / Post Mainnet)</dt><dd class=\"font-mono\">{bounty_custody_str} FORT (Pre: {pre_bounty_str}, Post: {post_bounty_str})</dd></div>\
+                <div><dt class=\"text-[#71717A]\">Liquidity Pool Custody</dt><dd class=\"font-mono\">{liq_custody_str} FORT</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Grexie Advisory Pool Custody</dt><dd class=\"font-mono\">{adv_custody_str} FORT</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Grexie Investor Pool Custody</dt><dd class=\"font-mono\">{inv_custody_str} FORT</dd></div>\
                 <div><dt class=\"text-[#71717A]\">Validator &amp; Proof Network Rewards Emitted</dt><dd class=\"font-mono\">{rewards_str} FORT (Pending liabilities: {pending_str} FORT)</dd></div>\
@@ -677,7 +677,7 @@ pub fn render_supply_ssr_html(
               </dl>\
             </section>\
             <section class=\"rounded-xl border border-[#E5E5E0] bg-white p-4 dark:border-[#262932] dark:bg-[#13151A]\">\
-              <h2 class=\"text-[14px] font-semibold\">Genesis Vesting &amp; Custody Pools (8 Accounts · 40,000,000 FORT · 3,850,000 FORT Genesis Float)</h2>\
+              <h2 class=\"text-[14px] font-semibold\">Genesis Vesting &amp; Custody Pools (40,000,000 FORT, 3,850,000 FORT Genesis Float)</h2>\
               <div class=\"mt-2 overflow-x-auto\">\
                 <table class=\"w-full text-left text-[12.5px]\">\
                   <thead><tr class=\"text-[#71717A]\"><th class=\"py-2 pr-3\">Pool</th><th class=\"py-2 px-3\">Cap</th><th class=\"py-2 px-3\">Claimed / Disbursed</th><th class=\"py-2 px-3\">Vested / Unlocked</th><th class=\"py-2 px-3\">Unclaimed / Available</th><th class=\"py-2 pl-3\">Time-Locked Unvested</th></tr></thead>\
@@ -708,7 +708,7 @@ pub fn render_supply_ssr_html(
         };
         let body = format!(
             "<main class=\"mx-auto max-w-6xl space-y-4 px-4 py-6\" data-ssr=\"fortscan-supply\">\
-              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) — {net_name} (Chain {chain_id})</h1>\
+              <h1 class=\"text-[22px] font-bold\">RPC Supply Snapshot (verifying ML-DSA-65 finality certificate in browser...) - {net_name} (Chain {chain_id})</h1>\
               <p class=\"text-[13px] text-[#52525B] dark:text-[#9CA3AF]\">{status_line}</p>\
               <p class=\"text-[13px]\">Max Supply Cap (FIP-100): <strong>100,000,000 FORT</strong> (60% Permissionless Rewards / 30% Fortitude Grants DAO / 10% Grexie: 8M Dev 10y + 500K FIP-119 Liquidity + 500K Advisory + 1M Investor).</p>\
             </main>",
@@ -2696,7 +2696,7 @@ pub fn search_dynamodb(
                     "kind": "commitment",
                     "id": hex_clean,
                     "title": format!("Note Commitment 0x{}…", &hex_clean[..12]),
-                    "subtitle": format!("Block #{} · Tx 0x{}…", cm["block_height"], &tx_h[..tx_h.len().min(12)]),
+                    "subtitle": format!("Block #{}, Tx 0x{}...", cm["block_height"], &tx_h[..tx_h.len().min(12)]),
                     "route": format!("/{net_slug}/tx/{tx_h}"),
                     "badge": "COMMITMENT",
                 }));
@@ -2710,7 +2710,7 @@ pub fn search_dynamodb(
                     "kind": "nullifier",
                     "id": hex_clean,
                     "title": format!("Spent Nullifier 0x{}…", &hex_clean[..12]),
-                    "subtitle": format!("Block #{} · Tx 0x{}…", nf["block_height"], &tx_h[..tx_h.len().min(12)]),
+                    "subtitle": format!("Block #{}, Tx 0x{}...", nf["block_height"], &tx_h[..tx_h.len().min(12)]),
                     "route": format!("/{net_slug}/tx/{tx_h}"),
                     "badge": "NULLIFIER",
                 }));
@@ -2748,7 +2748,7 @@ pub fn search_dynamodb(
                             "kind": "tx",
                             "id": hex_clean,
                             "title": format!("Transaction 0x{}…", &hex_clean[..12]),
-                            "subtitle": format!("Block #{h} · {}", t.status.as_deref().unwrap_or("finalized")),
+                            "subtitle": format!("Block #{h} ({})", t.status.as_deref().unwrap_or("finalized")),
                             "route": format!("/{net_slug}/tx/{hex_clean}"),
                             "badge": "TX",
                         }));
@@ -4191,11 +4191,11 @@ mod tests {
         assert!(html0.contains("Grexie Genesis Liquidity Pool (FIP-119)"));
         assert!(html0.contains("Grexie Advisory Pool"));
         assert!(html0.contains("Grexie Investor Pool"));
-        assert!(html0.contains("FIP-119 Genesis Liquidity Pool Custody"));
-        assert!(html0.contains("FIP-120 Bug Bounty Custody (Pre / Post Mainnet)"));
-        assert!(html0.contains("210,000 FORT (Pre: 105,000 · Post: 105,000)"));
+        assert!(html0.contains("Liquidity Pool Custody"));
+        assert!(html0.contains("Fortitude Bounty Custody (Pre / Post Mainnet)"));
+        assert!(html0.contains("210,000 FORT (Pre: 105,000, Post: 105,000)"));
         assert!(html0.contains("4,900,000 FORT")); // 70% Pool 3 DAO Audits
-        assert!(html0.contains("2,100,000 FORT")); // 30% Pool 3 FIP-120 Bug Bounty
+        assert!(html0.contains("2,100,000 FORT")); // 30% Pool 3 Fortitude Bounty
         assert!(html0.contains("0x8334887dd996715b78461be8d3a702ec65e1abf3bcae85e44d4afa1133b36bd1"));
 
         // Verify Role 0 5-year midpoint = 4,175,000 FORT and 10-year cap = 8,000,000 FORT

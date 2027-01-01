@@ -963,13 +963,13 @@ export function parseUnits(input: string, decimals = FORT_DECIMALS): bigint {
 }
 
 export function shortenHash(hash: string | null | undefined, start = 8, end = 6): string {
-  if (!hash) return "—";
+  if (!hash) return "-";
   if (hash.length <= start + end + 3) return hash;
   return `${hash.slice(0, start)}…${hash.slice(-end)}`;
 }
 
 export function formatRelativeTime(timestampMs: number, nowMs: number = Date.now()): string {
-  if (!timestampMs) return "—";
+  if (!timestampMs) return "-";
   const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);

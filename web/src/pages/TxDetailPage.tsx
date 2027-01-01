@@ -258,7 +258,7 @@ export const TxDetailPage: React.FC = () => {
                   {d.matched ? (
                     <>
                       <span className="fs-pill-shielded">
-                        Matched — View plaintext amount &amp; direction in Honeypot window
+                        Matched: view plaintext amount &amp; direction in Honeypot window
                       </span>
                     </>
                   ) : (
@@ -356,7 +356,7 @@ export const TxDetailPage: React.FC = () => {
               val: tx.timestamp_ms ? (
                 <RelativeTime timestampMs={tx.timestamp_ms} withUtc className="tabular-nums" />
               ) : (
-                "—"
+                "-"
               ),
             },
             {
