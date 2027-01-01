@@ -24,5 +24,8 @@ echo "==> 5. Wrapping supervisor.solid & bundling portable fortscan.solid..."
 "$SOLID_BIN" build target/wasm32-wasip2/release/fortscan_server.wasm -o supervisor.solid --name fortscan
 "$SOLID_BIN" pkg solid.toml --bundle -o fortscan.solid
 
-ls -lh "$ROOT_DIR/solid-app/fortscan.solid"
+echo "==> 6. Building Solid Hosted health sidecar..."
+SOLID_BIN="$SOLID_BIN" "$ROOT_DIR/solid-app/health-sidecar/build.sh"
+
+ls -lh "$ROOT_DIR/solid-app/fortscan.solid" "$ROOT_DIR/solid-app/health-sidecar/health-sidecar.solid"
 echo "✓ Built $ROOT_DIR/solid-app/fortscan.solid"
