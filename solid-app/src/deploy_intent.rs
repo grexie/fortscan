@@ -21,6 +21,9 @@ use std::borrow::Cow;
 
 const DEPLOY_INTENT_TTL_SECS: u64 = 1800; // 30 minutes
 const MAX_DEPLOY_INTENT_TTL_SECS: u64 = 86_400; // 24 hours
+/// Protocol V18 (`v0.9.5`) consensus contract component deployment ceiling (`128 KiB`).
+pub const MAX_DEPLOY_CODE_BYTES_V18: usize = 131_072;
+/// Raw staged artifact envelope ceiling (accommodates `128 KiB` V18 WASI component + `.solid` wrapper).
 const MAX_DEPLOY_WASM_BYTES: usize = 256 * 1024;
 const MAX_BUNDLE_STEPS: usize = 20;
 const MAX_BUNDLE_CALLS: usize = 20;
@@ -1145,6 +1148,17 @@ fn create_deploy_intent_internal(
             );
         }
     };
+    if component_bytes.len() > MAX_DEPLOY_CODE_BYTES_V18 {
+        return (
+            400,
+            json!({
+                "error": format!(
+                    "compiled contract component ({} bytes) exceeds Protocol V18 128 KiB ({MAX_DEPLOY_CODE_BYTES_V18} bytes) deploy cap",
+                    component_bytes.len()
+                )
+            }),
+        );
+    }
 
     let deploy_salt_hex = match req
         .deploy_salt_hex
@@ -3277,5 +3291,50 @@ mod tests {
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
         crate::http_client::mock_http::clear_handler();
         cache::clear();
+    }
+
+    #[test]
+    fn enforces_protocol_v18_128kib_component_deploy_cap() {
+        let _g = crate::dynamodb::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        vfs::mock_vfs::clear();
+        let owner = auth::AuthContext {
+            authenticated: true,
+            kind: auth::AuthKind::McpOAuth,
+            account_id: "acct_v18_cap_test".into(),
+            credential_id: "mcp_v18".into(),
+            label: "v18".into(),
+            scopes: vec!["read".into(), "verify".into(), "deploy".into()],
+            rate_limit_rpm: 120,
+            verify_limit_per_min: 5,
+            expires_at_s: None,
+        };
+
+        // Exactly 128 KiB (131,072 bytes) component passes V18 deploy staging
+        let mut ok_wasm = vec![0x00u8, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00];
+        ok_wasm.resize(MAX_DEPLOY_CODE_BYTES_V18, 0x42);
+        let ok_body = serde_json::to_vec(&json!({
+            "chain_id": 4314,
+            "name": "GrantsDAOv095",
+            "compiled_wasm_base64": fast_base64_encode(&ok_wasm),
+        }))
+        .unwrap();
+        let (st_ok, res_ok) = create_deploy_intent(&ok_body, &owner, "https://fortscan.grexie.com");
+        assert_eq!(st_ok, 201, "128 KiB component must be accepted: {res_ok}");
+        assert_eq!(res_ok["code_size"], json!(MAX_DEPLOY_CODE_BYTES_V18));
+
+        // 128 KiB + 1 byte (131,073 bytes) component MUST be rejected with 400
+        let mut big_wasm = vec![0x00u8, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00];
+        big_wasm.resize(MAX_DEPLOY_CODE_BYTES_V18 + 1, 0x42);
+        let big_body = serde_json::to_vec(&json!({
+            "chain_id": 4314,
+            "name": "OversizedContract",
+            "compiled_wasm_base64": fast_base64_encode(&big_wasm),
+        }))
+        .unwrap();
+        let (st_big, res_big) = create_deploy_intent(&big_body, &owner, "https://fortscan.grexie.com");
+        assert_eq!(st_big, 400);
+        assert!(res_big["error"].as_str().unwrap_or("").contains("128 KiB"));
     }
 }

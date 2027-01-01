@@ -29,6 +29,92 @@ export function isAuthOrSensitiveRoute(pathname?: string): boolean {
   return AUTH_SENSITIVE_ROUTE_RE.test(clean);
 }
 
+/**
+ * Snapshot taken once at initial document boot recording whether this JS realm was loaded
+ * directly on an `AUTH_CSP` route (`/developers`, `/api`, `/oauth/*`). Exposed on `window`
+ * for runtime diagnostics (`[M-1]` PUBLIC_CSP vs AUTH_CSP isolation).
+ */
+export const INITIAL_LOAD_WAS_AUTH_ROUTE: boolean = (() => {
+  const isAuth = isAuthOrSensitiveRoute();
+  if (typeof window !== "undefined") {
+    window.__FORTSCAN_INITIAL_AUTH_ROUTE = isAuth;
+  }
+  return isAuth;
+})();
+
+export function hasSupportWidgetScriptLoaded(
+  doc: SupportWidgetDocument | null | undefined =
+    typeof document !== "undefined" ? (document as unknown as SupportWidgetDocument) : null,
+): boolean {
+  if (!doc || typeof doc.querySelector !== "function") {
+    return false;
+  }
+  return Boolean(
+    doc.querySelector('script[src*="hello.grexie.com"]') ||
+      doc.querySelector(`script[src="${SUPPORT_WIDGET_SCRIPT_SRC}"]`),
+  );
+}
+
+/**
+ * Returns `true` whenever navigating to an auth/developer route (`/developers`, `/api`,
+ * `/oauth/*`) inside a document that was NOT initially loaded on an auth route OR has any
+ * `hello.grexie.com` script tag present in the DOM — requiring an immediate full-document
+ * reload so the browser enters a clean `AUTH_CSP` (`script-src 'self'`) realm (`[M-1]`).
+ */
+export function shouldForceAuthRouteReload(
+  pathname: string,
+  opts?: {
+    initialLoadWasAuthRoute?: boolean;
+    doc?: SupportWidgetDocument | null;
+  },
+): boolean {
+  if (!isAuthOrSensitiveRoute(pathname)) {
+    return false;
+  }
+  const bootedOnAuth =
+    opts?.initialLoadWasAuthRoute !== undefined
+      ? opts.initialLoadWasAuthRoute
+      : INITIAL_LOAD_WAS_AUTH_ROUTE;
+  if (!bootedOnAuth) {
+    return true;
+  }
+  return hasSupportWidgetScriptLoaded(opts?.doc);
+}
+
+export interface AuthIsolationLocation {
+  href: string;
+  replace(url: string): void;
+}
+
+/**
+ * Enforces full-document `AUTH_CSP` isolation on SPA transitions into auth/developer routes.
+ * Returns `true` if a hard reload was triggered (callers MUST render `null` while reloading).
+ */
+export function enforceAuthRouteIsolation(
+  pathname: string,
+  opts?: {
+    initialLoadWasAuthRoute?: boolean;
+    doc?: SupportWidgetDocument | null;
+    location?: AuthIsolationLocation | null;
+    client?: PostHogClientLike | null;
+  },
+): boolean {
+  enforceRouteReplayPolicy(pathname, opts?.client);
+  if (!shouldForceAuthRouteReload(pathname, opts)) {
+    return false;
+  }
+  const loc =
+    opts && opts.location !== undefined
+      ? opts.location
+      : typeof window !== "undefined" && window.location
+        ? (window.location as unknown as AuthIsolationLocation)
+        : null;
+  if (loc && typeof loc.replace === "function" && loc.href) {
+    loc.replace(loc.href);
+  }
+  return true;
+}
+
 export interface SupportWidgetDocument {
   querySelector(selector: string): unknown;
   createElement(tag: "script"): {
@@ -130,6 +216,7 @@ export interface GrexieSupportReplayBridge {
 declare global {
   interface Window {
     __grexieSupportReplay?: GrexieSupportReplayBridge;
+    __FORTSCAN_INITIAL_AUTH_ROUTE?: boolean;
   }
 }
 

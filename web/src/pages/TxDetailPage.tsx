@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CheckCircle2, Download, Eye, ShieldCheck, XCircle } from "lucide-react";
+import { CheckCircle2, Download, ExternalLink, Eye, ShieldCheck, XCircle } from "lucide-react";
 import { fortscanApi } from "../api/client";
 import type { TxLookupRpc } from "../api/types";
 import { useApp } from "../context/AppContext";
@@ -16,7 +16,11 @@ import {
   normalizeHex,
   splitTupleTypes,
 } from "../codec/fip4";
-import { lookupSelectorName } from "../codec/standards";
+import {
+  decodeKnownEventArgs,
+  isSafeGithubRationaleUrl,
+  lookupSelectorName,
+} from "../codec/standards";
 import { formatErrorLogMeta } from "../analytics/consoleSanitizer";
 import { honeypotClient, type EncryptedNoteWire } from "../wallet/client";
 
@@ -599,30 +603,84 @@ export const TxDetailPage: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-3">
-              {tx.decoded_logs.map((log) => (
-                <div
-                  key={log.log_index}
-                  className="rounded-lg border border-[#E5E5E0] p-3.5 text-[12.5px] dark:border-[#242830]"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="fs-pill-muted font-mono">#{log.log_index}</span>
-                      <span className="font-mono font-semibold text-[#111113] dark:text-white">
-                        {log.event_name || "Anonymous Event"}
-                      </span>
+              {tx.decoded_logs.map((log) => {
+                const decodedEvent = decodeKnownEventArgs(log.event_name, log.args_hex, log.argc);
+                return (
+                  <div
+                    key={log.log_index}
+                    className="rounded-lg border border-[#E5E5E0] p-3.5 text-[12.5px] dark:border-[#242830]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="fs-pill-muted font-mono">#{log.log_index}</span>
+                        <span className="font-mono font-semibold text-[#111113] dark:text-white">
+                          {log.event_name || "Anonymous Event"}
+                        </span>
+                        {decodedEvent && (
+                          <span className="fs-pill-shielded text-[10.5px]">Typed Decoded</span>
+                        )}
+                      </div>
+                      {log.address && <HashText value={log.address} to={`/contract/${log.address}`} />}
                     </div>
-                    {log.address && <HashText value={log.address} to={`/contract/${log.address}`} />}
+                    {log.topic0 && (
+                      <div className="mt-1.5 text-[11.5px] text-[#71717A]">
+                        topic0: <HashText value={`0x${log.topic0}`} />
+                      </div>
+                    )}
+                    {decodedEvent && (
+                      <div className="mt-2.5 divide-y divide-[#ECECE7] rounded-md border border-[#E5E5E0] bg-[#FAFAF8] dark:divide-[#20242C] dark:border-[#242830] dark:bg-[#15171C]">
+                        {decodedEvent.fields.map((f) => (
+                          <div
+                            key={f.name}
+                            className="grid grid-cols-1 gap-1 px-3 py-2 text-[12px] sm:grid-cols-12"
+                          >
+                            <div className="font-mono text-[#71717A] sm:col-span-3">
+                              {f.name} ({f.type})
+                            </div>
+                            <div className="break-all font-mono text-[#111113] sm:col-span-9 dark:text-[#EAECEF]">
+                              {f.semantic === "rationale_url" ? (
+                                isSafeGithubRationaleUrl(f.rawValue) ? (
+                                  <a
+                                    href={f.rawValue}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="fs-link inline-flex items-center gap-1"
+                                  >
+                                    <span>{f.rawValue}</span>
+                                    <ExternalLink className="h-3 w-3 shrink-0" />
+                                  </a>
+                                ) : (
+                                  <span>{f.rawValue}</span>
+                                )
+                              ) : f.semantic === "tag40" && f.rawValue.startsWith("ft1") ? (
+                                <HashText value={f.rawValue} to={`/tag/${f.rawValue}`} full />
+                              ) : (f.semantic === "address" || f.semantic === "asset_or_fort") &&
+                                !f.isZeroAddress &&
+                                isValidFortAddress(f.rawValue) ? (
+                                <HashText value={f.rawValue} to={`/contract/${f.rawValue}`} full />
+                              ) : f.semantic === "bytes32" ? (
+                                <HashText value={f.rawValue} full />
+                              ) : (
+                                <span className="whitespace-pre-wrap break-words font-sans">
+                                  {f.displayValue}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="mt-2">
+                      <div className="mb-1 text-[10.5px] font-medium uppercase tracking-wider text-[#71717A]">
+                        Raw Event Data (Hex)
+                      </div>
+                      <pre className="overflow-auto whitespace-pre-wrap break-all rounded bg-[#0F1117] p-2.5 font-mono text-[11px] text-[#E6EDF3]">
+                        0x{log.args_hex || log.data_hex}
+                      </pre>
+                    </div>
                   </div>
-                  {log.topic0 && (
-                    <div className="mt-1.5 text-[11.5px] text-[#71717A]">
-                      topic0: <HashText value={`0x${log.topic0}`} />
-                    </div>
-                  )}
-                  <pre className="mt-2 overflow-auto whitespace-pre-wrap break-all rounded bg-[#0F1117] p-2.5 font-mono text-[11px] text-[#E6EDF3]">
-                    0x{log.args_hex || log.data_hex}
-                  </pre>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

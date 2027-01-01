@@ -5,7 +5,9 @@ import type { CapturedNetworkRequest, CaptureResult, PostHogConfig } from "posth
 import {
   buildPostHogInitOptions,
   createSupportReplayBridge,
+  enforceAuthRouteIsolation,
   enforceRouteReplayPolicy,
+  hasSupportWidgetScriptLoaded,
   initPostHog,
   isAuthOrSensitiveRoute,
   maybeLoadSupportWidget,
@@ -19,6 +21,7 @@ import {
   sanitizePostHogEvent,
   sanitizeReplayAttribute,
   sanitizeUrlString,
+  shouldForceAuthRouteReload,
   SUPPORT_WIDGET_SCRIPT_SRC,
   type GrexieSupportReplayBridge,
   type PostHogClientLike,
@@ -530,5 +533,124 @@ describe("PostHog Web Analytics config & strict privacy screening", () => {
 
     const verifySrc = fs.readFileSync(path.join(webSrcDir, "pages/VerifyPage.tsx"), "utf8");
     expect(verifySrc).toMatch(/type="file"[\s\S]*data-pii="true"[\s\S]*ph-no-capture/);
+  });
+
+  it("[M-1]: enforces native <a> navigation to auth routes and forces hard reload in RouteReplayGuard on public -> auth transitions", () => {
+    const webSrcDir = path.resolve(import.meta.dirname, "..");
+
+    // 1. Static source audit: ZERO React Router <Link> or <NavLink> anywhere in web/src may target /developers, /api, or /oauth
+    const collectTsx = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...collectTsx(full));
+        else if (ent.isFile() && full.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    const spaAuthLinkRe = /<(?:Nav)?Link\b[^>]*\bto=\{?[^>\n]*(?:\/developers|\/api(?:\/|["'`])|\/oauth)/i;
+    for (const file of collectTsx(webSrcDir)) {
+      const src = fs.readFileSync(file, "utf8");
+      expect(
+        spaAuthLinkRe.test(src),
+        `${path.relative(webSrcDir, file)} must use native <a> (not <Link>/<NavLink>) for auth/developer routes`
+      ).toBe(false);
+    }
+
+    // 2. Layout.tsx explicitly uses native <a href={...}> for Developers nav, mobile drawer, and API and MCP Docs footer link
+    const layoutTsx = fs.readFileSync(path.join(webSrcDir, "components/Layout.tsx"), "utf8");
+    expect(layoutTsx).toContain("isAuthOrSensitiveRoute(item.to)");
+    expect(layoutTsx).toContain('<a href={netPath("/developers")}');
+
+    // 3. App.tsx RouteReplayGuard wraps the app tree and renders null while hard-reloading
+    const appTsx = fs.readFileSync(path.join(webSrcDir, "App.tsx"), "utf8");
+    expect(appTsx).toContain("shouldForceAuthRouteReload(location.pathname)");
+    expect(appTsx).toContain("enforceAuthRouteIsolation(location.pathname)");
+    expect(appTsx).toContain("if (needsHardReload) {\n    return null;");
+
+    // 4. Transitioning from a public-loaded document into any auth route MUST trigger hard location.replace()
+    const cleanDoc: SupportWidgetDocument = {
+      querySelector: () => null,
+      createElement: () => ({ src: "", async: true }),
+      head: { appendChild: () => null },
+    };
+    const taintedDoc: SupportWidgetDocument = {
+      querySelector: (sel: string) =>
+        sel.includes("hello.grexie.com") ? { src: SUPPORT_WIDGET_SCRIPT_SRC } : null,
+      createElement: () => ({ src: "", async: true }),
+      head: { appendChild: () => null },
+    };
+
+    expect(hasSupportWidgetScriptLoaded(cleanDoc)).toBe(false);
+    expect(hasSupportWidgetScriptLoaded(taintedDoc)).toBe(true);
+
+    for (const authPath of [
+      "/developers",
+      "/testnet-maranaia/developers",
+      "/mainnet/developers",
+      "/api",
+      "/testnet-maranaia/api",
+      "/oauth/authorize",
+    ]) {
+      // Public initial load -> auth route MUST force hard reload even on clean DOM
+      expect(
+        shouldForceAuthRouteReload(authPath, { initialLoadWasAuthRoute: false, doc: cleanDoc })
+      ).toBe(true);
+
+      const replaced: string[] = [];
+      let stoppedReplay = 0;
+      const didReload = enforceAuthRouteIsolation(authPath, {
+        initialLoadWasAuthRoute: false,
+        doc: cleanDoc,
+        location: {
+          href: `https://fortscan.grexie.com${authPath}`,
+          replace(url: string) {
+            replaced.push(url);
+          },
+        },
+        client: {
+          init() {},
+          set_config() {},
+          stopSessionRecording() {
+            stoppedReplay += 1;
+          },
+        },
+      });
+      expect(didReload).toBe(true);
+      expect(stoppedReplay).toBe(1);
+      expect(replaced).toEqual([`https://fortscan.grexie.com${authPath}`]);
+
+      // Auth initial load WITH hello.grexie.com script still present MUST also force hard reload
+      expect(
+        shouldForceAuthRouteReload(authPath, { initialLoadWasAuthRoute: true, doc: taintedDoc })
+      ).toBe(true);
+
+      // Clean AUTH_CSP initial load WITHOUT support.js MUST NOT reload-loop
+      expect(
+        shouldForceAuthRouteReload(authPath, { initialLoadWasAuthRoute: true, doc: cleanDoc })
+      ).toBe(false);
+      const noReloadReplaced: string[] = [];
+      expect(
+        enforceAuthRouteIsolation(authPath, {
+          initialLoadWasAuthRoute: true,
+          doc: cleanDoc,
+          location: {
+            href: `https://fortscan.grexie.com${authPath}`,
+            replace(url: string) {
+              noReloadReplaced.push(url);
+            },
+          },
+        })
+      ).toBe(false);
+      expect(noReloadReplaced).toEqual([]);
+    }
+
+    // Public routes never trigger auth reload
+    expect(
+      shouldForceAuthRouteReload("/testnet-maranaia/blocks", {
+        initialLoadWasAuthRoute: false,
+        doc: taintedDoc,
+      })
+    ).toBe(false);
   });
 });

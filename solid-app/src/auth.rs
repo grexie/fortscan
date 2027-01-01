@@ -27,6 +27,7 @@ pub const DEFAULT_KEY_RPM: u32 = 60;
 pub const DEFAULT_VERIFY_RPM: u32 = 120;
 pub const MAX_VERIFY_PER_MIN: u32 = 5;
 pub const AUTH_ENDPOINT_RPM: u32 = 30;
+pub const GITHUB_RATIONALE_RPM: u32 = 30;
 pub const REGISTER_IP_PER_HOUR: u32 = 5;
 pub const REGISTER_ANONYMOUS_DEV_PER_HOUR: u32 = 20;
 pub const DCR_IP_PER_HOUR: u32 = 10;
@@ -625,6 +626,12 @@ pub fn check_verify_rate_limit(ctx: &AuthContext) -> RateLimitStatus {
 pub fn check_auth_ip_rate_limit(ip: &str) -> RateLimitStatus {
     let key = format!("AUTH#{ip}");
     check_bucket_with_window(&key, AUTH_ENDPOINT_RPM, 1, RATE_WINDOW_SECS)
+}
+
+/// Dedicated rate limit for server-side GitHub commit-pinned rationale verification (`FIP-119`).
+pub fn check_github_rationale_rate_limit(principal: &str) -> RateLimitStatus {
+    let key = format!("GHRAT#{principal}");
+    check_bucket_with_window(&key, GITHUB_RATIONALE_RPM, 1, RATE_WINDOW_SECS)
 }
 
 /// Strict per-IP registration rate limit (5 registrations/hour) to prevent Sybil passkey account farms (`FORTSCAN-009`).

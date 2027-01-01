@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
 import { NETWORKS, stripNetworkPrefix, type ChainId } from "../api/networks";
+import { isAuthOrSensitiveRoute } from "../analytics/posthog";
 import { UniversalSearch } from "./UniversalSearch";
 
 const NAV_LINKS = [
@@ -21,6 +22,9 @@ const NAV_LINKS = [
   { to: "/contracts", label: "Contracts" },
   { to: "/validators", label: "Validators" },
   { to: "/supply", label: "Supply" },
+  { to: "/liquidity-pool", label: "Liquidity" },
+  { to: "/bug-bounty", label: "Bug Bounty" },
+  { to: "/authority-registry", label: "Authority" },
   { to: "/developers", label: "Developers" },
 ];
 
@@ -96,21 +100,41 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             </Link>
 
             <nav className="hidden items-center gap-5 lg:flex" aria-label="Primary">
-              {NAV_LINKS.map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={netPath(item.to)}
-                  className={({ isActive }) =>
-                    `text-[14px] transition-colors ${
-                      isActive
-                        ? "font-semibold text-[#111113] dark:text-white"
-                        : "font-medium text-[#52525B] hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
-                    }`
-                  }
-                >
-                  {item.label}
-                </NavLink>
-              ))}
+              {NAV_LINKS.map((item) => {
+                const targetHref = netPath(item.to);
+                if (isAuthOrSensitiveRoute(item.to)) {
+                  const isActive =
+                    cleanPath === item.to || cleanPath.startsWith(`${item.to}/`);
+                  return (
+                    <a
+                      key={item.to}
+                      href={targetHref}
+                      className={`text-[14px] transition-colors ${
+                        isActive
+                          ? "font-semibold text-[#111113] dark:text-white"
+                          : "font-medium text-[#52525B] hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
+                      }`}
+                    >
+                      {item.label}
+                    </a>
+                  );
+                }
+                return (
+                  <NavLink
+                    key={item.to}
+                    to={targetHref}
+                    className={({ isActive }) =>
+                      `text-[14px] transition-colors ${
+                        isActive
+                          ? "font-semibold text-[#111113] dark:text-white"
+                          : "font-medium text-[#52525B] hover:text-[#111113] dark:text-[#A1A1AA] dark:hover:text-white"
+                      }`
+                    }
+                  >
+                    {item.label}
+                  </NavLink>
+                );
+              })}
             </nav>
           </div>
 
@@ -219,15 +243,25 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 { to: "/", label: "Overview" },
                 ...NAV_LINKS,
                 { to: "/verify", label: "Verify Source" },
-              ].map((item) => (
-                <Link
-                  key={item.to}
-                  to={netPath(item.to)}
-                  className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
-                >
-                  {item.label}
-                </Link>
-              ))}
+              ].map((item) =>
+                isAuthOrSensitiveRoute(item.to) ? (
+                  <a
+                    key={item.to}
+                    href={netPath(item.to)}
+                    className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
+                  >
+                    {item.label}
+                  </a>
+                ) : (
+                  <Link
+                    key={item.to}
+                    to={netPath(item.to)}
+                    className="rounded-lg border border-[#E5E5E0] px-3 py-2 font-medium text-[#111113] hover:bg-[#F7F7F5] dark:border-[#262932] dark:text-[#E4E4E7] dark:hover:bg-[#191C22]"
+                  >
+                    {item.label}
+                  </Link>
+                )
+              )}
             </div>
           </div>
         )}
@@ -318,6 +352,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 <li><Link to={netPath("/contracts")} className="hover:text-[#111113] dark:hover:text-white">Verified Contracts</Link></li>
                 <li><Link to={netPath("/validators")} className="hover:text-[#111113] dark:hover:text-white">Validators</Link></li>
                 <li><Link to={netPath("/supply")} className="hover:text-[#111113] dark:hover:text-white">Certified Supply</Link></li>
+                <li><Link to={netPath("/liquidity-pool")} className="hover:text-[#111113] dark:hover:text-white">FIP-119 Liquidity Pool</Link></li>
+                <li><Link to={netPath("/bug-bounty")} className="hover:text-[#111113] dark:hover:text-white">FIP-120 Bug Bounty</Link></li>
+                <li><Link to={netPath("/authority-registry")} className="hover:text-[#111113] dark:hover:text-white">Authority Registry</Link></li>
               </ul>
             </div>
 
@@ -329,6 +366,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 <li><a href="https://fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Fortitude Protocol</a></li>
                 <li><a href="https://fortitude.grexie.com/specs/" className="hover:text-[#111113] dark:hover:text-white">Standards and Docs</a></li>
                 <li><a href="https://grants.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Grants DAO</a></li>
+                <li><a href="https://bounty.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Security Bounties</a></li>
                 <li><a href="https://vesting.fortitude.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Treasury Vesting</a></li>
                 <li><a href="https://honeypot.grexie.com" className="hover:text-[#111113] dark:hover:text-white">Honeypot Wallet</a></li>
               </ul>
@@ -340,7 +378,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </div>
               <ul className="mt-3 space-y-2 text-[13px] text-[#52525B] dark:text-[#9CA3AF]">
                 <li><Link to={netPath("/verify")} className="hover:text-[#111113] dark:hover:text-white">Verify Contract Source</Link></li>
-                <li><Link to={netPath("/developers")} className="hover:text-[#111113] dark:hover:text-white">API and MCP Docs</Link></li>
+                <li><a href={netPath("/developers")} className="hover:text-[#111113] dark:hover:text-white">API and MCP Docs</a></li>
                 <li><a href="https://github.com/grexie/fortscan" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortscan GitHub</a></li>
                 <li><a href="https://github.com/grexie/fortitude" target="_blank" rel="noreferrer" className="hover:text-[#111113] dark:hover:text-white">Fortitude GitHub</a></li>
                 <li><a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#111113] dark:hover:text-white">Support</a></li>

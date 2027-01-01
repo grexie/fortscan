@@ -15,6 +15,7 @@ import {
   extractComponentBytes,
   isSafeRelFile,
   MAX_ARTIFACT_BYTES,
+  MAX_DEPLOY_CODE_BYTES_V18,
   parseForcBinMap,
   parseForcVersionOutput,
   readVerifiedOutputFile,
@@ -81,6 +82,79 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     // Explicitly NOT SHA-256
     const wrongSha256 = crypto.createHash("sha256").update(FAKE_WASM).digest("hex");
     expect(computeConsensusCodeHash(FAKE_WASM)).not.toBe(wrongSha256);
+  });
+
+  it("enforces Protocol V18 128 KiB (131,072 B) cap across all 7 Block-0 v0.9.5 contracts and rejects > 128 KiB", async () => {
+    expect(MAX_DEPLOY_CODE_BYTES_V18).toBe(131_072);
+    expect(DEFAULT_FORC_VERSION).toBe("v0.9.5");
+
+    // All 7 Block-0 v0.9.5 contract sizes fit <= 131,072 B, with FortitudeGrantsDAO largest at 129,398 B
+    const v095Sizes = [7_165, 43_750, 7_165, 71_971, 35_400, 26_381, 129_398];
+    for (const sz of v095Sizes) {
+      expect(sz).toBeLessThanOrEqual(MAX_DEPLOY_CODE_BYTES_V18);
+    }
+
+    const daoLikeWasm = Buffer.alloc(129_398, 0x42);
+    FAKE_WASM.copy(daoLikeWasm, 0, 0, 8);
+    const daoHash = computeConsensusCodeHash(daoLikeWasm);
+
+    const makeDeps = (wasmBuf: Buffer): VerifierDeps => ({
+      rpc4314: "https://rpc.testnet.example",
+      rpc4134: "https://rpc.mainnet.example",
+      tablePrefix: "fortscan",
+      sourcesBucket: "test-bucket",
+      sourcesPrefix: "sources",
+      forcBins: { "v0.9.5": "/usr/local/bin/forc-v0.9.5" },
+      defaultForcVersion: "v0.9.5",
+      maxConcurrentCompiles: 2,
+      safePathEnv: "/usr/bin:/bin",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ has_code: true, code_hash: computeConsensusCodeHash(wasmBuf) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+      getBinaryDigestFn: async () => ({ version: "v0.9.5", sha256: "e".repeat(64) }),
+      getVerifiedSourceFn: async () => undefined,
+      execForcFn: async (_bin, args) => {
+        const outWasm = args[args.indexOf("-o") + 1];
+        const outAbi = args[args.indexOf("--abi") + 1];
+        const outLayout = args[args.indexOf("--layout") + 1];
+        await fs.writeFile(outWasm, wasmBuf);
+        await fs.writeFile(outAbi, JSON.stringify([{ name: "chainId", mutability: "view", inputs: [], outputs: [] }]));
+        await fs.writeFile(outLayout, JSON.stringify({ version: "forlica-slots-v1", fields: [] }));
+        return { stdout: "", stderr: "" };
+      },
+      putS3BundleFn: async () => {},
+      deleteS3BundleFn: async () => {},
+      putVerifiedSourceFn: async () => {},
+      updateContractVerifiedFn: async () => ({ deploy_height: 0, interfaces: ["FRC165"] }),
+      updateDirectoryVerifiedFn: async () => {},
+    });
+
+    const okDao = await createVerifyHandler(makeDeps(daoLikeWasm))({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.9.5",
+      entryFile: "FortitudeGrantsDAO.for",
+      files: { "FortitudeGrantsDAO.for": "contract FortitudeGrantsDAO {}" },
+    });
+    expect(okDao.status).toBe(200);
+    expect(okDao.payload.verified).toBe(true);
+    expect(okDao.payload.code_hash).toBe(daoHash);
+    expect(okDao.payload.code_size).toBe(129_398);
+
+    // 131,073 bytes (> 128 KiB) must be rejected 400
+    const oversized = Buffer.alloc(MAX_DEPLOY_CODE_BYTES_V18 + 1, 0x42);
+    FAKE_WASM.copy(oversized, 0, 0, 8);
+    const bad = await createVerifyHandler(makeDeps(oversized))({
+      chainId: 4314,
+      address: VALID_ADDR,
+      forcVersion: "v0.9.5",
+      entryFile: "TooBig.for",
+      files: { "TooBig.for": "contract TooBig {}" },
+    });
+    expect(bad.status).toBe(400);
+    expect(String(bad.payload.error)).toContain("131072");
   });
 
   it("scrubs AWS credentials and verifier auth secrets from forc child env", () => {
@@ -315,11 +389,11 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
   });
 
   it("maps each forc version strictly to its own distinct binary without aliasing and fails closed on binary mismatch (EXPLORER-001, R5-2)", async () => {
-    expect(DEFAULT_FORC_VERSION).toBe("v0.9.4");
+    expect(DEFAULT_FORC_VERSION).toBe("v0.9.5");
 
-    // Default config maps ONLY the default version (v0.9.4) — NEVER silently aliasing v0.8.3..v0.9.0!
+    // Default config maps ONLY the default version (v0.9.5) — NEVER silently aliasing v0.8.3..v0.9.4!
     const defaultMap = parseForcBinMap({});
-    expect(defaultMap).toEqual({ "v0.9.4": "forc" });
+    expect(defaultMap).toEqual({ "v0.9.5": "forc" });
     expect(defaultMap["v0.8.3"]).toBeUndefined();
     expect(defaultMap["v0.8.4"]).toBeUndefined();
     expect(defaultMap["v0.8.7"]).toBeUndefined();
@@ -328,14 +402,17 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(defaultMap["v0.8.10"]).toBeUndefined();
     expect(defaultMap["v0.8.11"]).toBeUndefined();
     expect(defaultMap["v0.9.0"]).toBeUndefined();
+    expect(defaultMap["v0.9.4"]).toBeUndefined();
 
-    // Explicit per-version env vars add distinct binaries cleanly (including v0.9.4 + v0.9.0)
-    const v094Map = parseForcBinMap({
-      DEFAULT_FORC_VERSION: "v0.9.4",
-      FORC_BIN: "/usr/local/bin/forc-v0.9.4",
+    // Explicit per-version env vars add distinct binaries cleanly (including v0.9.5 + v0.9.4 + v0.9.0)
+    const v095Map = parseForcBinMap({
+      DEFAULT_FORC_VERSION: "v0.9.5",
+      FORC_BIN: "/usr/local/bin/forc-v0.9.5",
+      FORC_BIN_V0_9_4: "/usr/local/bin/forc-v0.9.4",
       FORC_BIN_V0_9_0: "/usr/local/bin/forc-v0.9.0",
     });
-    expect(v094Map).toEqual({
+    expect(v095Map).toEqual({
+      "v0.9.5": "/usr/local/bin/forc-v0.9.5",
       "v0.9.4": "/usr/local/bin/forc-v0.9.4",
       "v0.9.0": "/usr/local/bin/forc-v0.9.0",
     });
@@ -374,7 +451,8 @@ describe("fortscan-verifier security invariants (FORTSCAN-007, Astra FORTSCAN-00
     expect(parseForcVersionOutput("forc v0.8.9 (abcdef12 2026-12-30)")).toBe("v0.8.9");
     expect(parseForcVersionOutput("forc 0.8.9-rc.1")).toBe("v0.8.9-rc.1");
     expect(parseForcVersionOutput("forc 0.9.4")).toBe("v0.9.4");
-    expect(parseForcVersionOutput("")).toBe("v0.9.4");
+    expect(parseForcVersionOutput("forc 0.9.5")).toBe("v0.9.5");
+    expect(parseForcVersionOutput("")).toBe("v0.9.5");
 
     const expectedHash = computeConsensusCodeHash(FAKE_WASM);
     const deps: VerifierDeps = {

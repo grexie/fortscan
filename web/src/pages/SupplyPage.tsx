@@ -260,6 +260,12 @@ export const SupplyPage: React.FC = () => {
   const breakdown = computeVestedSupplyBreakdown(snap, {
     vestingGenesisMs,
     blockTimestampMs: referenceTimestampMs,
+    liquidityPoolCustody: supply?.liquidity_pool_custody,
+    advisoryPoolCustody: supply?.advisory_pool_custody,
+    investorPoolCustody: supply?.investor_pool_custody,
+    bugBountyCustody: supply?.bug_bounty_custody,
+    preMainnetBountyCustody: supply?.pre_mainnet_bounty_custody,
+    postMainnetBountyCustody: supply?.post_mainnet_bounty_custody,
   });
   const pending = BigInt(snap?.validator_pending_liabilities || "0");
 
@@ -289,6 +295,15 @@ export const SupplyPage: React.FC = () => {
     }
     return map;
   }, [network.vestingContracts]);
+
+  const grexiePoolAddressByKey = useMemo(
+    () => ({
+      grexie_liquidity_pool: network.liquidityPoolAddress,
+      grexie_advisory_pool: network.advisoryPoolAddress,
+      grexie_investor_pool: network.investorPoolAddress,
+    }),
+    [network.liquidityPoolAddress, network.advisoryPoolAddress, network.investorPoolAddress]
+  );
 
   return (
     <div className="space-y-5">
@@ -337,17 +352,38 @@ export const SupplyPage: React.FC = () => {
             </div>
           </div>
           <div className="p-4">
-            <div className="fs-label">30% Fortitude Grants DAO (FIP-116)</div>
+            <div className="fs-label">30% Grants DAO &amp; FIP-120 Bug Bounty</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">30,000,000 FORT</div>
             <div className="mt-0.5 text-[12px] text-[#71717A]">
-              4 ring-fenced 20-year linear pools (15M / 6M / 7M / 2M)
+              27.9M DAO (2.79M genesis: 1.5M / 600K / 490K / 200K) ·{" "}
+              <Link
+                to={netPath("/bug-bounty")}
+                className="font-medium text-[#4E2A9E] hover:underline dark:text-[#C4B5FD]"
+              >
+                2.1M FIP-120 Bug Bounty
+              </Link>{" "}
+              (30% Pool 3: 210K genesis = 105K pre + 105K post, 94.5K/yr)
             </div>
           </div>
           <div className="p-4">
-            <div className="fs-label">10% Grexie Development Treasury</div>
+            <div className="fs-label">10% Grexie Allocation (4 Genesis Accounts)</div>
             <div className="mt-1 font-mono text-[15px] font-semibold">10,000,000 FORT</div>
             <div className="mt-0.5 text-[12px] text-[#71717A]">
-              1 immutable 10-year linear vesting contract
+              8M Dev (350K Block-0 + 7.65M 10y,{" "}
+              <Link
+                to={netPath("/authority-registry")}
+                className="font-medium text-[#4E2A9E] hover:underline dark:text-[#C4B5FD]"
+              >
+                Authority Registry
+              </Link>
+              ) ·{" "}
+              <Link
+                to={netPath("/liquidity-pool")}
+                className="font-medium text-[#4E2A9E] hover:underline dark:text-[#C4B5FD]"
+              >
+                500K FIP-119 Liquidity
+              </Link>{" "}
+              · 500K Advisory · 1M Investor
             </div>
           </div>
         </div>
@@ -508,32 +544,122 @@ export const SupplyPage: React.FC = () => {
         </div>
       )}
 
-      {/* 5-Pool Genesis Vesting Breakdown (FIP-101 / FIP-116) */}
+      {/* Genesis Vesting & Custody Breakdown (FIP-101 / FIP-116 / FIP-119 / FIP-120) */}
       <div className="fs-card overflow-hidden">
         <div className="fs-card-header">
           <div>
             <h2 className="text-[14px] font-semibold text-[#111113] dark:text-white">
-              Genesis Vesting Contracts (5 Pools · 40M FORT Cap)
+              Genesis Vesting &amp; Custody Allocation (40M FORT Cap · 3.85M Genesis Float)
             </h2>
             <p className="mt-0.5 text-[12px] text-[#71717A] dark:text-[#9CA3AF]">
-              10% initial unlock at genesis + continuous per-block linear vesting (10y Grexie, 20y Grants DAO). Already-vested balances are no longer time-locked and are included in Vested Circulating Supply.
+              Role 0 Grexie Dev (8M: 350K Block-0 + 7.65M 10y), Grants DAO (27.9M: 2.79M Block-0 across 15M / 6M / 4.9M [70% Pool 3] / 2M), FIP-120 Bug Bounty (2.1M [30% Pool 3]: 210K Block-0 = 105K pre + 105K post, 94.5K/yr), and 3 Block-0 Grexie custody pools (500K immediate FIP-119 Liquidity, 500K Advisory, 1M Investor).
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link to={netPath("/bug-bounty")} className="fs-btn-secondary text-[12px]">
+              FIP-120 Bug Bounty →
+            </Link>
+            <Link to={netPath("/liquidity-pool")} className="fs-btn-secondary text-[12px]">
+              FIP-119 Liquidity Pool →
+            </Link>
           </div>
         </div>
         <div className="overflow-x-auto">
           <table className="fs-table">
             <thead>
               <tr>
-                <th>Vesting Pool</th>
-                <th className="text-right">Vested (Unlocked)</th>
-                <th className="text-right">Claimed On-Chain</th>
-                <th className="text-right">Unclaimed (Releasable)</th>
+                <th>Genesis Account / Pool</th>
+                <th className="text-right">Vested / Unlocked</th>
+                <th className="text-right">Claimed / Disbursed</th>
+                <th className="text-right">Unclaimed / Available</th>
                 <th className="text-right">Time-Locked (Unvested)</th>
               </tr>
             </thead>
             <tbody>
               {breakdown.pools.map((pool) => {
                 const addr = poolAddressByRole.get(pool.role);
+                if (pool.role === 3) {
+                  const dao3 = breakdown.pool3Split.daoAudits;
+                  const bty = breakdown.pool3Split.bugBounty;
+                  return (
+                    <React.Fragment key={pool.key}>
+                      <tr>
+                        <td>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {addr ? (
+                              <Link
+                                to={netPath(`/contract/${addr}`)}
+                                className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
+                              >
+                                DAO Pool 3 (70%): Security &amp; Audits
+                              </Link>
+                            ) : (
+                              <span className="font-medium text-[#111113] dark:text-[#F4F4F5]">
+                                DAO Pool 3 (70%): Security &amp; Audits
+                              </span>
+                            )}
+                            <span className="rounded border border-[#E5E5E0] bg-[#F7F7F5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
+                              20y · 70% Host Split
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                            4,900,000 FORT cap (490K genesis)
+                            {addr ? ` · ${shortenHash(addr, 10, 6)}` : ""}
+                          </div>
+                        </td>
+                        <td className="text-right font-mono font-medium tabular-nums text-[#111113] dark:text-[#F4F4F5]">
+                          {snap ? `${formatUnits(dao3.vested, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+                          {snap ? `${formatUnits(dao3.claimed, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono font-medium tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+                          {snap ? `${formatUnits(dao3.unclaimedVested, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono tabular-nums text-[#71717A] dark:text-[#9CA3AF]">
+                          {snap ? `${formatUnits(dao3.lockedUnvested, 18, 4)} FORT` : "-"}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Link
+                              to={netPath("/bug-bounty")}
+                              className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
+                            >
+                              FIP-120 Bug Bounty (30% of Pool 3)
+                            </Link>
+                            <span className="rounded border border-[#CFE7D9] bg-[#EEF7F2] px-1.5 py-0.5 font-mono text-[10.5px] text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+                              20y · 94.5K/yr Post-Mainnet
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                            2,100,000 FORT cap (210K genesis: 105K pre + 105K post) · Live custody:{" "}
+                            {snap ? `${formatUnits(bty.custody, 18, 4)} FORT` : "-"} ·{" "}
+                            <Link
+                              to={netPath(`/contract/${network.bugBountyAddress}`)}
+                              className="hover:text-[#4E2A9E] hover:underline dark:hover:text-[#C4B5FD]"
+                            >
+                              {shortenHash(network.bugBountyAddress, 10, 6)}
+                            </Link>
+                          </div>
+                        </td>
+                        <td className="text-right font-mono font-medium tabular-nums text-[#111113] dark:text-[#F4F4F5]">
+                          {snap ? `${formatUnits(bty.vested, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+                          {snap ? `${formatUnits(bty.claimed, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono font-medium tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+                          {snap ? `${formatUnits(bty.unclaimedVested, 18, 4)} FORT` : "-"}
+                        </td>
+                        <td className="text-right font-mono tabular-nums text-[#71717A] dark:text-[#9CA3AF]">
+                          {snap ? `${formatUnits(bty.lockedUnvested, 18, 4)} FORT` : "-"}
+                        </td>
+                      </tr>
+                    </React.Fragment>
+                  );
+                }
                 return (
                   <tr key={pool.key}>
                     <td>
@@ -551,7 +677,7 @@ export const SupplyPage: React.FC = () => {
                           </span>
                         )}
                         <span className="rounded border border-[#E5E5E0] bg-[#F7F7F5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
-                          {pool.horizonYears}y
+                          {pool.role === 0 ? "350K + 10y" : `${pool.horizonYears}y`}
                         </span>
                       </div>
                       <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
@@ -574,11 +700,54 @@ export const SupplyPage: React.FC = () => {
                   </tr>
                 );
               })}
+              {breakdown.grexiePools.map((gPool) => {
+                const addr = grexiePoolAddressByKey[gPool.key];
+                const isLiq = gPool.key === "grexie_liquidity_pool";
+                return (
+                  <tr key={gPool.key}>
+                    <td>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Link
+                          to={isLiq ? netPath("/liquidity-pool") : netPath(`/contract/${addr}`)}
+                          className="font-medium text-[#111113] hover:text-[#4E2A9E] dark:text-[#F4F4F5] dark:hover:text-[#C4B5FD]"
+                        >
+                          {gPool.label}
+                        </Link>
+                        <span className="rounded border border-[#E5E5E0] bg-[#F7F7F5] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525B] dark:border-[#262932] dark:bg-[#191C22] dark:text-[#A1A1AA]">
+                          {isLiq ? "Immediate" : "Block-0 Custody"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                        {formatUnits(gPool.cap, 18, 0)} FORT cap · Live custody:{" "}
+                        {snap ? `${formatUnits(gPool.custody, 18, 4)} FORT` : "-"} ·{" "}
+                        <Link
+                          to={netPath(`/contract/${addr}`)}
+                          className="hover:text-[#4E2A9E] hover:underline dark:hover:text-[#C4B5FD]"
+                        >
+                          {shortenHash(addr, 10, 6)}
+                        </Link>
+                      </div>
+                    </td>
+                    <td className="text-right font-mono font-medium tabular-nums text-[#111113] dark:text-[#F4F4F5]">
+                      {snap ? `${formatUnits(gPool.vested, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono tabular-nums text-[#52525B] dark:text-[#A1A1AA]">
+                      {snap ? `${formatUnits(gPool.claimed, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono font-medium tabular-nums text-[#4E2A9E] dark:text-[#C4B5FD]">
+                      {snap ? `${formatUnits(gPool.unclaimedVested, 18, 4)} FORT` : "-"}
+                    </td>
+                    <td className="text-right font-mono tabular-nums text-[#71717A] dark:text-[#9CA3AF]">
+                      {snap ? `${formatUnits(gPool.lockedUnvested, 18, 4)} FORT` : "-"}
+                    </td>
+                  </tr>
+                );
+              })}
               <tr className="bg-[#F7F7F5] font-semibold dark:bg-[#191C22]">
                 <td>
-                  <div className="text-[#111113] dark:text-white">Total Genesis Vesting</div>
+                  <div className="text-[#111113] dark:text-white">Total Genesis Allocation</div>
                   <div className="font-mono text-[11px] font-normal text-[#71717A]">
-                    40,000,000 FORT cap (5 immutable contracts)
+                    40,000,000 FORT cap · 3,850,000 FORT genesis float (2.79M DAO + 210K Bug Bounty + 350K Dev + 500K Liquidity)
                   </div>
                 </td>
                 <td className="text-right font-mono tabular-nums text-[#111113] dark:text-white">
@@ -623,9 +792,15 @@ export const SupplyPage: React.FC = () => {
                 { k: "locked_unvested_derived", label: "Time-Locked Unvested Genesis Principal", v: breakdown.lockedUnvested.toString() },
                 { k: "ecosystem_grants_emitted", label: "DAO Pool 1: Ecosystem Development Claimed On-Chain (15M cap, 20y)", v: snap?.ecosystem_grants_emitted ?? "0" },
                 { k: "community_adoption_emitted", label: "DAO Pool 2: Community Adoption Claimed On-Chain (6M cap, 20y)", v: snap?.community_adoption_emitted ?? "0" },
-                { k: "security_research_emitted", label: "DAO Pool 3: Security and Research Claimed On-Chain (7M cap, 20y)", v: snap?.security_research_emitted ?? "0" },
+                { k: "security_research_emitted", label: "Pool 3: Security & Audits (70% DAO / 4.9M) + FIP-120 Bug Bounty (30% / 2.1M) Claimed On-Chain", v: snap?.security_research_emitted ?? "0" },
+                { k: "bug_bounty_custody", label: "FIP-120 Bug Bounty Total Custody (2.1M cap: 210K genesis + 94.5K/yr post-mainnet)", v: supply?.bug_bounty_custody ?? breakdown.bugBountyCustody.toString() },
+                { k: "pre_mainnet_bounty_custody", label: "FIP-120 Pre-Mainnet Bug Bounty Bucket Custody (105K genesis)", v: supply?.pre_mainnet_bounty_custody ?? breakdown.preMainnetBountyCustody.toString() },
+                { k: "post_mainnet_bounty_custody", label: "FIP-120 Post-Mainnet Bug Bounty Bucket Custody (105K genesis + 94.5K/yr)", v: supply?.post_mainnet_bounty_custody ?? breakdown.postMainnetBountyCustody.toString() },
                 { k: "sponsored_transactions_emitted", label: "DAO Pool 4: Sponsored Transactions Claimed On-Chain (2M cap, 20y)", v: snap?.sponsored_transactions_emitted ?? "0" },
-                { k: "grexie_treasury_emitted", label: "Grexie Development Treasury Claimed On-Chain (10M cap, 10y)", v: snap?.grexie_treasury_emitted ?? "0" },
+                { k: "grexie_treasury_emitted", label: "Grexie Total Emitted On-Chain (10M cap: 8M Dev 10y + 2M Block-0 Pools)", v: snap?.grexie_treasury_emitted ?? "0" },
+                { k: "liquidity_pool_custody", label: "FIP-119 Genesis Liquidity Pool Custody (500K cap, immediate)", v: supply?.liquidity_pool_custody ?? breakdown.liquidityPoolCustody.toString() },
+                { k: "advisory_pool_custody", label: "Grexie Advisory Pool Custody (500K cap, 4y linear)", v: supply?.advisory_pool_custody ?? breakdown.advisoryPoolCustody.toString() },
+                { k: "investor_pool_custody", label: "Grexie Investor Pool Custody (1M cap, 180d linear)", v: supply?.investor_pool_custody ?? breakdown.investorPoolCustody.toString() },
                 { k: "validator_rewards_emitted", label: "Validator and Useful-Work Rewards (60M cap)", v: snap?.validator_rewards_emitted ?? "0" },
                 { k: "validator_pending_liabilities", label: "Pending 168-Epoch Maturing Liabilities", v: snap?.validator_pending_liabilities ?? "0" },
                 { k: "total_contract_custody", label: "Aggregate Active FIP-115 Custody", v: snap?.total_contract_custody ?? "0" },

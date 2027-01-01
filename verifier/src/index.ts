@@ -46,7 +46,9 @@ export const SANDBOX_RLIMIT_FSIZE_BYTES = 16 * 1024 * 1024; // 16 MiB max single
 export const SANDBOX_RLIMIT_NPROC = 32;
 export const SANDBOX_RLIMIT_CPU_SECS = 30;
 const ALLOWED_SOURCE_EXTS = new Set([".for", ".sol"]);
-export const DEFAULT_FORC_VERSION = "v0.9.4";
+/** Protocol V18 (`v0.9.5`) consensus contract component deployment ceiling (`128 KiB`). */
+export const MAX_DEPLOY_CODE_BYTES_V18 = 131_072;
+export const DEFAULT_FORC_VERSION = "v0.9.5";
 
 /**
  * Extracts normalized `vX.Y.Z` compiler version from `forc --version` stdout
@@ -843,6 +845,16 @@ export function createVerifyHandler(deps: VerifierDeps) {
         };
       }
       const componentBytes = extractComponentBytes(compiledBytes);
+      if (componentBytes.length > MAX_DEPLOY_CODE_BYTES_V18) {
+        return {
+          status: 400,
+          payload: {
+            verified: false,
+            code_size: componentBytes.length,
+            error: `Compiled component bytecode (${componentBytes.length} bytes) exceeds Protocol V18 128 KiB (${MAX_DEPLOY_CODE_BYTES_V18} bytes) cap.`,
+          },
+        };
+      }
       const compiledHash = crypto.createHash("sha3-256").update(componentBytes).digest("hex");
 
       if (compiledHash !== onchainHash) {
@@ -1041,6 +1053,7 @@ export function createVerifyHandler(deps: VerifierDeps) {
           address: addr,
           code_hash: compiledHash,
           code_sha256: compiledHash,
+          code_size: componentBytes.length,
           onchain_code_hash: onchainHash,
           forc_version: compilerId.version,
           requested_forc_version: requestedVersion,
@@ -1116,6 +1129,7 @@ export function createVerifierServer(authToken: string, deps: VerifierDeps): htt
 }
 
 const PER_VERSION_BIN_ENV: ReadonlyArray<readonly [string, string]> = [
+  ["v0.9.5", "FORC_BIN_V0_9_5"],
   ["v0.9.4", "FORC_BIN_V0_9_4"],
   ["v0.9.0", "FORC_BIN_V0_9_0"],
   ["v0.8.11", "FORC_BIN_V0_8_11"],

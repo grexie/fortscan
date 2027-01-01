@@ -17,6 +17,7 @@ import type {
   CustodyBucketRpc,
   CustodyInfoRpc,
   DecodedLogRpc,
+  GithubRationaleVerifyResponse,
   MempoolInfo,
   NftItemRecord,
   NodeStatus,
@@ -421,6 +422,19 @@ export const fortscanApi = {
     } catch {
       return null;
     }
+  },
+
+  verifyGithubRationale(
+    url: string,
+    expectedHash: string
+  ): Promise<GithubRationaleVerifyResponse> {
+    const qs = new URLSearchParams({
+      url,
+      expected_hash: expectedHash,
+    });
+    return fetchJson<GithubRationaleVerifyResponse>(
+      `/api/v1/github/rationale?${qs.toString()}`
+    );
   },
 
   /**

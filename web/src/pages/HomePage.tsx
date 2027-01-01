@@ -131,6 +131,9 @@ export const HomePage: React.FC = () => {
   const breakdown = computeVestedSupplyBreakdown(supply?.snapshot, {
     vestingGenesisMs,
     blockTimestampMs: latestBlockTimestampMs,
+    liquidityPoolCustody: supply?.liquidity_pool_custody,
+    advisoryPoolCustody: supply?.advisory_pool_custody,
+    investorPoolCustody: supply?.investor_pool_custody,
   });
   const hasSupply = Boolean(supply?.snapshot);
   const custodyTotal = supply?.snapshot?.total_contract_custody;

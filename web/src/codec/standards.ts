@@ -6,11 +6,55 @@
 import type { RawForcAbiDocument, RawForcAbiEntry } from "../api/types";
 import {
   type AbiMethod,
+  bytesToHex,
   canonicalizeType,
+  decodeFip4Value,
+  encodeFortAddress,
+  encodeTag40Base36,
   fip4SelectorHex,
+  formatUnits,
+  hexToBytes,
   parseCanonicalFip4Signature,
   parseCanonicalFip4Type,
 } from "./fip4";
+
+/**
+ * Strict commit-pinned GitHub blob URL regex for XSS-safe linking of on-chain FIP-119 / FIP-116
+ * rationale disclosures. Only URLs matching this pattern (and passing traversal checks) may be
+ * rendered as clickable `<a href>` links; everything else renders strictly as escaped plain text.
+ */
+export const GITHUB_RATIONALE_URL_REGEX =
+  /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/blob\/[0-9a-f]{40}\/[^\s?#]+$/;
+
+export function isSafeGithubRationaleUrl(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  if (raw.length < 70 || raw.length > 512) return false;
+  if (!GITHUB_RATIONALE_URL_REGEX.test(raw)) return false;
+  if (raw.includes("\\") || raw.includes("%")) return false;
+  const rest = raw.slice("https://github.com/".length);
+  const parts = rest.split("/");
+  // owner, repo, "blob", 40-hex, ...pathSegments (at least 1)
+  if (parts.length < 5) return false;
+  const [owner, repo, blobLit, sha, ...pathSegs] = parts;
+  if (
+    !owner ||
+    owner === "." ||
+    owner === ".." ||
+    owner.startsWith(".") ||
+    owner.endsWith(".") ||
+    !repo ||
+    repo === "." ||
+    repo === ".." ||
+    blobLit !== "blob" ||
+    !/^[0-9a-f]{40}$/.test(sha)
+  ) {
+    return false;
+  }
+  for (const seg of pathSegs) {
+    if (!seg || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
 
 export type StandardPrivacyClass = "public-holders" | "shielded-l2" | "settlement" | "infrastructure";
 
@@ -183,6 +227,15 @@ export const FRC_STANDARDS: readonly FrcStandardInfo[] = [
     privacyClass: "infrastructure",
     title: "UUPS Upgradeable Proxy",
     description: "FIP-1967 UUPS upgradeable proxy / logic implementation interface.",
+  },
+  {
+    id: "FIP119",
+    label: "FIP-119",
+    interfaceId: "0x6f8e3f01",
+    privacyClass: "infrastructure",
+    title: "Immutable Genesis Liquidity Pool",
+    description:
+      "FIP-119 immutable 500,000 FORT Block-0 liquidity custody with mandatory 4-field on-chain public disclosure.",
   },
   {
     id: "FRC165",
@@ -914,6 +967,186 @@ export const FRC135_ABI: AbiMethod[] = [
   },
 ];
 
+export const FIP119_LIQUIDITY_POOL_ABI: AbiMethod[] = [
+  { name: "chainId", mutability: "view", inputs: [], outputs: [{ name: "chainId", type: "u64" }] },
+  { name: "genesisHash", mutability: "view", inputs: [], outputs: [{ name: "genesisHash", type: "bytes32" }] },
+  { name: "issuer", mutability: "view", inputs: [], outputs: [{ name: "issuer", type: "tag40" }] },
+  { name: "poolCap", mutability: "view", inputs: [], outputs: [{ name: "poolCap", type: "uint128" }] },
+  { name: "availableFort", mutability: "view", inputs: [], outputs: [{ name: "available", type: "uint128" }] },
+  { name: "totalDisbursed", mutability: "view", inputs: [], outputs: [{ name: "totalDisbursed", type: "uint128" }] },
+  { name: "totalReserved", mutability: "view", inputs: [], outputs: [{ name: "totalReserved", type: "uint128" }] },
+  { name: "totalReturnedFort", mutability: "view", inputs: [], outputs: [{ name: "totalReturnedFort", type: "uint128" }] },
+  { name: "totalCancelled", mutability: "view", inputs: [], outputs: [{ name: "totalCancelled", type: "uint128" }] },
+  { name: "issuanceCount", mutability: "view", inputs: [], outputs: [{ name: "issuanceCount", type: "u64" }] },
+  {
+    name: "poolInfo",
+    mutability: "view",
+    inputs: [],
+    outputs: [
+      {
+        name: "info",
+        type: "(u64,bytes32,tag40,uint128,uint128,uint128,uint128,uint128,uint128,u64)",
+      },
+    ],
+  },
+  {
+    name: "getIssuance",
+    mutability: "view",
+    inputs: [{ name: "id", type: "u64" }],
+    outputs: [
+      {
+        name: "issuance",
+        type: "(u8,u8,bytes32,uint128,uint128,uint128,uint128,u64,bool)",
+      },
+    ],
+  },
+  {
+    name: "getIssuanceDisclosure",
+    mutability: "view",
+    inputs: [{ name: "id", type: "u64" }],
+    outputs: [
+      {
+        name: "disclosure",
+        type: "(string,string,string,string,bytes32)",
+      },
+    ],
+  },
+  {
+    name: "getIssuanceLpHolding",
+    mutability: "view",
+    inputs: [
+      { name: "id", type: "u64" },
+      { name: "lpToken", type: "address" },
+    ],
+    outputs: [{ name: "holding", type: "(bool,uint256)" }],
+  },
+  {
+    name: "boundTagOf",
+    mutability: "view",
+    inputs: [{ name: "recipientAddr", type: "address" }],
+    outputs: [{ name: "boundTag", type: "tag40" }],
+  },
+  {
+    name: "listIssuances",
+    mutability: "view",
+    inputs: [
+      { name: "offset", type: "u64" },
+      { name: "limit", type: "u64" },
+    ],
+    outputs: [{ name: "packed", type: "bytes" }],
+  },
+  {
+    name: "initWithGenesis",
+    mutability: "nonpayable",
+    inputs: [{ name: "_genesisHash", type: "bytes32" }],
+    outputs: [],
+  },
+  {
+    name: "issueAndWithdraw",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "kind", type: "u8" },
+      { name: "venue", type: "string" },
+      { name: "recipientName", type: "string" },
+      { name: "reason", type: "string" },
+      { name: "rationaleUrl", type: "string" },
+      { name: "rationaleHash", type: "bytes32" },
+      { name: "amount", type: "uint128" },
+      { name: "sealedEnvelope", type: "bytes" },
+    ],
+    outputs: [{ name: "issuanceId", type: "u64" }],
+  },
+  {
+    name: "issueToRecipient",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "kind", type: "u8" },
+      { name: "venue", type: "string" },
+      { name: "destKind", type: "u8" },
+      { name: "destId", type: "bytes32" },
+      { name: "recipientName", type: "string" },
+      { name: "reason", type: "string" },
+      { name: "rationaleUrl", type: "string" },
+      { name: "rationaleHash", type: "bytes32" },
+      { name: "amount", type: "uint128" },
+    ],
+    outputs: [{ name: "issuanceId", type: "u64" }],
+  },
+  {
+    name: "cancelUnclaimedIssuance",
+    mutability: "nonpayable",
+    inputs: [{ name: "id", type: "u64" }],
+    outputs: [{ name: "returnedToAvailable", type: "uint128" }],
+  },
+  {
+    name: "bindRecipientWallet",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "recipientAddr", type: "address" },
+      { name: "pk", type: "bytes" },
+      { name: "sig", type: "bytes" },
+    ],
+    outputs: [],
+  },
+  {
+    name: "claimIssuance",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "id", type: "u64" },
+      { name: "amount", type: "uint128" },
+      { name: "sealedEnvelope", type: "bytes" },
+    ],
+    outputs: [{ name: "claimed", type: "uint128" }],
+  },
+  {
+    name: "bindAndClaimIssuance",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "id", type: "u64" },
+      { name: "pk", type: "bytes" },
+      { name: "sig", type: "bytes" },
+      { name: "amount", type: "uint128" },
+      { name: "sealedEnvelope", type: "bytes" },
+    ],
+    outputs: [{ name: "claimed", type: "uint128" }],
+  },
+  {
+    name: "returnFort",
+    mutability: "payable",
+    inputs: [{ name: "issuanceId", type: "u64" }],
+    outputs: [{ name: "accepted", type: "uint128" }],
+  },
+  {
+    name: "registerIssuanceLpToken",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "issuanceId", type: "u64" },
+      { name: "lpToken", type: "address" },
+    ],
+    outputs: [],
+  },
+  {
+    name: "returnLpTokens",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "issuanceId", type: "u64" },
+      { name: "lpToken", type: "address" },
+    ],
+    outputs: [{ name: "delta", type: "uint256" }],
+  },
+  {
+    name: "redeemLpPosition",
+    mutability: "nonpayable",
+    inputs: [
+      { name: "issuanceId", type: "u64" },
+      { name: "lpToken", type: "address" },
+      { name: "router", type: "address" },
+      { name: "redeemCalldata", type: "bytes" },
+    ],
+    outputs: [{ name: "fortReturned", type: "uint128" }],
+  },
+];
+
 /**
  * Normalizes any verified ABI shape returned by Fortscan into executable `AbiMethod[]`:
  * - `forc` ContractAbi document `{ compiler, contract, interface_ids, entries, circuits }`
@@ -1165,6 +1398,7 @@ export function buildStandardAbi(
     else if (id === "FRC4634") addAll(FRC4634_ABI);
     else if (id === "FRC134") addAll(FRC134_ABI);
     else if (id === "FRC135") addAll(FRC135_ABI);
+    else if (id === "FIP119") addAll(FIP119_LIQUIDITY_POOL_ABI);
   }
   return Array.from(byName.values());
 }
@@ -1206,41 +1440,257 @@ const KNOWN_SIGNATURES = [
   "mint(tag40,uint256)",
   "mint(tag40,uint256,string)",
   "mint(tag40,uint256,uint256,string)",
-  // FortitudeGrantsDAO v0.9.4 tag40 + DaoUpgradeProxy selectors
+  // FortitudeLiquidityPool (FIP-119, v0.9.5) selectors
+  "chainId()",
+  "genesisHash()",
+  "issuer()",
+  "totalDisbursed()",
+  "totalReserved()",
+  "totalReturnedFort()",
+  "totalCancelled()",
+  "issuanceCount()",
+  "issueAndWithdraw(u8,string,string,string,string,bytes32,uint128,bytes)",
+  "issueToRecipient(u8,string,u8,bytes32,string,string,string,bytes32,uint128)",
+  "cancelUnclaimedIssuance(u64)",
+  "bindRecipientWallet(address,bytes,bytes)",
+  "claimIssuance(u64,uint128,bytes)",
+  "bindAndClaimIssuance(u64,bytes,bytes,uint128,bytes)",
+  "returnFort(u64)",
+  "registerIssuanceLpToken(u64,address)",
+  "returnLpTokens(u64,address)",
+  "redeemLpPosition(u64,address,address,bytes)",
+  "availableFort()",
+  "getIssuance(u64)",
+  "getIssuanceDisclosure(u64)",
+  "getIssuanceLpHolding(u64,address)",
+  "listIssuances(u64,u64)",
+  // FortitudeGrantsDAO v0.9.5 hardened governance selectors (all 104 non-constructor ABI entries)
   "grantAuthority()",
+  "bootstrapMode()",
+  "bootstrapSunsetMs()",
+  "votingPeriodMs()",
+  "timelockMs()",
+  "quorumBps()",
+  "approvalBps()",
+  "poolAvailable(u8)",
+  "participantCount()",
+  "tagByDisplayAddr(bytes32)",
+  "proposalCount()",
+  "bootstrapActionCount()",
+  "bondEscrow()",
+  "aliasRegistry()",
+  "initProxyCore(u64,u64,u64,u16,u16)",
+  "initWithGenesis(u64,bytes32,u64,u64,u16,u16)",
+  "totalActiveVotingPower()",
+  "fundPool(u8)",
+  "scheduleBootstrapAction(u8,u64,tag40,uint128,u64,u64,bytes32,string,string,string,bytes32)",
+  "authorityAwardGrant(u64,string,string,string,bytes32)",
+  "revokeGrant(u64,bool,string,string,string,bytes32)",
+  "setReputation(tag40,u16,u64,u16,string,string,string,bytes32)",
+  "slashValidatorStanding(tag40,string,string,string,bytes32)",
+  "setPoolQuarterlyCap(u8,uint128,string,string,string,bytes32)",
+  "setGovernanceParams(u64,u64,u16,u16,string,string,string,bytes32)",
+  "scheduleSetModerator(tag40,string,string,string,bytes32)",
+  "scheduleUnblacklist(tag40,bytes32,string,string,string,bytes32)",
+  "scheduleTransferGrantAuthority(tag40,string,string,string,bytes32)",
+  "scheduleBridgePool4ToL1(bytes32,bytes32,bytes,bytes,string,string,string,bytes32)",
+  "recordSponsoredUsage(bytes32,uint128,string,string,string,bytes32)",
+  "scheduleSetAliasRegistry(address,string,string,string,bytes32)",
   "transferGrantAuthority(tag40)",
-  "setReputation(tag40,u16,u64,u16)",
-  "slashValidatorStanding(tag40)",
+  "acceptGrantAuthority(u64)",
+  "advanceBootstrapSnapshot(u64,u64)",
+  "executeBootstrapAction(u64)",
+  "cancelBootstrapAction(u64)",
+  "authorityVetoBootstrapAction(u64,string)",
+  "expireBootstrapAction(u64)",
+  "publicVetoBootstrapAction(u64)",
+  "authorityVetoProposal(u64,string)",
+  "enablePermissionlessDaoMode()",
+  "renounceGrantAuthority()",
+  "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
+  "linkDisplayAddress(bytes32,bytes,bytes)",
+  "linkAlias(bytes32,bytes,bytes)",
+  "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
   "syncDecayedReputation(tag40)",
+  "refreshMyActivity()",
   "proposeGovAction(u8,tag40,u16,u64,u16)",
   "govUpdateReputation(u64)",
   "isModerator(tag40)",
+  "moderatorExpiry(tag40)",
   "setModerator(tag40,bool)",
   "setProposalBlacklist(tag40,bool)",
+  "setDisplayAddrProposalBlacklist(bytes32,bool)",
   "isProposalBlacklisted(tag40)",
   "effectiveVotingPower(tag40)",
-  "getParticipant(tag40)",
-  "participantAt(u64)",
-  "tagByDisplayAddr(bytes32)",
-  "getProposal(u64)",
-  "registerParticipant(string,string,bytes32,bytes32,bytes,u32,bytes32,bytes)",
-  "linkDisplayAddress(bytes32,bytes,bytes)",
-  "updateReceivingAddress(bytes32,bytes,u32,bytes32,bytes)",
   "submitProposal(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128)",
   "castVote(u64,u8)",
+  "advanceProposalSnapshot(u64,u64)",
+  "advanceProposalTally(u64,u64)",
   "queueProposal(u64)",
   "vetoProposal(u64)",
   "finalizeAndAward(u64)",
-  "authorityAwardGrant(u64)",
+  "expireProposal(u64)",
+  "isProposalExpired(u64)",
+  "requiredChallengeBond(u64)",
   "approveMilestone(u64)",
+  "advanceMilestoneSnapshot(u64,u64)",
   "challengeMilestone(u64)",
+  "finalizeMilestone(u64)",
+  "claimChallengeBondRefund(u64,u8,bytes)",
+  "claimableGrant(u64)",
   "claimGrantVested(u64,uint128,bytes)",
+  "grantClawbackDeadline(u64)",
+  "reclaimExpiredGrant(u64)",
   "voteRevokeGrant(u64,bool)",
   "bridgePool4ToL1(bytes32,bytes32,bytes,bytes)",
+  "reclaimExpiredSponsorship(bytes32)",
+  "participantAt(u64)",
+  "getParticipant(tag40)",
+  "getProposal(u64)",
+  "getProposalVesting(u64)",
+  "getProposalVotes(u64)",
+  "getProposalTally(u64)",
+  "getGrantStatus(u64)",
+  "getBootstrapAction(u64)",
+  "getBootstrapActionDisclosure(u64)",
+  "getCustodyAccounting()",
+  "getMilestoneBondState(u64,u8,tag40)",
+  "getApplicantAllocation180d(tag40)",
+  "getPoolAccounting(u8)",
+  "getSponsoredContract(bytes32)",
+  "getProposalSponsorship(u64)",
+  "sponsorIdGrant(bytes32)",
+  "bootstrapRetired()",
+  "authorityRegistry()",
+  "bugBountyProxy()",
+  "initAuthorityConfig(address,address)",
+  "currentGrantAuthority()",
+  "recoveryCancelBootstrapAction(u64,string,bytes,bytes)",
+  "proposeBountyTopUp(u8,uint128,u8)",
+  "submitProposalWithSplit(u8,string,string,bytes32,uint128,u16,u64,u64,u8,bytes32,uint128,uint128,address,u16,bytes)",
+  "getProposalContractSplit(u64)",
+  "proxiableUUID()",
   "implementation()",
   "pendingImplementation()",
-  "proxiableUUID()",
+  "pendingUpgradeCodeHash(u64)",
   "isFrozen()",
+  // GrexieAuthorityRegistry (v0.9.5 / FIP-120) selectors (all 44 non-constructor ABI entries)
+  "initialized()",
+  "recoveryThreshold()",
+  "recoveryKeyCount()",
+  "globalEpoch()",
+  "recoverySetEpoch()",
+  "proposalNonce()",
+  "activeUpgradeProposalId()",
+  "defaultOpRaw()",
+  "recoveryTagsInitialized()",
+  "recoveryTagThreshold()",
+  "recoveryEmergencyThreshold()",
+  "recoveryTagCount()",
+  "initGenesis(u64,bytes,bytes,u8,bytes)",
+  "initRecoveryTags(u8,u8,bytes)",
+  "authorityOf(bytes40)",
+  "isOperational(bytes40,bytes40)",
+  "isRecovery(bytes40,bytes40)",
+  "recoveryTagConfig()",
+  "recoveryTagAt(u8)",
+  "proposalApprovalStatus(u64)",
+  "authorityEpochOf(bytes40)",
+  "devTreasuryDestination()",
+  "verifyRecoverySignatures(bytes32,bytes,bytes,bool)",
+  "recoveryConfig()",
+  "recoveryKeyAt(u8)",
+  "proposeAuthorityChange(u8,address,bytes40,bytes,u8,string,bytes,bytes)",
+  "proposeEmergencyRotation(u8,address,bytes40,bytes,string,bytes,bytes)",
+  "executeAuthorityChange(u64)",
+  "cancelAuthorityChange(u64,string,bytes,bytes)",
+  "verifyAndRecordRecoveryCancel(bytes32,bytes,bytes)",
+  "proposeAuthorityChangeByTag(u8,address,bytes40,bytes,u8,u8,string)",
+  "proposeEmergencyRotationByTag(u8,address,bytes40,bytes,string)",
+  "approveAuthorityChangeByTag(u64)",
+  "cancelAuthorityChangeByTag(u64,string)",
+  "authorizeExternalCancelByTag(address,bytes32)",
+  "consumeExternalCancelByTag(bytes32)",
+  // FortitudeBugBountyPayout (FIP-120, v0.9.5) selectors (all 86 non-constructor ABI entries)
+  "genesisMs()",
+  "daoProxy()",
+  "preMainnetBalance()",
+  "postMainnetBalance()",
+  "preMainnetReserved()",
+  "postMainnetReserved()",
+  "totalPaid()",
+  "totalVestingCredited()",
+  "totalTopUps()",
+  "backendPubKey()",
+  "rewardTableVersion()",
+  "preMainnetImportFinalized()",
+  "preMainnetRolledOver()",
+  "preMainnetTotalReports()",
+  "preMainnetImportNonce()",
+  "preMainnetAnchorCount()",
+  "preMainnetAnchoredReports()",
+  "resolvedPreMainnetReports()",
+  "preMainnetManifestUrl()",
+  "preMainnetManifestHash()",
+  "postMainnetAnchorNonce()",
+  "postMainnetAnchorCount()",
+  "postMainnetAnchoredReports()",
+  "pendingRewardTableActive()",
+  "pendingRewardTableEta()",
+  "pendingUpgradeActive()",
+  "pendingUpgradeImpl()",
+  "pendingUpgradeCodeHash()",
+  "pendingUpgradeEta()",
+  "pendingUpgradeLayoutVersion()",
+  "pendingBackendKeyActive()",
+  "pendingBackendKeyEta()",
+  "payoutCount()",
+  "nextBatchNonce()",
+  "tipCount()",
+  "nextTipBatchNonce()",
+  "initProxyCore(u64,address,address,u64,uint128,uint128,bytes)",
+  "topUpPostMainnet()",
+  "topUpFromDao(u8)",
+  "syncBountyVesting()",
+  "importPreMainnetAnchors(bytes,bytes)",
+  "finalizePreMainnetImport(u32,string,bytes32,bytes)",
+  "anchorReports(bytes32,u32,bytes)",
+  "amendPayee(bytes32,bytes32,u64,bytes,bytes)",
+  "schedulePayout(bytes32,bytes32,bytes32[],u64,bool,u8,uint128,bytes32,bytes32,bytes32,bytes32,bytes)",
+  "withdrawPending(u64,bytes)",
+  "expirePendingPayout(u64)",
+  "authorizeBatch(bytes,u64,bytes)",
+  "cancelPayout(u64,string,u8,bytes,bytes)",
+  "publishPayout(u64,string,string,string,bytes32,u8,string,bytes,bytes32,bytes32,bytes32,bytes32,bytes32,bytes)",
+  "claimPayout(u64,bytes,bytes)",
+  "registerReportOpening(bytes32,bool,bytes32,bytes32,bytes32,bytes32)",
+  "scheduleTip(bytes32,bytes32[],u64,bytes32,bytes32,u8,uint128,u64,string,string,string,bytes32,bytes)",
+  "withdrawPendingTip(u64,bytes)",
+  "expirePendingTip(u64)",
+  "authorizeTipBatch(bytes,u64,bytes)",
+  "cancelTip(u64,string,u8,bytes,bytes)",
+  "claimTip(u64,bytes,bytes)",
+  "scheduleRewardTable(bytes)",
+  "revokeRewardTable(string,bytes,bytes)",
+  "executeRewardTable()",
+  "scheduleUpgrade(address,string,string,string,u32)",
+  "revokeUpgrade(string,bytes,bytes)",
+  "executeUpgrade()",
+  "scheduleBackendKeyRotation(bytes)",
+  "cancelBackendKeyRotation(string,bytes,bytes)",
+  "executeBackendKeyRotation()",
+  "closePreMainnetReport(bytes32,u8,bytes)",
+  "rolloverPreMainnet()",
+  "bucketBalances()",
+  "getRewardBand(u64,bool,u8)",
+  "getAnchor(bytes32)",
+  "getAnchorBlockTsa(bytes32)",
+  "latestPayeeAmendment(bytes32,bytes32)",
+  "getPayout(u64)",
+  "getPayoutDisclosure(u64)",
+  "isReportPaid(bytes32)",
+  "getTip(u64)",
+  "getTipDisclosure(u64)",
   // GrexieVestingPool (GrexieAdvisoryPool / GrexieInvestorPool) v0.9.4 selectors
   "admin()",
   "pendingAdmin()",
@@ -1320,4 +1770,766 @@ export function lookupSelectorName(selectorHex: string | undefined | null): stri
   if (!selectorHex) return null;
   const clean = `0x${selectorHex.trim().replace(/^0x/i, "").toLowerCase().slice(0, 8)}`;
   return KNOWN_SELECTORS[clean] ?? null;
+}
+
+// --- Typed Contract Event Decoding (FIP-119 Liquidity Pool & FIP-116 Grants DAO v0.9.5) ---
+
+export function formatLiquidityKind(kind: number): string {
+  switch (kind) {
+    case 1:
+      return "Market Maker Loan";
+    case 2:
+      return "Exchange Liquidity";
+    case 3:
+      return "DEX Liquidity";
+    case 4:
+      return "Bridge / Other Liquidity";
+    default:
+      return `Kind #${kind}`;
+  }
+}
+
+export function formatLiquidityDestKind(destKind: number): string {
+  switch (destKind) {
+    case 0:
+      return "Recipient Address (fort1...)";
+    case 1:
+      return "Recipient Tag (tag40)";
+    case 2:
+      return "Direct Issuer Withdrawal";
+    default:
+      return `DestKind #${destKind}`;
+  }
+}
+
+export function formatBootstrapActionKind(kind: number): string {
+  switch (kind) {
+    case 1:
+      return "Award Grant";
+    case 2:
+      return "Revoke Grant";
+    case 3:
+      return "Set Reputation";
+    case 4:
+      return "Set Pool Quarterly Cap";
+    case 5:
+      return "Set Governance Params";
+    case 6:
+      return "Add Moderator";
+    case 7:
+      return "Unblacklist Participant";
+    case 8:
+      return "Transfer Grant Authority";
+    case 9:
+      return "Bridge Pool 4 to L1";
+    case 10:
+      return "Record Pool 4 Usage";
+    case 11:
+      return "Set Alias Registry";
+    default:
+      return `Action Kind #${kind}`;
+  }
+}
+
+export function formatBountySeverity(severity: number): string {
+  switch (severity) {
+    case 1:
+      return "Informational";
+    case 2:
+      return "Low";
+    case 3:
+      return "Medium";
+    case 4:
+      return "High";
+    case 5:
+      return "Critical";
+    default:
+      return `Severity #${severity}`;
+  }
+}
+
+export function formatBountyBucket(bucket: number): string {
+  switch (bucket) {
+    case 0:
+      return "Pre-Mainnet";
+    case 1:
+      return "Post-Mainnet";
+    default:
+      return `Bucket #${bucket}`;
+  }
+}
+
+export function formatBountyPayoutState(state: number): string {
+  switch (state) {
+    case 1:
+      return "Pending";
+    case 2:
+      return "Queued";
+    case 3:
+      return "Claimed";
+    case 4:
+      return "Cancelled";
+    case 5:
+      return "Expired";
+    default:
+      return `State #${state}`;
+  }
+}
+
+export function formatAuthorityProposalKind(kind: number): string {
+  switch (kind) {
+    case 1:
+      return "Set Operational Key";
+    case 2:
+      return "Remove Operational Key";
+    case 3:
+      return "Set Default Operational Key";
+    case 4:
+      return "Set Dev Treasury Destination";
+    case 5:
+      return "Rotate ML-DSA-65 Recovery Set";
+    case 6:
+      return "Upgrade Authority Registry";
+    case 7:
+      return "Emergency Rotate Operational Key";
+    case 8:
+      return "Emergency Rotate Dev Destination";
+    case 9:
+      return "Rotate Recovery tag40 Multisig";
+    default:
+      return `Proposal Kind #${kind}`;
+  }
+}
+
+export function formatAuthorityProposalState(state: number): string {
+  switch (state) {
+    case 1:
+      return "Pending Timelock";
+    case 2:
+      return "Executed";
+    case 3:
+      return "Cancelled";
+    case 4:
+      return "Awaiting Quorum";
+    default:
+      return `State #${state}`;
+  }
+}
+
+export type EventFieldWireType =
+  | "u8"
+  | "u16"
+  | "u32"
+  | "u64"
+  | "bool"
+  | "uint128"
+  | "uint256"
+  | "address"
+  | "bytes32"
+  | "tag40"
+  | "string"
+  | "bytes";
+
+export type EventFieldSemantic =
+  | "plain"
+  | "fort"
+  | "timestamp_ms"
+  | "address"
+  | "asset_or_fort"
+  | "tag40"
+  | "bytes32"
+  | "rationale_url"
+  | "liquidity_kind"
+  | "liquidity_dest_kind"
+  | "bootstrap_kind"
+  | "bounty_severity"
+  | "bounty_bucket"
+  | "authority_proposal_kind";
+
+export interface EventFieldSchema {
+  name: string;
+  type: EventFieldWireType;
+  semantic?: EventFieldSemantic;
+}
+
+export interface DecodedEventField {
+  name: string;
+  type: EventFieldWireType;
+  semantic: EventFieldSemantic;
+  rawValue: string;
+  displayValue: string;
+  isZeroAddress?: boolean;
+}
+
+export interface DecodedEventRecord {
+  eventName: string;
+  fields: DecodedEventField[];
+}
+
+/**
+ * Known typed event schemas matching `FortitudeLiquidityPool.for` and `FortitudeGrantsDAO.for`
+ * (`v0.9.5` / Protocol V18). `forc` `Stmt::Emit` encodes scalars <= 64 bits as 8-byte LE slots,
+ * `uint128` as 16-byte LE, `uint256` as 32-byte LE, `address`/`bytes32` as 32 bytes, `tag40` as
+ * 40 bytes, and `string`/`bytes` as `u16_le(len) || data`.
+ */
+export const KNOWN_EVENT_SCHEMAS: Record<string, readonly EventFieldSchema[]> = {
+  // --- FIP-119 FortitudeLiquidityPool events ---
+  LiquidityIssued: [
+    { name: "issuanceId", type: "u64" },
+    { name: "kind", type: "u8", semantic: "liquidity_kind" },
+    { name: "destKind", type: "u8", semantic: "liquidity_dest_kind" },
+    { name: "destId", type: "bytes32", semantic: "bytes32" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "rationaleHash", type: "bytes32", semantic: "bytes32" },
+    { name: "venue", type: "string" },
+    { name: "recipientName", type: "string" },
+    { name: "reason", type: "string" },
+    { name: "rationaleUrl", type: "string", semantic: "rationale_url" },
+  ],
+  IssuanceClaimed: [
+    { name: "issuanceId", type: "u64" },
+    { name: "callerTag", type: "tag40", semantic: "tag40" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "totalClaimed", type: "uint128", semantic: "fort" },
+  ],
+  IssuanceCancelled: [
+    { name: "issuanceId", type: "u64" },
+    { name: "returnedToAvailable", type: "uint128", semantic: "fort" },
+  ],
+  RecipientBound: [
+    { name: "recipientAddr", type: "address", semantic: "address" },
+    { name: "callerTag", type: "tag40", semantic: "tag40" },
+  ],
+  LiquidityReturned: [
+    { name: "issuanceId", type: "u64" },
+    { name: "asset", type: "address", semantic: "asset_or_fort" },
+    { name: "amount", type: "uint256" },
+  ],
+  IssuanceLpTokenRegistered: [
+    { name: "issuanceId", type: "u64" },
+    { name: "lpToken", type: "address", semantic: "address" },
+  ],
+  LpPositionRedeemed: [
+    { name: "issuanceId", type: "u64" },
+    { name: "lpToken", type: "address", semantic: "address" },
+    { name: "router", type: "address", semantic: "address" },
+    { name: "lpSpent", type: "uint256" },
+    { name: "fortReturned", type: "uint128", semantic: "fort" },
+  ],
+
+  // --- FIP-116 FortitudeGrantsDAO v0.9.5 events ---
+  Upgraded: [{ name: "implementation", type: "bytes32", semantic: "bytes32" }],
+  ImplementationFrozen: [{ name: "implementation", type: "bytes32", semantic: "bytes32" }],
+  DaoUpgradeScheduled: [
+    { name: "proposalId", type: "u64" },
+    { name: "currentImpl", type: "bytes32", semantic: "bytes32" },
+    { name: "newImpl", type: "bytes32", semantic: "bytes32" },
+    { name: "newCodeHash", type: "bytes32", semantic: "bytes32" },
+    { name: "scheduledAt", type: "u64", semantic: "timestamp_ms" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+  ],
+  DaoFreezeScheduled: [
+    { name: "proposalId", type: "u64" },
+    { name: "currentImpl", type: "bytes32", semantic: "bytes32" },
+    { name: "currentCodeHash", type: "bytes32", semantic: "bytes32" },
+    { name: "scheduledAt", type: "u64", semantic: "timestamp_ms" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+  ],
+  DaoUpgradeCancelled: [
+    { name: "proposalId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  BootstrapActionScheduled: [
+    { name: "actionId", type: "u64" },
+    { name: "kind", type: "u8", semantic: "bootstrap_kind" },
+    { name: "targetId", type: "u64" },
+    { name: "targetTag", type: "tag40", semantic: "tag40" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "targetName", type: "string" },
+    { name: "reason", type: "string" },
+    { name: "rationaleUrl", type: "string", semantic: "rationale_url" },
+    { name: "rationaleHash", type: "bytes32", semantic: "bytes32" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "expiresAt", type: "u64", semantic: "timestamp_ms" },
+  ],
+  BootstrapActionExecuted: [
+    { name: "actionId", type: "u64" },
+    { name: "kind", type: "u8", semantic: "bootstrap_kind" },
+    { name: "targetId", type: "u64" },
+    { name: "targetTag", type: "tag40", semantic: "tag40" },
+  ],
+  BootstrapActionCancelled: [
+    { name: "actionId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  BootstrapActionVetoed: [
+    { name: "actionId", type: "u64" },
+    { name: "vetoWeight", type: "u64" },
+    { name: "snapshotPower", type: "u64" },
+  ],
+  AuthorityVetoed: [
+    { name: "proposalId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  BootstrapEnded: [
+    { name: "endedAt", type: "u64", semantic: "timestamp_ms" },
+    { name: "caller", type: "tag40", semantic: "tag40" },
+  ],
+  DelayedExecutionVetoWindowOpened: [
+    { name: "proposalId", type: "u64" },
+    { name: "renewedVetoEndsAt", type: "u64", semantic: "timestamp_ms" },
+  ],
+  ProposalExpired: [{ name: "proposalId", type: "u64" }],
+  GrantEscrowReclaimed: [
+    { name: "grantId", type: "u64" },
+    { name: "returnedAmount", type: "uint128", semantic: "fort" },
+    { name: "preservedClaimable", type: "uint128", semantic: "fort" },
+  ],
+  MilestoneChallenged: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "cycle", type: "u8" },
+    { name: "challenger", type: "tag40", semantic: "tag40" },
+    { name: "weight", type: "u64" },
+    { name: "bond", type: "uint128", semantic: "fort" },
+    { name: "cumulativeWeight", type: "u64" },
+    { name: "snapshotPower", type: "u64" },
+  ],
+  MilestoneReopened: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+  ],
+  MilestoneDisputeOpened: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "disputeProposalId", type: "u64" },
+  ],
+  MilestoneDisputeClosed: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "returnedEscrow", type: "uint128", semantic: "fort" },
+    { name: "preservedClaimable", type: "uint128", semantic: "fort" },
+  ],
+  ChallengeBondsSlashed: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "poolId", type: "u8" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+  ],
+  ChallengeBondsRefundable: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "totalAmount", type: "uint128", semantic: "fort" },
+  ],
+  ChallengeBondRefunded: [
+    { name: "grantId", type: "u64" },
+    { name: "milestoneIdx", type: "u8" },
+    { name: "challenger", type: "tag40", semantic: "tag40" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+  ],
+
+  // --- FIP-101 GrexieVestingPool (Advisory / Investor Pool) events ---
+  BeneficiaryAdded: [
+    { name: "grantId", type: "u64" },
+    { name: "idKind", type: "u8", semantic: "liquidity_dest_kind" },
+    { name: "beneficiaryId", type: "bytes32", semantic: "bytes32" },
+    { name: "allocation", type: "uint128", semantic: "fort" },
+    { name: "startMs", type: "u64", semantic: "timestamp_ms" },
+  ],
+  BeneficiaryRemoved: [
+    { name: "grantId", type: "u64" },
+    { name: "frozenVested", type: "uint128", semantic: "fort" },
+    { name: "returnedUnvested", type: "uint128", semantic: "fort" },
+    { name: "removedAtMs", type: "u64", semantic: "timestamp_ms" },
+  ],
+  BeneficiaryBound: [
+    { name: "beneficiaryAddr", type: "address", semantic: "address" },
+    { name: "callerTag", type: "tag40", semantic: "tag40" },
+  ],
+  VestedClaimed: [
+    { name: "grantId", type: "u64" },
+    { name: "callerTag", type: "tag40", semantic: "tag40" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "totalGrantClaimed", type: "uint128", semantic: "fort" },
+  ],
+  AdminTransferStarted: [
+    { name: "currentAdmin", type: "tag40", semantic: "tag40" },
+    { name: "pendingAdmin", type: "tag40", semantic: "tag40" },
+  ],
+  AdminTransferred: [
+    { name: "previousAdmin", type: "tag40", semantic: "tag40" },
+    { name: "newAdmin", type: "tag40", semantic: "tag40" },
+  ],
+
+  // --- FIP-116 FortitudeGrantsDAO v0.9.5 FIP-120 integration events ---
+  DaoBountyTopUpExecuted: [
+    { name: "proposalId", type: "u64" },
+    { name: "poolId", type: "u8" },
+    { name: "bucket", type: "u8", semantic: "bounty_bucket" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+  ],
+  GrantClaimedSplit: [
+    { name: "grantId", type: "u64" },
+    { name: "contractRecipient", type: "address", semantic: "address" },
+    { name: "contractShareBps", type: "u16" },
+    { name: "walletAmount", type: "uint128", semantic: "fort" },
+    { name: "contractAmount", type: "uint128", semantic: "fort" },
+  ],
+
+  // --- FIP-120 GrexieAuthorityRegistry events ---
+  AuthorityChangeProposed: [
+    { name: "proposalId", type: "u64" },
+    { name: "kind", type: "u8", semantic: "authority_proposal_kind" },
+    { name: "targetContract", type: "address", semantic: "address" },
+    { name: "newRaw", type: "bytes32", semantic: "bytes32" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "emergency", type: "bool" },
+    { name: "reason", type: "string" },
+  ],
+  AuthorityChangeApproved: [
+    { name: "proposalId", type: "u64" },
+    { name: "signerIdx", type: "u8" },
+    { name: "approvalCount", type: "u8" },
+    { name: "requiredApprovals", type: "u8" },
+  ],
+  AuthorityChangeQuorumReached: [
+    { name: "proposalId", type: "u64" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+  ],
+  AuthorityChangeCancelVoted: [
+    { name: "proposalId", type: "u64" },
+    { name: "signerIdx", type: "u8" },
+    { name: "cancelCount", type: "u8" },
+    { name: "requiredCancels", type: "u8" },
+  ],
+  AuthorityChangeCancelled: [
+    { name: "proposalId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  AuthorityChangeExecuted: [
+    { name: "proposalId", type: "u64" },
+    { name: "kind", type: "u8", semantic: "authority_proposal_kind" },
+    { name: "targetContract", type: "address", semantic: "address" },
+    { name: "newRaw", type: "bytes32", semantic: "bytes32" },
+    { name: "newEpoch", type: "u64" },
+  ],
+  RecoveryExternalCancelAuthorized: [
+    { name: "consumerContract", type: "address", semantic: "address" },
+    { name: "actionDigest", type: "bytes32", semantic: "bytes32" },
+  ],
+  ExternalCancelAuthorizedByTag: [
+    { name: "consumerContract", type: "address", semantic: "address" },
+    { name: "actionDigest", type: "bytes32", semantic: "bytes32" },
+    { name: "signerIdx", type: "u8" },
+  ],
+
+  // --- FIP-120 FortitudeBugBountyPayout events (all 28) ---
+  BountyToppedUp: [
+    { name: "caller", type: "address", semantic: "address" },
+    { name: "bucket", type: "u8", semantic: "bounty_bucket" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "fromDao", type: "bool" },
+  ],
+  BountyVestingSynced: [{ name: "credited", type: "uint128", semantic: "fort" }],
+  BountyTipPending: [
+    { name: "tipId", type: "u64" },
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "recipientCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "bucket", type: "u8", semantic: "bounty_bucket" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "expiresAt", type: "u64", semantic: "timestamp_ms" },
+    { name: "recipientName", type: "string" },
+    { name: "reason", type: "string" },
+    { name: "rationaleUrl", type: "string", semantic: "rationale_url" },
+    { name: "rationaleHash", type: "bytes32", semantic: "bytes32" },
+  ],
+  BountyTipQueued: [
+    { name: "tipId", type: "u64" },
+    { name: "recipientCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "batchNonce", type: "u64" },
+  ],
+  BountyTipCancelled: [
+    { name: "tipId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  BountyTipExpired: [{ name: "tipId", type: "u64" }],
+  BountyTipClaimed: [
+    { name: "tipId", type: "u64" },
+    { name: "recipientCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "bucket", type: "u8", semantic: "bounty_bucket" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+  ],
+  PreMainnetAnchorImported: [
+    { name: "root", type: "bytes32", semantic: "bytes32" },
+    { name: "timestampMs", type: "u64", semantic: "timestamp_ms" },
+    { name: "count", type: "u32" },
+    { name: "blocktsaSha3", type: "bytes32", semantic: "bytes32" },
+    { name: "awardCommitment", type: "bytes32", semantic: "bytes32" },
+  ],
+  PreMainnetImportFinalized: [
+    { name: "totalReports", type: "u32" },
+    { name: "manifestUrl", type: "string", semantic: "rationale_url" },
+    { name: "manifestHash", type: "bytes32", semantic: "bytes32" },
+  ],
+  ReportsAnchored: [
+    { name: "root", type: "bytes32", semantic: "bytes32" },
+    { name: "count", type: "u32" },
+    { name: "timestampMs", type: "u64", semantic: "timestamp_ms" },
+    { name: "rewardTableVersion", type: "u64" },
+  ],
+  PayeeAmended: [
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "amendmentKeyHash", type: "bytes32", semantic: "bytes32" },
+    { name: "newPayeeCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "seq", type: "u64" },
+  ],
+  PayoutPending: [
+    { name: "payoutId", type: "u64" },
+    { name: "anchorRoot", type: "bytes32", semantic: "bytes32" },
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "isPreMainnet", type: "bool" },
+    { name: "severity", type: "u8", semantic: "bounty_severity" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "payeeCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "expiresAt", type: "u64", semantic: "timestamp_ms" },
+  ],
+  PayoutQueued: [
+    { name: "payoutId", type: "u64" },
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "batchNonce", type: "u64" },
+  ],
+  PayoutCancelled: [
+    { name: "payoutId", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  PayoutExpired: [{ name: "payoutId", type: "u64" }],
+  BountyPublished: [
+    { name: "payoutId", type: "u64" },
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "severity", type: "u8", semantic: "bounty_severity" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "recipientName", type: "string" },
+    { name: "reason", type: "string" },
+    { name: "rationaleUrl", type: "string", semantic: "rationale_url" },
+    { name: "rationaleHash", type: "bytes32", semantic: "bytes32" },
+    { name: "fixReference", type: "string" },
+  ],
+  PayoutClaimed: [
+    { name: "payoutId", type: "u64" },
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "amount", type: "uint128", semantic: "fort" },
+    { name: "isPreMainnet", type: "bool" },
+  ],
+  BountyRewardTableScheduled: [
+    { name: "nextVersion", type: "u64" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "bandsHash", type: "bytes32", semantic: "bytes32" },
+  ],
+  BountyRewardTableRevoked: [
+    { name: "targetVersion", type: "u64" },
+    { name: "reason", type: "string" },
+  ],
+  BountyRewardTableActivated: [{ name: "version", type: "u64" }],
+  BountyUpgradeScheduled: [
+    { name: "newImpl", type: "address", semantic: "address" },
+    { name: "codeHash", type: "bytes32", semantic: "bytes32" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+    { name: "layoutVersion", type: "u32" },
+    { name: "sourceUrl", type: "string", semantic: "rationale_url" },
+    { name: "summary", type: "string" },
+    { name: "auditUrl", type: "string", semantic: "rationale_url" },
+  ],
+  BountyUpgradeRevoked: [
+    { name: "newImpl", type: "address", semantic: "address" },
+    { name: "reason", type: "string" },
+  ],
+  BountyUpgraded: [
+    { name: "newImpl", type: "address", semantic: "address" },
+    { name: "codeHash", type: "bytes32", semantic: "bytes32" },
+    { name: "layoutVersion", type: "u32" },
+  ],
+  BackendKeyRotationScheduled: [
+    { name: "newKeyHash", type: "bytes32", semantic: "bytes32" },
+    { name: "executeAfter", type: "u64", semantic: "timestamp_ms" },
+  ],
+  BackendKeyRotationCancelled: [{ name: "reason", type: "string" }],
+  BackendKeyRotated: [{ name: "newKeyHash", type: "bytes32", semantic: "bytes32" }],
+  PreMainnetReportClosed: [
+    { name: "reportCommitment", type: "bytes32", semantic: "bytes32" },
+    { name: "resolutionKind", type: "u8" },
+    { name: "totalResolved", type: "u64" },
+  ],
+  BountyPreMainnetRollover: [
+    { name: "movedToPostMainnet", type: "uint128", semantic: "fort" },
+    { name: "preservedReserved", type: "uint128", semantic: "fort" },
+    { name: "timestampMs", type: "u64", semantic: "timestamp_ms" },
+  ],
+};
+
+function readEventU64Le(bytes: Uint8Array, offset: number): bigint {
+  if (offset + 8 > bytes.length) throw new Error("Truncated 8-byte event scalar");
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) {
+    v = (v << 8n) | BigInt(bytes[offset + i]);
+  }
+  return v;
+}
+
+function formatEventTimestampMs(ms: bigint): string {
+  const n = Number(ms);
+  if (!Number.isSafeInteger(n) || n <= 0) return ms.toString();
+  try {
+    return `${new Date(n).toISOString()} (${ms.toString()} ms)`;
+  } catch {
+    return ms.toString();
+  }
+}
+
+/**
+ * Decodes `forc` typed receipt event arguments (`args_hex` from `DecodedLogRpc`) into structured
+ * fields for known FIP-119 `FortitudeLiquidityPool` and FIP-116 `FortitudeGrantsDAO` events.
+ * Returns `null` if the event name is unknown or bytes do not match the exact expected schema.
+ */
+export function decodeKnownEventArgs(
+  eventName: string | null | undefined,
+  argsHex: string | null | undefined,
+  argc?: number | null
+): DecodedEventRecord | null {
+  if (!eventName || argsHex === null || argsHex === undefined) return null;
+  const schema = KNOWN_EVENT_SCHEMAS[eventName];
+  if (!schema) return null;
+  if (argc !== null && argc !== undefined && argc !== schema.length) return null;
+
+  let bytes: Uint8Array;
+  try {
+    bytes = hexToBytes(argsHex);
+  } catch {
+    return null;
+  }
+
+  let offset = 0;
+  const fields: DecodedEventField[] = [];
+  let liquidityReturnedIsNativeFort = false;
+
+  try {
+    for (const f of schema) {
+      const semantic: EventFieldSemantic = f.semantic ?? "plain";
+      let rawValue = "";
+      let displayValue = "";
+      let isZeroAddress: boolean | undefined;
+
+      if (
+        f.type === "u8" ||
+        f.type === "u16" ||
+        f.type === "u32" ||
+        f.type === "u64" ||
+        f.type === "bool"
+      ) {
+        const v = readEventU64Le(bytes, offset);
+        offset += 8;
+        if (f.type === "bool") {
+          rawValue = v !== 0n ? "true" : "false";
+          displayValue = rawValue;
+        } else {
+          rawValue = v.toString();
+          if (semantic === "liquidity_kind") {
+            displayValue = `${formatLiquidityKind(Number(v))} (${rawValue})`;
+          } else if (semantic === "liquidity_dest_kind") {
+            displayValue = `${formatLiquidityDestKind(Number(v))} (${rawValue})`;
+          } else if (semantic === "bootstrap_kind") {
+            displayValue = `${formatBootstrapActionKind(Number(v))} (${rawValue})`;
+          } else if (semantic === "bounty_severity") {
+            displayValue = `${formatBountySeverity(Number(v))} (${rawValue})`;
+          } else if (semantic === "bounty_bucket") {
+            displayValue = `${formatBountyBucket(Number(v))} (${rawValue})`;
+          } else if (semantic === "authority_proposal_kind") {
+            displayValue = `${formatAuthorityProposalKind(Number(v))} (${rawValue})`;
+          } else if (semantic === "timestamp_ms") {
+            displayValue = formatEventTimestampMs(v);
+          } else {
+            displayValue = rawValue;
+          }
+        }
+      } else if (f.type === "uint128" || f.type === "uint256") {
+        const r = decodeFip4Value(f.type, bytes, offset);
+        offset = r.nextOffset;
+        rawValue = r.formatted;
+        if (
+          semantic === "fort" ||
+          (eventName === "LiquidityReturned" && f.name === "amount" && liquidityReturnedIsNativeFort)
+        ) {
+          displayValue = `${formatUnits(rawValue, 18, 4)} FORT (${rawValue})`;
+        } else {
+          displayValue = rawValue;
+        }
+      } else if (f.type === "address") {
+        if (offset + 32 > bytes.length) throw new Error("Truncated event address");
+        const slice = bytes.slice(offset, offset + 32);
+        offset += 32;
+        const zero = slice.every((b) => b === 0);
+        isZeroAddress = zero;
+        if (zero) {
+          rawValue = "0x" + "00".repeat(32);
+          if (semantic === "asset_or_fort") {
+            liquidityReturnedIsNativeFort = true;
+            displayValue = "Native FORT (address(0))";
+          } else {
+            displayValue = "address(0)";
+          }
+        } else {
+          const addr = encodeFortAddress(slice);
+          rawValue = addr;
+          displayValue = addr;
+        }
+      } else if (f.type === "bytes32") {
+        if (offset + 32 > bytes.length) throw new Error("Truncated event bytes32");
+        const hex = bytesToHex(bytes.slice(offset, offset + 32), true);
+        offset += 32;
+        rawValue = hex;
+        displayValue = hex;
+      } else if (f.type === "tag40") {
+        if (offset + 40 > bytes.length) throw new Error("Truncated event tag40");
+        const slice = bytes.slice(offset, offset + 40);
+        offset += 40;
+        const allZero = slice.every((b) => b === 0);
+        if (allZero) {
+          rawValue = "0x" + "00".repeat(40);
+          displayValue = "tag40(0)";
+        } else {
+          try {
+            const b36 = encodeTag40Base36(slice);
+            rawValue = b36;
+            displayValue = b36;
+          } catch {
+            const hex = bytesToHex(slice, true);
+            rawValue = hex;
+            displayValue = hex;
+          }
+        }
+      } else {
+        const r = decodeFip4Value(f.type, bytes, offset);
+        offset = r.nextOffset;
+        rawValue = r.formatted;
+        displayValue = r.formatted;
+      }
+
+      fields.push({
+        name: f.name,
+        type: f.type,
+        semantic,
+        rawValue,
+        displayValue,
+        ...(isZeroAddress !== undefined ? { isZeroAddress } : {}),
+      });
+    }
+  } catch {
+    return null;
+  }
+
+  if (offset !== bytes.length) return null;
+  return { eventName, fields };
 }

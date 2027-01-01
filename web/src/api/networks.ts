@@ -1,6 +1,6 @@
 /**
  * Fortitude Network Definitions (Maranaia Testnet 4314 & Mainnet 4134)
- * plus pinned Maranaia v0.9.4 (Protocol V17 / FIP-118 / tag40) fixtures from specs/FIXTURES.json.
+ * plus pinned v0.9.5 (Protocol V18 / FIP-119 / FIP-118 / tag40) genesis contracts.
  */
 
 export type ChainId = 4314 | 4134;
@@ -31,6 +31,11 @@ export interface NetworkDef {
   /** Canonical FIP-101/FIP-116 vesting schedule genesis timestamp (ms); loaded from Role 0 storage if omitted. */
   vestingGenesisMs?: number;
   vestingContracts: readonly VestingPoolContractDef[];
+  liquidityPoolAddress: string;
+  advisoryPoolAddress: string;
+  investorPoolAddress: string;
+  authorityRegistryAddress: string;
+  bugBountyAddress: string;
   protocolVersion: number;
   consensusMode: string;
   trustedValidators: readonly string[];
@@ -50,7 +55,7 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
     live: true,
     rpcUrl: "https://rpc.testnet-maranaia.fortitude.grexie.com",
     wsUrl: "wss://rpc.testnet-maranaia.fortitude.grexie.com/ws",
-    genesisHash: "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec",
+    genesisHash: "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7",
     vestingGenesisMs: 1_798_794_000_000,
     vestingContracts: [
       {
@@ -89,7 +94,12 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
         address: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
       },
     ],
-    protocolVersion: 17,
+    liquidityPoolAddress: "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh",
+    advisoryPoolAddress: "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g",
+    investorPoolAddress: "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu",
+    authorityRegistryAddress: "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8",
+    bugBountyAddress: "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre",
+    protocolVersion: 18,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [
       "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
@@ -149,7 +159,12 @@ export const NETWORKS: Record<ChainId, NetworkDef> = {
         address: "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
       },
     ],
-    protocolVersion: 17,
+    liquidityPoolAddress: "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe",
+    advisoryPoolAddress: "fort1cv77rm0pape4vwwkzjusz9mxdk2hkmkgjzvaxzgqnrj2y8543pgs4l68x3",
+    investorPoolAddress: "fort1ayt4g8ulcshgwjjwnm8r6az9ztjk5tsv8py2aaqz3967zk2j29us8rdghv",
+    authorityRegistryAddress: "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c",
+    bugBountyAddress: "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96",
+    protocolVersion: 18,
     consensusMode: "Chained HotStuff BFT",
     trustedValidators: [],
     trustedCommitteeRoots: [],
@@ -223,11 +238,51 @@ export interface SeedContractInfo {
 }
 
 /**
- * Live Maranaia Testnet (Chain 4314, Protocol V17 / v0.9.4) genesis policy contracts.
+ * Live Maranaia Testnet (Chain 4314, Protocol V18 / v0.9.5) genesis policy contracts.
  * `verified` is always `false` in static fallback metadata until verified live against `/api/v1/sources/:addr`
  * and on-chain `/code/:addr` (`EXPLORER-003`).
  */
 export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
+  {
+    address: "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8",
+    name: "GrexieAuthorityRegistryProxy",
+    interfaces: ["FRC165", "FIP1967"],
+    deploy_height: 0,
+    code_hash: "ad3dbbccbde3047af0e862e7e1fe9e9803e0b2695572c13d34e1a3d1079515bc",
+    code_size: 7165,
+    verified: false,
+    description: "Canonical Block-0 GrexieAuthorityRegistryProxy managing live operational keys across all 6 Grexie-privileged genesis surfaces, Role 0 Dev Treasury destination (slot 0), and hardware-backed native tag40 recovery multisig (1-of-3 normal / 2-of-3 emergency).",
+  },
+  {
+    address: "fort1cymlyvmhlpv65tmzx3vshz9fzckf6v5whxz83lreyqxqu5lgj4xsyj203n",
+    name: "GrexieAuthorityRegistry Implementation (v0.9.5)",
+    interfaces: ["FRC165", "FIP1967"],
+    deploy_height: 0,
+    code_hash: "8f87dcfb5bb3458775bf46404f094bfe8a15ba3e6f71f3e4d4961e588edaffe7",
+    code_size: 43750,
+    verified: false,
+    description: "Locked Block-0 GrexieAuthorityRegistry v0.9.5 UUPS logic implementation (tag40 recovery multisig, ML-DSA-65 recovery quorum, Role 0 slot-0 destination).",
+  },
+  {
+    address: "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre",
+    name: "FortitudeBugBountyProxy",
+    interfaces: ["FRC165", "FIP1967", "FIP120", "FIP115"],
+    deploy_height: 0,
+    code_hash: "01cfa40c12ec35e64f41ec06f5166e70335bf129682194cab989d60c3a8a32ae",
+    code_size: 7165,
+    verified: false,
+    description: "Canonical Block-0 FIP-120 FortitudeBugBountyProxy receiving host-enforced 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and FIP-119 disclosures.",
+  },
+  {
+    address: "fort17l9pk77rs30t2y58swqrnnjrhapkyrag0mr6mq0s908z74fqg60qxz820d",
+    name: "FortitudeBugBountyPayout Implementation (v0.9.5)",
+    interfaces: ["FRC165", "FIP1967", "FIP120", "FIP115"],
+    deploy_height: 0,
+    code_hash: "c8e0660bc4ede90f850ff7746280727c967d8a4b1a6ec4a3f4fe3df50a3ed20f",
+    code_size: 71971,
+    verified: false,
+    description: "Locked Block-0 FIP-120 FortitudeBugBountyPayout v0.9.5 UUPS logic implementation (pre-mainnet BlockTSA import, post-mainnet anchoring, two-approval payouts, discretionary tips, live GrexieAuthorityRegistry checks).",
+  },
   {
     address: "fort1y58r73t770q4scmjg5mr68p0gdes5qm9xvm8nwxk8cdfu7a6w4eq7a4f3h",
     name: "FortitudeGrantsDAO (FIP-1967 Proxy)",
@@ -236,45 +291,55 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     code_hash: "f851f592883b82a22bc237fed39abac67ae7a15ba48bac93fb49fc0ec565b2f3",
     code_size: 7228,
     verified: false,
-    description: "Canonical Block-0 self-governed FIP-1967 DaoUpgradeProxy receiving all 4 FIP-101 vesting pools (30M FORT) and delegating to FortitudeGrantsDAO (tag40 ABI).",
+    description: "Canonical Block-0 self-governed FIP-1967 DaoUpgradeProxy receiving 27.9M FORT across 4 FIP-101 vesting pools (15M / 6M / 4.9M [70% Pool 3] / 2M) and delegating to FortitudeGrantsDAO (tag40 ABI).",
   },
   {
     address: "fort1rfxt8h372nyfnrt8r80hx9r2t24qhvtjxmst2f5zzm8l0muzx8wq860xnh",
-    name: "FortitudeGrantsDAO Implementation (v0.9.4)",
+    name: "FortitudeGrantsDAO Implementation (v0.9.5)",
     interfaces: ["FIP116", "FIP115", "FIP1967"],
     deploy_height: 0,
-    code_hash: "1fe53cb0a33551ccc118e6f768ac289ccd77f1b6d3bb8350032ce51b6ba3e4bc",
-    code_size: 63078,
+    code_hash: "9d8d394e5be7689b06d2b5e1c95f0be132b4db63555f38043a998269e1f65006",
+    code_size: 129398,
     verified: false,
-    description: "Locked Block-0 FortitudeGrantsDAO v0.9.4 UUPS logic implementation (tag40 contract+chain checksums, Tier 4 upgrade governance, PoP participant registration, capped quorum math, milestone snapshots).",
+    description: "Locked Block-0 FortitudeGrantsDAO v0.9.5 UUPS logic implementation (Protocol V18 128 KiB cap, FIP-120 authority registry & bounty top-up integration, split grants, bounded bootstrap timelock, hardened Tier 4 upgrades, milestone dispute bonds, tag40 ABI).",
+  },
+  {
+    address: "fort1dna0l5eg33frxtcvzlmwfxhju9qlwz55rj25a78pd4fseq9mwlmqtxfjgh",
+    name: "FortitudeLiquidityPool",
+    interfaces: ["FRC165", "FIP119", "FIP115"],
+    deploy_height: 0,
+    code_hash: "eb988468b3f761c4b1d80679e823c2cf080fc22c641125b26f435aa354981f5e",
+    code_size: 35400,
+    verified: false,
+    description: "Canonical Block-0 FIP-119 immutable Genesis Liquidity Pool (500,000 FORT, immediate genesis custody, mandatory 4-field on-chain public disclosure with commit-pinned GitHub rationale SHA3-256 verification).",
   },
   {
     address: "fort1gwf3n5e83anvjfshezm6emh8lvye54acydph3plw5q08v8q6gasqzww66g",
     name: "GrexieAdvisoryPool",
     interfaces: ["FIP101", "FIP115"],
     deploy_height: 0,
-    code_hash: "4fbc134ee7a2b012c5d8d9792fc6b832f69b4233f589303352c91fea0e6941d5",
-    code_size: 25429,
+    code_hash: "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
+    code_size: 26381,
     verified: false,
-    description: "Canonical Block-0 Grexie Advisory Vesting Pool (500K FORT, 0d cliff, 4-year linear, revocable unvested, tag40 admin).",
+    description: "Canonical Block-0 Grexie Advisory Vesting Pool (500K FORT, 0d cliff, 4-year linear, revocable unvested, live GrexieAuthorityRegistry tag40 admin).",
   },
   {
     address: "fort12gnftuytx3x4ktqynkrmavq7chvpa3jpe7ceqwc0lssvcyre5d0s5arcxu",
     name: "GrexieInvestorPool",
     interfaces: ["FIP101", "FIP115"],
     deploy_height: 0,
-    code_hash: "4fbc134ee7a2b012c5d8d9792fc6b832f69b4233f589303352c91fea0e6941d5",
-    code_size: 25429,
+    code_hash: "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
+    code_size: 26381,
     verified: false,
-    description: "Canonical Block-0 Grexie Investor Vesting Pool (1M FORT, 0d cliff, 180-day linear, irrevocable, tag40 admin).",
+    description: "Canonical Block-0 Grexie Investor Vesting Pool (1M FORT, 0d cliff, 180-day linear, irrevocable, live GrexieAuthorityRegistry tag40 admin).",
   },
   {
     address: "fort139vp02lu2tqs500pp4z4u370rkf009u8ep07nnez785r0hjzpzwqjuggce",
     name: "Pool 1 — Ecosystem Development Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable FIP-101 20-year linear vesting contract (15M FORT) feeding Grants DAO Pool 1.",
   },
@@ -283,8 +348,8 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Pool 2 — Community Adoption Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable FIP-101 20-year linear vesting contract (6M FORT) feeding Grants DAO Pool 2.",
   },
@@ -293,18 +358,18 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Pool 3 — Security & Audits Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
-    description: "Immutable FIP-101 20-year linear vesting contract (7M FORT) feeding Grants DAO Pool 3.",
+    description: "Immutable FIP-101 20-year linear vesting contract (7M FORT): host-enforced 70% / 4.9M DAO Security & Audits + 30% / 2.1M FIP-120 Bug Bounty.",
   },
   {
     address: "fort194f9z8dhxhse8qywg355cxfztdcnxqqr5lu9dpdl9nudffn4t9ns7zhdg8",
     name: "Pool 4 — Sponsored Tx Pool Vesting",
     interfaces: ["FIP101", "FIP103"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable FIP-101/FIP-103 20-year linear vesting contract (2M FORT) for non-extractable gas sponsorship.",
   },
@@ -313,10 +378,10 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Grexie Development Treasury Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
-    description: "Immutable FIP-101 10-year linear vesting contract (8.5M FORT) for Grexie core development.",
+    description: "Immutable FIP-101 vesting contract: 8.0M FORT (350K Block-0 + 7.65M 10y linear) for Grexie core development.",
   },
   {
     address: "fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0",
@@ -334,9 +399,49 @@ export const MARANAIA_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
 ];
 
 /**
- * Deterministic Mainnet (Chain 4134, Protocol V17 / v0.9.4) genesis policy contracts.
+ * Deterministic Mainnet (Chain 4134, Protocol V18 / v0.9.5) genesis policy contracts.
  */
 export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
+  {
+    address: "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c",
+    name: "GrexieAuthorityRegistryProxy",
+    interfaces: ["FRC165", "FIP1967"],
+    deploy_height: 0,
+    code_hash: "ad3dbbccbde3047af0e862e7e1fe9e9803e0b2695572c13d34e1a3d1079515bc",
+    code_size: 7165,
+    verified: false,
+    description: "Canonical Mainnet Block-0 GrexieAuthorityRegistryProxy managing live operational keys across all 6 Grexie-privileged genesis surfaces, Role 0 Dev Treasury destination (slot 0), and hardware-backed native tag40 recovery multisig (1-of-3 normal / 2-of-3 emergency).",
+  },
+  {
+    address: "fort1dmhsazg9t3hau5z5tdea0z3r7ewrnkfrg3lz0xw4pv0p2q4skyps4zc4d3",
+    name: "GrexieAuthorityRegistry Implementation (v0.9.5)",
+    interfaces: ["FRC165", "FIP1967"],
+    deploy_height: 0,
+    code_hash: "8f87dcfb5bb3458775bf46404f094bfe8a15ba3e6f71f3e4d4961e588edaffe7",
+    code_size: 43750,
+    verified: false,
+    description: "Locked Mainnet Block-0 GrexieAuthorityRegistry v0.9.5 UUPS logic implementation (tag40 recovery multisig, ML-DSA-65 recovery quorum, Role 0 slot-0 destination).",
+  },
+  {
+    address: "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96",
+    name: "FortitudeBugBountyProxy",
+    interfaces: ["FRC165", "FIP1967", "FIP120", "FIP115"],
+    deploy_height: 0,
+    code_hash: "01cfa40c12ec35e64f41ec06f5166e70335bf129682194cab989d60c3a8a32ae",
+    code_size: 7165,
+    verified: false,
+    description: "Canonical Mainnet Block-0 FIP-120 FortitudeBugBountyProxy receiving host-enforced 30% of Pool 3 (2.1M FORT lifetime: 210K genesis = 105K pre-mainnet + 105K post-mainnet, 94.5K/yr post-mainnet) with two-approval payouts, Merkle-anchored reports, and FIP-119 disclosures.",
+  },
+  {
+    address: "fort16eyvwl9lhvmdnl4ztjfj2qa6yjg925yednuhh45t95nlntqd533q5d6dfz",
+    name: "FortitudeBugBountyPayout Implementation (v0.9.5)",
+    interfaces: ["FRC165", "FIP1967", "FIP120", "FIP115"],
+    deploy_height: 0,
+    code_hash: "c8e0660bc4ede90f850ff7746280727c967d8a4b1a6ec4a3f4fe3df50a3ed20f",
+    code_size: 71971,
+    verified: false,
+    description: "Locked Mainnet Block-0 FIP-120 FortitudeBugBountyPayout v0.9.5 UUPS logic implementation (pre-mainnet BlockTSA import, post-mainnet anchoring, two-approval payouts, discretionary tips, live GrexieAuthorityRegistry checks).",
+  },
   {
     address: "fort1sngsy2vfvywy290mjtsdcps6nmatn96hjk8rasw3lj8gfw75vngsxdwlcg",
     name: "FortitudeGrantsDAO (FIP-1967 Proxy)",
@@ -345,45 +450,55 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     code_hash: "f851f592883b82a22bc237fed39abac67ae7a15ba48bac93fb49fc0ec565b2f3",
     code_size: 7228,
     verified: false,
-    description: "Canonical Mainnet Block-0 self-governed FIP-1967 DaoUpgradeProxy receiving all 4 FIP-101 vesting pools (30M FORT).",
+    description: "Canonical Mainnet Block-0 self-governed FIP-1967 DaoUpgradeProxy receiving 27.9M FORT across 4 FIP-101 vesting pools (15M / 6M / 4.9M [70% Pool 3] / 2M).",
   },
   {
     address: "fort15ku2msl3yy6dyt2735ncq5jenc973fdc22pmru4jzplkutfx9vxqxaes09",
-    name: "FortitudeGrantsDAO Implementation (v0.9.4)",
+    name: "FortitudeGrantsDAO Implementation (v0.9.5)",
     interfaces: ["FIP116", "FIP115", "FIP1967"],
     deploy_height: 0,
-    code_hash: "1fe53cb0a33551ccc118e6f768ac289ccd77f1b6d3bb8350032ce51b6ba3e4bc",
-    code_size: 63078,
+    code_hash: "9d8d394e5be7689b06d2b5e1c95f0be132b4db63555f38043a998269e1f65006",
+    code_size: 129398,
     verified: false,
-    description: "Locked Mainnet Block-0 FortitudeGrantsDAO v0.9.4 UUPS logic implementation (tag40 ABI).",
+    description: "Locked Mainnet Block-0 FortitudeGrantsDAO v0.9.5 UUPS logic implementation (Protocol V18 128 KiB cap, FIP-120 authority registry & bounty top-up integration, split grants, bounded bootstrap timelock, hardened Tier 4 upgrades, milestone dispute bonds, tag40 ABI).",
+  },
+  {
+    address: "fort1tmu5mxja8grslgllewr44qfrep3jqdjmyzx64q7y4cpvrua24jtq4yvspe",
+    name: "FortitudeLiquidityPool",
+    interfaces: ["FRC165", "FIP119", "FIP115"],
+    deploy_height: 0,
+    code_hash: "eb988468b3f761c4b1d80679e823c2cf080fc22c641125b26f435aa354981f5e",
+    code_size: 35400,
+    verified: false,
+    description: "Canonical Mainnet Block-0 FIP-119 immutable Genesis Liquidity Pool (500,000 FORT, immediate genesis custody, mandatory 4-field on-chain public disclosure with commit-pinned GitHub rationale SHA3-256 verification).",
   },
   {
     address: "fort1cv77rm0pape4vwwkzjusz9mxdk2hkmkgjzvaxzgqnrj2y8543pgs4l68x3",
     name: "GrexieAdvisoryPool",
     interfaces: ["FIP101", "FIP115"],
     deploy_height: 0,
-    code_hash: "4fbc134ee7a2b012c5d8d9792fc6b832f69b4233f589303352c91fea0e6941d5",
-    code_size: 25429,
+    code_hash: "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
+    code_size: 26381,
     verified: false,
-    description: "Canonical Mainnet Block-0 Grexie Advisory Vesting Pool (500K FORT, 0d cliff, 4-year linear, revocable unvested).",
+    description: "Canonical Mainnet Block-0 Grexie Advisory Vesting Pool (500K FORT, 30d cliff, 4-year linear, revocable unvested, live GrexieAuthorityRegistry tag40 admin).",
   },
   {
     address: "fort1ayt4g8ulcshgwjjwnm8r6az9ztjk5tsv8py2aaqz3967zk2j29us8rdghv",
     name: "GrexieInvestorPool",
     interfaces: ["FIP101", "FIP115"],
     deploy_height: 0,
-    code_hash: "4fbc134ee7a2b012c5d8d9792fc6b832f69b4233f589303352c91fea0e6941d5",
-    code_size: 25429,
+    code_hash: "0b9b7b1b6361832ff0497d22af0299a35163c0c177f8b6fbf8151f67b95999ba",
+    code_size: 26381,
     verified: false,
-    description: "Canonical Mainnet Block-0 Grexie Investor Vesting Pool (1M FORT, 0d cliff, 180-day linear, irrevocable).",
+    description: "Canonical Mainnet Block-0 Grexie Investor Vesting Pool (1M FORT, 30d cliff, 180-day linear, irrevocable, live GrexieAuthorityRegistry tag40 admin).",
   },
   {
     address: "fort137tlhw0lxxzszpd5m9ct4waxd5xg542k89h45elq2wjdtacdnfds2a7te6",
     name: "Pool 1 — Ecosystem Development Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable Mainnet FIP-101 20-year linear vesting contract (15M FORT) feeding Grants DAO Pool 1.",
   },
@@ -392,8 +507,8 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Pool 2 — Community Adoption Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable Mainnet FIP-101 20-year linear vesting contract (6M FORT) feeding Grants DAO Pool 2.",
   },
@@ -402,18 +517,18 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Pool 3 — Security & Audits Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
-    description: "Immutable Mainnet FIP-101 20-year linear vesting contract (7M FORT) feeding Grants DAO Pool 3.",
+    description: "Immutable Mainnet FIP-101 20-year linear vesting contract (7M FORT): host-enforced 70% / 4.9M DAO Security & Audits + 30% / 2.1M FIP-120 Bug Bounty.",
   },
   {
     address: "fort15yesn88vdnf46tszddvdr3f0naxp8c9dshag03ndt60j2x397jyqltuxp6",
     name: "Pool 4 — Sponsored Tx Pool Vesting",
     interfaces: ["FIP101", "FIP103"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
     description: "Immutable Mainnet FIP-101/FIP-103 20-year linear vesting contract (2M FORT) for non-extractable gas sponsorship.",
   },
@@ -422,15 +537,51 @@ export const MAINNET_KNOWN_CONTRACTS: readonly SeedContractInfo[] = [
     name: "Grexie Development Treasury Vesting",
     interfaces: ["FIP101"],
     deploy_height: 0,
-    code_hash: "a057d6693fb74537953e2fa48107ee7f1b8d720239028d6380a8a0dbbd6b0697",
-    code_size: 9511,
+    code_hash: "5c9dc91d7d203b3e6e0ce76c962610d0ee1850c7821dff6a96dedf562d4358bb",
+    code_size: 9532,
     verified: false,
-    description: "Immutable Mainnet FIP-101 10-year linear vesting contract (8.5M FORT) for Grexie core development.",
+    description: "Immutable Mainnet FIP-101 vesting contract: 8.0M FORT (350K Block-0 + 7.65M 10y linear) for Grexie core development.",
   },
 ];
 
 export function knownContractsForChain(chainId: ChainId): readonly SeedContractInfo[] {
   return chainId === 4134 ? MAINNET_KNOWN_CONTRACTS : MARANAIA_KNOWN_CONTRACTS;
+}
+
+export function isLiquidityPoolAddress(address: string, chainId?: ChainId): boolean {
+  const norm = address.trim().toLowerCase();
+  if (!norm) return false;
+  if (chainId !== undefined) {
+    return NETWORKS[chainId].liquidityPoolAddress.toLowerCase() === norm;
+  }
+  return (
+    NETWORKS[4314].liquidityPoolAddress.toLowerCase() === norm ||
+    NETWORKS[4134].liquidityPoolAddress.toLowerCase() === norm
+  );
+}
+
+export function isBugBountyAddress(address: string, chainId?: ChainId): boolean {
+  const norm = address.trim().toLowerCase();
+  if (!norm) return false;
+  if (chainId !== undefined) {
+    return NETWORKS[chainId].bugBountyAddress.toLowerCase() === norm;
+  }
+  return (
+    NETWORKS[4314].bugBountyAddress.toLowerCase() === norm ||
+    NETWORKS[4134].bugBountyAddress.toLowerCase() === norm
+  );
+}
+
+export function isAuthorityRegistryAddress(address: string, chainId?: ChainId): boolean {
+  const norm = address.trim().toLowerCase();
+  if (!norm) return false;
+  if (chainId !== undefined) {
+    return NETWORKS[chainId].authorityRegistryAddress.toLowerCase() === norm;
+  }
+  return (
+    NETWORKS[4314].authorityRegistryAddress.toLowerCase() === norm ||
+    NETWORKS[4134].authorityRegistryAddress.toLowerCase() === norm
+  );
 }
 
 export function findKnownContract(address: string, chainId?: ChainId): SeedContractInfo | undefined {

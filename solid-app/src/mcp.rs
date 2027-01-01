@@ -216,7 +216,7 @@ pub fn tools_list() -> Value {
                 "properties": {
                     "chain_id": { "type": "integer", "enum": [4314, 4134], "default": 4314 },
                     "address": { "type": "string", "description": "Deployed Bech32m fort1... contract address" },
-                    "forc_version": { "type": "string", "default": "v0.9.4" },
+                    "forc_version": { "type": "string", "default": "v0.9.5" },
                     "storage_target": { "type": "string", "enum": ["slots", "legacy"], "default": "slots" },
                     "entry_file": { "type": "string", "description": "Entry .for path inside `files`" },
                     "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of relative .for paths to source code strings" },
@@ -2253,7 +2253,7 @@ When the user uses **Honeypot (`https://honeypot.grexie.com`)**, follow this zer
    - **Contract Event Logs (`fortscan_get_contract_logs` / `GET /api/v1/contracts/{address}/logs`):** Paginates RPC `/logs` (within the 1,000-block window) so wallets and indexers can rebuild FRC-34 and `ShieldedAssetVault` Merkle trees.
 3. **Present the Honeypot link to the user** so they can inspect the verified `SHA3-256` `code_hash`, estimated shielded FORT fee, and network inside Honeypot and **authorize & broadcast with their Passkey**.
 4. **Poll `fortscan_get_deploy_intent(intent_id)`** once the user confirms — this returns `status: "deployed"`, `tx_hash`, `contract_address`, `tx_url`, and `contract_url`.
-5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `external shielded` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 64 KiB contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
+5. **Verify the contract source & L2 circuits on Fortscan** via MCP `fortscan_verify_contract` (pass `files`, `entry_file`, `deploy_intent_id` — or `compiled_wasm_base64` / `code_hash` — `abi`, `layout`, and for contracts with `external shielded` functions pass `l2_circuits` from `forc build --circuits Contract.circuits.json`; passing `deploy_intent_id` reuses the staged WASM bytecode & SHA3-256 hash so even 128 KiB Protocol V18 contracts with large ABIs + multiple L2 circuits validate every circuit's `verifier_id_hex` well inside the per-request fuel budget) — or via `POST https://fortscan.grexie.com/api/v1/verify` using a temporary key from `fortscan_create_temp_api_key`.
 
 ### Alternative: Headless REST Verification (`POST /api/v1/verify`)
 

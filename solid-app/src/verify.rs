@@ -25,8 +25,11 @@ use std::collections::BTreeMap;
 
 const MAX_VERIFY_FILES: usize = 64;
 const MAX_VERIFY_SOURCE_BYTES: usize = 1_500_000;
+/// Protocol V18 (`v0.9.5`) consensus contract component deployment ceiling (`128 KiB`).
+pub const MAX_DEPLOY_CODE_BYTES_V18: usize = 131_072;
+/// Maximum raw uploaded artifact size (accommodates `128 KiB` V18 WASI component + `.solid` envelope).
 const MAX_COMPILED_ARTIFACT_BYTES: usize = 256 * 1024;
-const DEFAULT_FORC_VERSION: &str = "v0.9.4";
+const DEFAULT_FORC_VERSION: &str = "v0.9.5";
 
 fn now_iso_utc() -> String {
     let secs = db::now_epoch_s();
@@ -1837,6 +1840,18 @@ pub(crate) fn verify_and_publish_parsed(
             );
         }
     };
+    if component_bytes.len() > MAX_DEPLOY_CODE_BYTES_V18 {
+        return (
+            400,
+            json!({
+                "verified": false,
+                "error": format!(
+                    "Compiled component bytecode ({} bytes) exceeds Protocol V18 128 KiB ({MAX_DEPLOY_CODE_BYTES_V18} bytes) cap.",
+                    component_bytes.len()
+                )
+            }),
+        );
+    }
     let computed_sha3_hash = sha3_256_hex(component_bytes);
     let computed_code_size = component_bytes.len() as u64;
 

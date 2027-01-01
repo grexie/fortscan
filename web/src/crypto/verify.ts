@@ -25,6 +25,38 @@ export const MAX_SUPPLY_CAP = 100_000_000n * FORT_BASE;
 export const GENESIS_VESTING_CAP = 40_000_000n * FORT_BASE;
 export const REWARDS_POOL_CAP = 60_000_000n * FORT_BASE;
 
+/** Role 0 Grexie Development Treasury 10y vesting cap (`8,000,000 FORT`). */
+export const ROLE0_GREXIE_DEV_CAP = 8_000_000n * FORT_BASE;
+/** Explicit Block-0 genesis release for Role 0 Grexie Development Treasury (`350,000 FORT`, NOT `cap / 10`). */
+export const ROLE0_INITIAL_RELEASE_FORT = 350_000n * FORT_BASE;
+/** Immutable Block-0 `FIP-119` Genesis Liquidity Pool cap (`500,000 FORT`, immediate at genesis). */
+export const LIQUIDITY_POOL_CAP = 500_000n * FORT_BASE;
+/** Immutable Block-0 Grexie Advisory Pool cap (`500,000 FORT`). */
+export const ADVISORY_POOL_CAP = 500_000n * FORT_BASE;
+/** Immutable Block-0 Grexie Investor Pool cap (`1,000,000 FORT`). */
+export const INVESTOR_POOL_CAP = 1_000_000n * FORT_BASE;
+/** Combined Block-0 Grexie custody pools (`500K Liquidity + 500K Advisory + 1M Investor = 2,000,000 FORT`). */
+export const GREXIE_POOLS_TOTAL_CAP =
+  LIQUIDITY_POOL_CAP + ADVISORY_POOL_CAP + INVESTOR_POOL_CAP;
+/** Block-0 `SupplySnapshot.grexie_treasury_emitted` (`350K Dev + 2M Grexie pools = 2,350,000 FORT`). */
+export const GREXIE_GENESIS_EMITTED_FORT =
+  ROLE0_INITIAL_RELEASE_FORT + GREXIE_POOLS_TOTAL_CAP;
+/** Total Block-0 genesis float (`2.79M DAO + 210K FIP-120 Bug Bounty + 350K Dev + 500K FIP-119 Liquidity = 3,850,000 FORT`). */
+export const GENESIS_FLOAT_FORT = 3_850_000n * FORT_BASE;
+/** Grants DAO lifetime custody after Pool 3 host-enforced 70/30 split (`15M + 6M + 4.9M + 2M = 27,900,000 FORT`). */
+export const DAO_TOTAL_CAP = 27_900_000n * FORT_BASE;
+/** Grants DAO Block-0 genesis release (`1.5M + 600K + 490K + 200K = 2,790,000 FORT`). */
+export const DAO_GENESIS_UNLOCK_FORT = 2_790_000n * FORT_BASE;
+/** Pool 3 Grants DAO Security & Audits 70% share (`4,900,000 FORT` lifetime, `490,000 FORT` genesis). */
+export const DAO_POOL3_AUDITS_CAP = 4_900_000n * FORT_BASE;
+export const DAO_POOL3_AUDITS_GENESIS_FORT = 490_000n * FORT_BASE;
+/** Pool 3 FIP-120 Bug Bounty 30% share (`2,100,000 FORT` lifetime, `210,000 FORT` genesis = `105K` pre-mainnet + `105K` post-mainnet, `94.5K/yr` post-mainnet). */
+export const BUG_BOUNTY_CAP = 2_100_000n * FORT_BASE;
+export const BUG_BOUNTY_GENESIS_FORT = 210_000n * FORT_BASE;
+export const BUG_BOUNTY_PRE_MAINNET_GENESIS_FORT = 105_000n * FORT_BASE;
+export const BUG_BOUNTY_POST_MAINNET_GENESIS_FORT = 105_000n * FORT_BASE;
+export const BUG_BOUNTY_ANNUAL_LINEAR_FORT = 94_500n * FORT_BASE;
+
 export const PROTOCOL_VERSION_V10_BFT = 10;
 export const PROTOCOL_VERSION_V11_GENESIS_ECON = 11;
 export const PROTOCOL_VERSION_V13_080 = 13;
@@ -32,6 +64,7 @@ export const PROTOCOL_VERSION_V14_083 = 14;
 export const PROTOCOL_VERSION_V15_088 = 15;
 export const PROTOCOL_VERSION_V16_089 = 16;
 export const PROTOCOL_VERSION_V17_090 = 17;
+export const PROTOCOL_VERSION_V18_095 = 18;
 
 export const MARANAIA_TRUSTED_VALIDATORS: readonly string[] = [
   "fort1gx2thk34x9a55pddp5j4jqs38knz4wd2n48me3lapwax39t9wz8s4gnkd3",
@@ -457,7 +490,7 @@ export function verifySupplySnapshotClientSide(
       detail: "total_emitted + pending <= 100,000,000 FORT",
     },
     {
-      label: "40M Genesis Vesting Cap (10M Grexie + 30M DAO)",
+      label: "40M Genesis Cap (10M Grexie Split + 30M DAO)",
       passed:
         (isLegacyPrefunded ? g <= GENESIS_VESTING_CAP : g + treasuryVested <= GENESIS_VESTING_CAP) &&
         grx <= 10_000_000n * FORT_BASE &&
@@ -465,7 +498,8 @@ export function verifySupplySnapshotClientSide(
         com <= 6_000_000n * FORT_BASE &&
         sec <= 7_000_000n * FORT_BASE &&
         sponsored <= 2_000_000n * FORT_BASE,
-      detail: "Grexie (10M, 10y) + 4 ring-fenced FIP-116 DAO pools (15M / 6M / 7M / 2M, 20y)",
+      detail:
+        "Grexie 10M (8M Dev 10y [350K Block-0 + 7.65M linear] + 500K FIP-119 Liquidity + 500K Advisory + 1M Investor) + 4 ring-fenced FIP-116 DAO pools (15M / 6M / 7M / 2M, 20y)",
     },
     {
       label: "60M Five-Pillar Rewards Pool Cap",
@@ -523,6 +557,7 @@ export interface Fip101VestingPoolSpec {
   horizonYears: 10 | 20;
   termMs: bigint;
   cap: bigint;
+  initialUnlock: bigint;
 }
 
 export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
@@ -532,7 +567,8 @@ export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
     label: "Grexie Development Treasury",
     horizonYears: 10,
     termMs: VESTING_TERM_10Y_MS,
-    cap: 10_000_000n * FORT_BASE,
+    cap: ROLE0_GREXIE_DEV_CAP,
+    initialUnlock: ROLE0_INITIAL_RELEASE_FORT,
   },
   {
     role: 1,
@@ -541,6 +577,7 @@ export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
     horizonYears: 20,
     termMs: VESTING_TERM_20Y_MS,
     cap: 15_000_000n * FORT_BASE,
+    initialUnlock: 1_500_000n * FORT_BASE,
   },
   {
     role: 2,
@@ -549,6 +586,7 @@ export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
     horizonYears: 20,
     termMs: VESTING_TERM_20Y_MS,
     cap: 6_000_000n * FORT_BASE,
+    initialUnlock: 600_000n * FORT_BASE,
   },
   {
     role: 3,
@@ -557,6 +595,7 @@ export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
     horizonYears: 20,
     termMs: VESTING_TERM_20Y_MS,
     cap: 7_000_000n * FORT_BASE,
+    initialUnlock: 700_000n * FORT_BASE,
   },
   {
     role: 4,
@@ -565,6 +604,44 @@ export const FIP101_VESTING_POOLS: readonly Fip101VestingPoolSpec[] = [
     horizonYears: 20,
     termMs: VESTING_TERM_20Y_MS,
     cap: 2_000_000n * FORT_BASE,
+    initialUnlock: 200_000n * FORT_BASE,
+  },
+];
+
+export type GrexieCustodyPoolKey =
+  | "grexie_liquidity_pool"
+  | "grexie_advisory_pool"
+  | "grexie_investor_pool";
+
+export interface GrexieCustodyPoolSpec {
+  key: GrexieCustodyPoolKey;
+  label: string;
+  scheduleLabel: string;
+  cap: bigint;
+  immediateGenesisUnlock: boolean;
+}
+
+export const GREXIE_CUSTODY_POOLS: readonly GrexieCustodyPoolSpec[] = [
+  {
+    key: "grexie_liquidity_pool",
+    label: "Grexie Genesis Liquidity Pool (FIP-119)",
+    scheduleLabel: "Immediate · Public Disclosure",
+    cap: LIQUIDITY_POOL_CAP,
+    immediateGenesisUnlock: true,
+  },
+  {
+    key: "grexie_advisory_pool",
+    label: "Grexie Advisory Pool",
+    scheduleLabel: "4y linear · 30d Mainnet / 0d Maranaia cliff",
+    cap: ADVISORY_POOL_CAP,
+    immediateGenesisUnlock: false,
+  },
+  {
+    key: "grexie_investor_pool",
+    label: "Grexie Investor Pool",
+    scheduleLabel: "180d linear · 30d Mainnet / 0d Maranaia cliff",
+    cap: INVESTOR_POOL_CAP,
+    immediateGenesisUnlock: false,
   },
 ];
 
@@ -589,22 +666,26 @@ export function parseFip101ConfigGenesisMs(valueHex: string | null | undefined):
 }
 
 /**
- * Exact integer FIP-101 / FIP-116 cumulative vested entitlement matching
+ * Exact integer FIP-101 / FIP-116 / FIP-119 cumulative vested entitlement matching
  * `crates/fort-state/src/vesting.rs::vested` bit-for-bit:
- *   10% initial tranche at genesis + 90% linear over `termMs` (clamped at `termMs`).
+ * - Role 0 (`grexie_treasury`, `8M` cap): explicit `350,000 FORT` initial unlock at genesis +
+ *   `7,650,000 FORT` linear over `10y` (`4,175,000 FORT` @ 5y, `8,000,000 FORT` @ 10y).
+ * - Roles 1..4 (DAO pools): `cap / 10` (10%) initial unlock at genesis + 90% linear over `20y`.
  */
 export function computeFip101PoolVestedAt(
   cap: bigint,
   genesisMs: number | bigint,
   blockTimestampMs: number | bigint,
-  termMs: bigint
+  termMs: bigint,
+  initialUnlock?: bigint
 ): bigint {
   const g = BigInt(Math.trunc(Number(genesisMs)));
   const t = BigInt(Math.trunc(Number(blockTimestampMs)));
   if (t < g || termMs <= 0n) return 0n;
   const elapsedRaw = t - g;
   const elapsed = elapsedRaw > termMs ? termMs : elapsedRaw;
-  const initial = cap / 10n;
+  const rawInitial = initialUnlock !== undefined ? initialUnlock : cap / 10n;
+  const initial = rawInitial > cap ? cap : rawInitial;
   return initial + ((cap - initial) * elapsed) / termMs;
 }
 
@@ -624,36 +705,104 @@ export interface VestingPoolBreakdown {
   lockedUnvested: bigint;
 }
 
+export interface GrexieCustodyPoolBreakdown {
+  key: GrexieCustodyPoolKey;
+  label: string;
+  scheduleLabel: string;
+  cap: bigint;
+  /** Live FIP-115 custody balance currently held by this contract (`GET /supply`). */
+  custody: bigint;
+  /** Net FORT released / disbursed out of custody (`max(0, cap - custody)`). */
+  claimed: bigint;
+  /** Unlocked / vested principal (`cap` for immediate Liquidity Pool; `claimed` for Advisory/Investor). */
+  vested: bigint;
+  /** Unlocked FORT currently available inside contract custody (`vested - claimed`). */
+  unclaimedVested: bigint;
+  /** Strictly locked principal still in vesting custody (`cap - vested`). */
+  lockedUnvested: bigint;
+  immediateGenesisUnlock: boolean;
+}
+
+export interface Pool3HostSplitBreakdown {
+  /** 70% share -> Fortitude Grants DAO Security & Audits (4.9M lifetime, 490K genesis). */
+  daoAudits: {
+    cap: bigint;
+    claimed: bigint;
+    vested: bigint;
+    unclaimedVested: bigint;
+    lockedUnvested: bigint;
+  };
+  /** 30% share -> FIP-120 FortitudeBugBountyProxy (2.1M lifetime, 210K genesis = 105K pre + 105K post, 94.5K/yr). */
+  bugBounty: {
+    cap: bigint;
+    claimed: bigint;
+    vested: bigint;
+    unclaimedVested: bigint;
+    lockedUnvested: bigint;
+    custody: bigint;
+    preMainnetCustody: bigint;
+    postMainnetCustody: bigint;
+  };
+}
+
 export interface VestedSupplyScheduleOpts {
   vestingGenesisMs?: number | null;
   blockTimestampMs?: number | null;
+  liquidityPoolCustody?: string | bigint | null;
+  advisoryPoolCustody?: string | bigint | null;
+  investorPoolCustody?: string | bigint | null;
+  bugBountyCustody?: string | bigint | null;
+  preMainnetBountyCustody?: string | bigint | null;
+  postMainnetBountyCustody?: string | bigint | null;
 }
 
 export interface VestedSupplyBreakdown {
-  /** Sum of claimed/released genesis vesting across all 5 pools (`*_emitted`). */
+  /** Sum of claimed/released genesis allocations outside contract custody across all 8 accounts. */
   treasuryClaimed: bigint;
-  /** Sum of already-vested, unlocked, claimable-now genesis vesting still sitting in the 5 contracts. */
+  /** Sum of already-vested, unlocked, claimable-now genesis vesting + available Liquidity Pool custody. */
   treasuryUnclaimedVested: bigint;
-  /** Total vested (not time-locked) genesis allocation (`treasuryClaimed + treasuryUnclaimedVested`). */
+  /** Total vested / unlocked genesis allocation (`treasuryClaimed + treasuryUnclaimedVested`). */
   treasuryVested: bigint;
   validatorRewards: bigint;
   totalBurns: bigint;
-  /** On-chain claimed/emitted supply net of burns (`treasuryClaimed + validatorRewards - totalBurns`). */
+  /** On-chain claimed/released supply outside custody net of burns (`treasuryClaimed + validatorRewards - totalBurns`). */
   claimedCirculating: bigint;
   /** Total vested circulating supply net of burns (`treasuryVested + validatorRewards - totalBurns`). */
   circulatingVested: bigint;
   /** Strictly time-locked unvested genesis principal (`scheduleCap - treasuryVested`). */
   lockedUnvested: bigint;
+  /** Live FIP-115 custody balances of the 3 immutable Block-0 Grexie pools (`GET /supply`). */
+  liquidityPoolCustody: bigint;
+  advisoryPoolCustody: bigint;
+  investorPoolCustody: bigint;
+  /** Live FIP-120 Bug Bounty custody (`GET /supply`: total, pre-mainnet bucket, post-mainnet bucket). */
+  bugBountyCustody: bigint;
+  preMainnetBountyCustody: bigint;
+  postMainnetBountyCustody: bigint;
+  /** Exact Protocol V18 Pool 3 host-enforced 70% DAO Audits / 30% FIP-120 Bug Bounty split. */
+  pool3Split: Pool3HostSplitBreakdown;
   /** Whether the consensus vesting schedule at `(vestingGenesisMs, blockTimestampMs)` was applied. */
   scheduleApplied: boolean;
-  /** Per-pool breakdown across all 5 FIP-101 / FIP-116 immutable vesting contracts. */
+  /** Per-pool breakdown across the 5 FIP-101 / FIP-116 linear vesting contracts. */
   pools: VestingPoolBreakdown[];
+  /** Per-pool breakdown across the 3 immutable Block-0 Grexie custody pools (Liquidity / Advisory / Investor). */
+  grexiePools: GrexieCustodyPoolBreakdown[];
+}
+
+function parseOptionalBigInt(v: string | bigint | null | undefined): bigint | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  try {
+    return typeof v === "bigint" ? v : BigInt(v);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Separates total vested circulating supply (both already claimed on-chain AND already unlocked
- * / no longer time-locked in the 5 immutable FIP-101/FIP-116 vesting contracts) from strictly
- * time-locked unvested genesis principal.
+ * Separates total vested circulating supply (claimed on-chain + unlocked releasable vesting +
+ * immediate FIP-119 Liquidity Pool) from strictly time-locked unvested genesis principal across
+ * all 8 genesis accounts (5 linear vesting contracts + 3 Block-0 Grexie custody pools = 40M FORT,
+ * 3,850,000 FORT genesis float).
  */
 export function computeVestedSupplyBreakdown(
   snap?: SupplySnapshotJson | null,
@@ -670,6 +819,37 @@ export function computeVestedSupplyBreakdown(
     unclaimedVested: 0n,
     lockedUnvested: p.cap,
   }));
+  const emptyGrexiePools: GrexieCustodyPoolBreakdown[] = GREXIE_CUSTODY_POOLS.map((p) => ({
+    key: p.key,
+    label: p.label,
+    scheduleLabel: p.scheduleLabel,
+    cap: p.cap,
+    custody: p.cap,
+    claimed: 0n,
+    vested: p.immediateGenesisUnlock ? p.cap : 0n,
+    unclaimedVested: p.immediateGenesisUnlock ? p.cap : 0n,
+    lockedUnvested: p.immediateGenesisUnlock ? 0n : p.cap,
+    immediateGenesisUnlock: p.immediateGenesisUnlock,
+  }));
+  const emptyPool3Split: Pool3HostSplitBreakdown = {
+    daoAudits: {
+      cap: DAO_POOL3_AUDITS_CAP,
+      claimed: 0n,
+      vested: 0n,
+      unclaimedVested: 0n,
+      lockedUnvested: DAO_POOL3_AUDITS_CAP,
+    },
+    bugBounty: {
+      cap: BUG_BOUNTY_CAP,
+      claimed: 0n,
+      vested: 0n,
+      unclaimedVested: 0n,
+      lockedUnvested: BUG_BOUNTY_CAP,
+      custody: 0n,
+      preMainnetCustody: 0n,
+      postMainnetCustody: 0n,
+    },
+  };
   if (!snap) {
     return {
       treasuryClaimed: 0n,
@@ -680,13 +860,39 @@ export function computeVestedSupplyBreakdown(
       claimedCirculating: 0n,
       circulatingVested: 0n,
       lockedUnvested: 0n,
+      liquidityPoolCustody: 0n,
+      advisoryPoolCustody: 0n,
+      investorPoolCustody: 0n,
+      bugBountyCustody: 0n,
+      preMainnetBountyCustody: 0n,
+      postMainnetBountyCustody: 0n,
+      pool3Split: emptyPool3Split,
       scheduleApplied: false,
       pools: emptyPools,
+      grexiePools: emptyGrexiePools,
     };
   }
 
+  const liqOpt = parseOptionalBigInt(scheduleOpts?.liquidityPoolCustody);
+  const advOpt = parseOptionalBigInt(scheduleOpts?.advisoryPoolCustody);
+  const invOpt = parseOptionalBigInt(scheduleOpts?.investorPoolCustody);
+  const hasPoolCustodyFields =
+    liqOpt !== undefined || advOpt !== undefined || invOpt !== undefined;
+
+  const rawGrxEmitted = BigInt(snap.grexie_treasury_emitted || "0");
+  // In v0.9.5, `grexie_treasury_emitted` includes Block-0 funding of the 3 Grexie custody pools (2M FORT)
+  // plus Role 0 linear releases (350K at genesis + 7.65M over 10y -> 10M lifetime).
+  const role0ClaimedRaw =
+    hasPoolCustodyFields || rawGrxEmitted >= GREXIE_POOLS_TOTAL_CAP
+      ? rawGrxEmitted > GREXIE_POOLS_TOTAL_CAP
+        ? rawGrxEmitted - GREXIE_POOLS_TOTAL_CAP
+        : 0n
+      : rawGrxEmitted;
+  const role0Claimed =
+    role0ClaimedRaw > ROLE0_GREXIE_DEV_CAP ? ROLE0_GREXIE_DEV_CAP : role0ClaimedRaw;
+
   const claimedByPool: Record<VestingPoolKey, bigint> = {
-    grexie_treasury: BigInt(snap.grexie_treasury_emitted || "0"),
+    grexie_treasury: role0Claimed,
     ecosystem_grants: BigInt(snap.ecosystem_grants_emitted || "0"),
     community_adoption: BigInt(snap.community_adoption_emitted || "0"),
     security_research: BigInt(snap.security_research_emitted || "0"),
@@ -706,9 +912,9 @@ export function computeVestedSupplyBreakdown(
   let treasuryClaimed = 0n;
   let treasuryVested = 0n;
   const pools: VestingPoolBreakdown[] = FIP101_VESTING_POOLS.map((p) => {
-    const claimed = claimedByPool[p.key];
+    const claimed = claimedByPool[p.key] > p.cap ? p.cap : claimedByPool[p.key];
     const scheduled = hasSchedule
-      ? computeFip101PoolVestedAt(p.cap, genesisMs!, blockMs!, p.termMs)
+      ? computeFip101PoolVestedAt(p.cap, genesisMs!, blockMs!, p.termMs, p.initialUnlock)
       : claimed;
     const vestedClamped = scheduled > p.cap ? p.cap : scheduled;
     const vested = claimed > vestedClamped ? claimed : vestedClamped;
@@ -726,6 +932,74 @@ export function computeVestedSupplyBreakdown(
       vested,
       unclaimedVested,
       lockedUnvested,
+    };
+  });
+
+  const liquidityPoolCustody = liqOpt ?? LIQUIDITY_POOL_CAP;
+  const advisoryPoolCustody = advOpt ?? ADVISORY_POOL_CAP;
+  const investorPoolCustody = invOpt ?? INVESTOR_POOL_CAP;
+
+  // Protocol V18 Pool 3 host-enforced 70% DAO Security & Audits / 30% FIP-120 Bug Bounty split.
+  const pool3 = pools.find((p) => p.role === 3)!;
+  const bountyClaimed = (pool3.claimed * 3_000n) / 10_000n;
+  const dao3Claimed = pool3.claimed - bountyClaimed;
+  const bountyVested = (pool3.vested * 3_000n) / 10_000n;
+  const dao3Vested = pool3.vested - bountyVested;
+  const bountyUnclaimed = bountyVested > bountyClaimed ? bountyVested - bountyClaimed : 0n;
+  const dao3Unclaimed = dao3Vested > dao3Claimed ? dao3Vested - dao3Claimed : 0n;
+  const bountyLocked = BUG_BOUNTY_CAP > bountyVested ? BUG_BOUNTY_CAP - bountyVested : 0n;
+  const dao3Locked = DAO_POOL3_AUDITS_CAP > dao3Vested ? DAO_POOL3_AUDITS_CAP - dao3Vested : 0n;
+
+  const bugBountyCustody = parseOptionalBigInt(scheduleOpts?.bugBountyCustody) ?? 0n;
+  const preMainnetBountyCustody = parseOptionalBigInt(scheduleOpts?.preMainnetBountyCustody) ?? 0n;
+  const postMainnetBountyCustody = parseOptionalBigInt(scheduleOpts?.postMainnetBountyCustody) ?? 0n;
+
+  const pool3Split: Pool3HostSplitBreakdown = {
+    daoAudits: {
+      cap: DAO_POOL3_AUDITS_CAP,
+      claimed: dao3Claimed,
+      vested: dao3Vested,
+      unclaimedVested: dao3Unclaimed,
+      lockedUnvested: dao3Locked,
+    },
+    bugBounty: {
+      cap: BUG_BOUNTY_CAP,
+      claimed: bountyClaimed,
+      vested: bountyVested,
+      unclaimedVested: bountyUnclaimed,
+      lockedUnvested: bountyLocked,
+      custody: bugBountyCustody,
+      preMainnetCustody: preMainnetBountyCustody,
+      postMainnetCustody: postMainnetBountyCustody,
+    },
+  };
+
+  const custodyByKey: Record<GrexieCustodyPoolKey, bigint> = {
+    grexie_liquidity_pool: liquidityPoolCustody,
+    grexie_advisory_pool: advisoryPoolCustody,
+    grexie_investor_pool: investorPoolCustody,
+  };
+
+  const grexiePools: GrexieCustodyPoolBreakdown[] = GREXIE_CUSTODY_POOLS.map((p) => {
+    const custody = custodyByKey[p.key];
+    const cappedCustody = custody > p.cap ? p.cap : custody;
+    const claimed = p.cap - cappedCustody;
+    const vested = p.immediateGenesisUnlock ? p.cap : claimed;
+    const unclaimedVested = vested > claimed ? vested - claimed : 0n;
+    const lockedUnvested = p.cap > vested ? p.cap - vested : 0n;
+    treasuryClaimed += claimed;
+    treasuryVested += vested;
+    return {
+      key: p.key,
+      label: p.label,
+      scheduleLabel: p.scheduleLabel,
+      cap: p.cap,
+      custody,
+      claimed,
+      vested,
+      unclaimedVested,
+      lockedUnvested,
+      immediateGenesisUnlock: p.immediateGenesisUnlock,
     };
   });
 
@@ -754,8 +1028,16 @@ export function computeVestedSupplyBreakdown(
     claimedCirculating,
     circulatingVested,
     lockedUnvested,
+    liquidityPoolCustody,
+    advisoryPoolCustody,
+    investorPoolCustody,
+    bugBountyCustody,
+    preMainnetBountyCustody,
+    postMainnetBountyCustody,
+    pool3Split,
     scheduleApplied: hasSchedule,
     pools,
+    grexiePools,
   };
 }
 

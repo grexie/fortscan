@@ -2,6 +2,11 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { CheckCircle2, Download, Eye, ShieldCheck } from "lucide-react";
 import { fortscanApi } from "../api/client";
+import {
+  isAuthorityRegistryAddress,
+  isBugBountyAddress,
+  isLiquidityPoolAddress,
+} from "../api/networks";
 import type {
   CodeInfoRpc,
   ContractRecord,
@@ -44,7 +49,7 @@ import { honeypotClient, type DecryptedContractActivityView } from "../wallet/cl
 
 type ContractTabId = "txs" | "holders" | "code" | "storage" | "read" | "write";
 
-const MAX_CODE_BYTES = 65_536;
+const MAX_CODE_BYTES = 131_072;
 
 export const ContractDetailPage: React.FC = () => {
   const { addr = "" } = useParams();
@@ -377,6 +382,48 @@ export const ContractDetailPage: React.FC = () => {
         </div>
       </div>
 
+      {/* FIP-119 Genesis Liquidity Pool Dashboard Banner */}
+      {isLiquidityPoolAddress(addr, chainId) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-4 py-3 text-[12.5px] text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+          <div>
+            <strong>FIP-119 Immutable Genesis Liquidity Pool</strong> — View live disbursed
+            balances, mandatory 4-field public disclosures, held LP positions, and live GitHub
+            SHA3-256 rationale verifications.
+          </div>
+          <Link to={netPath("/liquidity-pool")} className="fs-btn-primary shrink-0">
+            Open Liquidity Pool Dashboard →
+          </Link>
+        </div>
+      )}
+
+      {/* FIP-120 Bug Bounty Proxy Dashboard Banner */}
+      {isBugBountyAddress(addr, chainId) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#CFE7D9] bg-[#EEF7F2] px-4 py-3 text-[12.5px] text-[#157347] dark:border-[#1E3A2F] dark:bg-[#10241C] dark:text-[#6EE7B7]">
+          <div>
+            <strong>FIP-120 Fortitude Bug Bounty Treasury</strong> — View live pre-mainnet &amp;
+            post-mainnet buckets (30% of Pool 3), anchored report roots, scheduled &amp; paid
+            bounties, and discretionary tips with verified GitHub disclosures.
+          </div>
+          <Link to={netPath("/bug-bounty")} className="fs-btn-primary shrink-0">
+            Open Bug Bounty Dashboard →
+          </Link>
+        </div>
+      )}
+
+      {/* FIP-120 Grexie Authority Registry Dashboard Banner */}
+      {isAuthorityRegistryAddress(addr, chainId) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-4 py-3 text-[12.5px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#DDD6FE]">
+          <div>
+            <strong>Grexie Authority Registry</strong> — View live operational keys across all 6
+            genesis surfaces, Role 0 Dev Treasury destination (slot 0), native{" "}
+            <code>tag40</code> recovery multisig status, and active authority/emergency proposals.
+          </div>
+          <Link to={netPath("/authority-registry")} className="fs-btn-primary shrink-0">
+            Open Authority Registry Dashboard →
+          </Link>
+        </div>
+      )}
+
       {/* FIP-1967 Proxy Banner */}
       {codeInfo?.proxy?.is_fip1967_proxy && codeInfo.proxy.implementation && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#CFE2F3] bg-[#F0F7FC] px-4 py-2.5 text-[12.5px] text-[#065A87] dark:border-[#1F3A52] dark:bg-[#102030] dark:text-[#DDD6FE]">
@@ -409,7 +456,7 @@ export const ContractDetailPage: React.FC = () => {
               </div>
             </div>
             <div>
-              <div className="fs-label">Bytecode Size (64 KiB Cap)</div>
+              <div className="fs-label">Bytecode Size (128 KiB Cap)</div>
               <div className="mt-0.5 font-mono text-[12.5px] text-[#4B5563] dark:text-[#C9D1D9]">
                 {codeSize > 0
                   ? `${codeSize.toLocaleString()} bytes (${(codeSize / 1024).toFixed(2)} KiB)`
@@ -899,7 +946,7 @@ export const ContractDetailPage: React.FC = () => {
               <div>
                 <div className="flex items-center justify-between">
                   <span className="fs-label">
-                    Wasm Component Cap ({codeSize.toLocaleString()} / 65,536 B)
+                    Wasm Component Cap ({codeSize.toLocaleString()} / 131,072 B)
                   </span>
                   <span className="font-mono text-[11.5px] text-[#71717A]">
                     {codeSizePct.toFixed(1)}%

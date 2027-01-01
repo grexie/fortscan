@@ -55,10 +55,26 @@ export interface SupplyResponse {
   header_supply_root: string | null;
   invariants_ok: boolean;
   snapshot: SupplySnapshotJson;
+  liquidity_pool_custody?: string;
+  advisory_pool_custody?: string;
+  investor_pool_custody?: string;
+  bug_bounty_custody?: string;
+  pre_mainnet_bounty_custody?: string;
+  post_mainnet_bounty_custody?: string;
   unspent_sponsor_budgets?: string;
   testnet_genesis_liquid?: string;
   deferred_escrow_total?: string;
   finality_certificate: FinalityCertificateJson | null;
+}
+
+export interface GithubRationaleVerifyResponse {
+  status: "matched" | "mismatch" | "unavailable";
+  expected_sha3_256: string;
+  actual_sha3_256: string | null;
+  bytes_len: number;
+  excerpt: string | null;
+  raw_url?: string;
+  reason?: string;
 }
 
 export interface ValidatorsResponse {
