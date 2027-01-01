@@ -22,7 +22,7 @@ wasi = "0.14"
 wit-bindgen = { version = "0.41", default-features = false, features = ["macros"] }
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
