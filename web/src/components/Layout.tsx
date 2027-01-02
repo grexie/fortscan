@@ -20,7 +20,6 @@ const NAV_LINKS = [
   { to: "/blocks", label: "Blocks" },
   { to: "/txs", label: "Transactions" },
   { to: "/contracts", label: "Contracts" },
-  { to: "/validators", label: "Validators" },
   { to: "/supply", label: "Supply" },
   { to: "/developers", label: "Developers" },
 ];
